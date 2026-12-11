@@ -1,4 +1,4 @@
-pub(crate) use deposit::L1ToL2MessageProcessor;
+pub(crate) use deposit::{repair_deposits, L1ToL2MessageProcessor};
 pub(crate) use system_wallet::SystemWalletProcessor;
 use via_btc_client::{indexer::BitcoinInscriptionIndexer, types::FullInscriptionMessage};
 use via_indexer_dal::{Connection, Indexer};

@@ -16,7 +16,7 @@ use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
 use zksync_config::ViaBtcWatchConfig;
 
 use self::message_processors::MessageProcessor;
-use crate::message_processors::{L1ToL2MessageProcessor, SystemWalletProcessor};
+use crate::message_processors::{repair_deposits, L1ToL2MessageProcessor, SystemWalletProcessor};
 
 /// Total L1 blocks to process at a time.
 pub const L1_BLOCKS_CHUNK: u32 = 100;
@@ -25,6 +25,9 @@ pub const L1_BLOCKS_CHUNK: u32 = 100;
 pub struct L1Indexer {
     config: ViaBtcWatchConfig,
     indexer: BitcoinInscriptionIndexer,
+    /// Set until deposit repair succeeds.
+    /// Repair runs in iterations: wiring would hold back health checks.
+    repair_client: Option<Arc<BitcoinClient>>,
     pool: ConnectionPool<Indexer>,
     system_wallet_processor: Box<dyn MessageProcessor>,
     message_processors: Vec<Box<dyn MessageProcessor>>,
@@ -51,12 +54,13 @@ impl L1Indexer {
 
         let message_processors: Vec<Box<dyn MessageProcessor>> = vec![
             Box::new(L1ToL2MessageProcessor::new(client.clone())),
-            Box::new(WithdrawalProcessor::new(client)),
+            Box::new(WithdrawalProcessor::new(client.clone())),
         ];
 
         Ok(Self {
             config,
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::BestEffort),
+            repair_client: Some(client),
             pool,
             system_wallet_processor,
             message_processors,
@@ -119,6 +123,15 @@ impl L1Indexer {
         &mut self,
         storage: &mut Connection<'_, Indexer>,
     ) -> anyhow::Result<()> {
+        if let Some(client) = self.repair_client.clone() {
+            match repair_deposits(client.as_ref(), storage).await {
+                Ok(()) => self.repair_client = None,
+                Err(err) => tracing::error!(
+                    "Deposit repair stopped, the next iteration resumes it: {err:#}"
+                ),
+            }
+        }
+
         let last_processed_bitcoin_block = storage
             .via_indexer_dal()
             .get_last_processed_l1_block(L1Indexer::module_name())
