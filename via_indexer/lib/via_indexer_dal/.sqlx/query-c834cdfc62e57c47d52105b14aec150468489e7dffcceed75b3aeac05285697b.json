@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE deposits SET sender = $2, bitcoin_txid = $3\n            WHERE tx_id = $1 AND bitcoin_txid IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Varchar",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c834cdfc62e57c47d52105b14aec150468489e7dffcceed75b3aeac05285697b"
+}
