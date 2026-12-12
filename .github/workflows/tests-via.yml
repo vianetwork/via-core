@@ -83,7 +83,7 @@ jobs:
       - name: Prepare isolated database templates
         run: |
           pg_isready -h localhost -p 5433 -U postgres
-          for entry in core/lib/dal:via_core_test via_verifier/lib/verifier_dal:via_verifier_test; do
+          for entry in core/lib/dal:via_core_test via_verifier/lib/verifier_dal:via_verifier_test via_indexer/lib/via_indexer_dal:via_indexer_test; do
             dal="${entry%:*}"
             db="${entry#*:}"
             url="postgres://postgres@localhost:5433/$db"
@@ -105,8 +105,12 @@ jobs:
           yarn workspace system-contracts build
       - name: Run all Via packages
         run: |
-          verifier=$(cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root "$PWD/via_verifier/" \
-            '[.packages[] | select(.manifest_path | startswith($root)) | "package(=" + .name + ")"] | join(" | ")')
+          packages() {
+            cargo metadata --locked --no-deps --format-version 1 | jq -r --arg root "$PWD/$1/" \
+              '[.packages[] | select(.manifest_path | startswith($root)) | "package(=" + .name + ")"] | join(" | ")'
+          }
+          verifier=$(packages via_verifier)
+          indexer=$(packages via_indexer)
           # Only real-Core cases are deferred to R1; new packages and integration tests run by default.
           eligible='package(/^via/) - (
             (package(=via_btc_client) & binary(=deposit_integration_test) &
@@ -131,10 +135,12 @@ jobs:
           )'
           test_result=0
           cargo nextest run --locked -p 'via*' --tests --no-tests=fail --no-fail-fast --test-threads=4 \
-            -E "$eligible & not ($verifier)" || test_result=1
-          TEST_DATABASE_URL=postgres://postgres@localhost:5433/via_verifier_test \
-            cargo nextest run --locked -p 'via*' --tests --no-tests=fail --no-fail-fast --test-threads=4 \
-            -E "$eligible & ($verifier)" || test_result=1
+            -E "$eligible & not ($verifier) & not ($indexer)" || test_result=1
+          for owner in verifier indexer; do
+            TEST_DATABASE_URL=postgres://postgres@localhost:5433/via_${owner}_test \
+              cargo nextest run --locked -p 'via*' --tests --no-tests=fail --no-fail-fast --test-threads=4 \
+              -E "$eligible & (${!owner})" || test_result=1
+          done
           exit "$test_result"
       - name: Report disk use
         if: ${{ !cancelled() }}

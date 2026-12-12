@@ -2,16 +2,12 @@ use std::sync::Arc;
 
 use via_btc_client::{
     client::BitcoinClient,
-    indexer::{BitcoinInscriptionIndexer, MessageParser},
+    indexer::MessageParser,
     traits::BitcoinOps,
-    types::{
-        BitcoinAddress, FullInscriptionMessage, UpdateBridge, UpdateGovernance, UpdateSequencer,
-    },
+    types::{BitcoinAddress, CommonFields, FullInscriptionMessage, NetworkUnchecked, UpdateBridge},
 };
 use via_indexer_dal::{Connection, Indexer, IndexerDal};
 use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails, WalletInfo, WalletRole};
-
-use crate::message_processors::MessageProcessor;
 
 #[derive(Debug)]
 pub struct SystemWalletProcessor {
@@ -24,243 +20,104 @@ impl SystemWalletProcessor {
     }
 }
 
-#[async_trait::async_trait]
-impl MessageProcessor for SystemWalletProcessor {
-    async fn process_messages(
-        &mut self,
+impl SystemWalletProcessor {
+    /// Records one block's rotations, each checked against `wallets` that opened the block.
+    pub async fn process_block(
+        &self,
         storage: &mut Connection<'_, Indexer>,
-        msgs: Vec<FullInscriptionMessage>,
-        indexer: &mut BitcoinInscriptionIndexer,
+        msgs: &[FullInscriptionMessage],
+        wallets: &SystemWallets,
     ) -> anyhow::Result<bool> {
         let mut wallets_updated = false;
-
-        let msgs = FullInscriptionMessage::sort_messages(msgs);
-
         for msg in msgs {
-            match msg {
-                FullInscriptionMessage::UpdateGovernance(msg) => {
-                    let updated = self.handle_update_governance(storage, msg, indexer).await?;
-                    // Make sure to not override the wallets_updated if "wallets_updated" it's already true.
-                    if updated {
-                        wallets_updated = updated;
-                    }
+            let rotation = match msg {
+                FullInscriptionMessage::UpdateGovernance(m) => {
+                    role_rotation(&m.common, WalletRole::Gov, &wallets.governance, &m.input.address)
                 }
-                FullInscriptionMessage::UpdateSequencer(msg) => {
-                    let updated = self.handle_update_sequencer(storage, msg, indexer).await?;
-                    if updated {
-                        wallets_updated = updated;
-                    }
+                FullInscriptionMessage::UpdateSequencer(m) => {
+                    role_rotation(&m.common, WalletRole::Sequencer, &wallets.sequencer, &m.input.address)
                 }
-                FullInscriptionMessage::UpdateBridge(msg) => {
-                    let updated = self
-                        .handle_update_bridge_proposal(storage, msg, indexer)
-                        .await?;
-                    if updated {
-                        wallets_updated = updated;
-                    }
-                }
-
-                _ => {}
-            }
+                FullInscriptionMessage::UpdateBridge(m) => self.bridge_rotation(m, wallets).await,
+                _ => None,
+            };
+            let Some((common, roles)) = rotation else {
+                continue;
+            };
+            // Rows carry authorizing update's ID: reused proposal rotates again.
+            let details = SystemWalletsDetails(
+                roles
+                    .into_iter()
+                    .map(|(role, addresses)| (role, WalletInfo { addresses, txid: common.tx_id }))
+                    .collect(),
+            );
+            storage
+                .via_wallet_dal()
+                .insert_wallets(&details, common.block_height.into())
+                .await?;
+            tracing::info!("System wallets rotated: {details:?}");
+            wallets_updated = true;
         }
         Ok(wallets_updated)
     }
-}
 
-impl SystemWalletProcessor {
-    async fn handle_update_bridge_proposal(
+    async fn bridge_rotation<'a>(
         &self,
-        storage: &mut Connection<'_, Indexer>,
-        update_bridge_msg: UpdateBridge,
-        indexer: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool> {
-        let proposal_tx_id = update_bridge_msg.input.proposal_tx_id;
+        update: &'a UpdateBridge,
+        wallets: &SystemWallets,
+    ) -> Option<Rotation<'a>> {
+        let proposal_tx_id = update.input.proposal_tx_id;
+        let proposal_tx = self
+            .btc_client
+            .get_transaction(&proposal_tx_id)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!("Failed to fetch bridge proposal {proposal_tx_id}: {err}")
+            })
+            .ok()?;
 
-        let proposal_tx = match self.btc_client.get_transaction(&proposal_tx_id).await {
-            Ok(proposal_tx) => proposal_tx,
-            Err(err) => {
-                tracing::warn!(
-                    "Failed to fetch update bridge proposal transaction: {}, error {}",
-                    proposal_tx_id,
-                    err
-                );
-                return Ok(false);
-            }
+        let network = self.btc_client.get_network();
+        let Some(FullInscriptionMessage::UpdateBridgeProposal(proposal)) =
+            MessageParser::new(network)
+                .parse_system_transaction(&proposal_tx, update.common.block_height, None)
+                .into_iter()
+                .next()
+        else {
+            return None;
         };
 
-        let mut message_parser = MessageParser::new(self.btc_client.get_network());
-
-        let messages = message_parser.parse_system_transaction(
-            &proposal_tx,
-            update_bridge_msg.common.block_height,
-            None,
-        );
-
-        if let Some(message) = messages.into_iter().next() {
-            match message {
-                FullInscriptionMessage::UpdateBridgeProposal(update_bridge_msg) => {
-                    let system_wallets_map = storage
-                        .via_wallet_dal()
-                        .get_system_wallets_raw()
-                        .await?
-                        .unwrap_or_default();
-
-                    // jscpd:ignore-start Indexer wallet validation and payload projection belong to its independent SQL transaction.
-                    let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-
-                    let new_bridge_address = match update_bridge_msg
-                        .input
-                        .bridge_musig2_address
-                        .require_network(self.btc_client.get_network())
-                    {
-                        Ok(address) => address,
-                        Err(err) => {
-                            tracing::error!("Failed to parse bridge address: {}", err);
-                            return Ok(false);
-                        }
-                    };
-
-                    // Skip if bridge already registered
-                    if system_wallets.bridge == new_bridge_address {
-                        tracing::info!("Bridge wallet already exists, skipping");
-                        return Ok(false);
-                    }
-
-                    let mut wallets_details = SystemWalletsDetails::default();
-
-                    wallets_details.0.insert(
-                        WalletRole::Bridge,
-                        WalletInfo {
-                            addresses: vec![new_bridge_address.clone()],
-                            txid: update_bridge_msg.common.tx_id,
-                        },
-                    );
-
-                    let verifier_addresses = update_bridge_msg
-                        .input
-                        .verifier_p2wpkh_addresses
-                        .iter()
-                        .map(|addr| addr.clone().assume_checked())
-                        .collect::<Vec<BitcoinAddress>>();
-
-                    wallets_details.0.insert(
-                        WalletRole::Verifier,
-                        WalletInfo {
-                            addresses: verifier_addresses.clone(),
-                            txid: update_bridge_msg.common.tx_id,
-                        },
-                    );
-
-                    // jscpd:ignore-end
-                    storage
-                        .via_wallet_dal()
-                        .insert_wallets(&wallets_details)
-                        .await?;
-
-                    indexer.update_system_wallets(
-                        None,
-                        Some(new_bridge_address),
-                        Some(verifier_addresses),
-                        None,
-                    );
-
-                    tracing::info!("New bridge address updated: {:?}", &wallets_details);
-
-                    return Ok(true);
-                }
-                _ => return Ok(false),
+        let bridge = match proposal.input.bridge_musig2_address.require_network(network) {
+            Ok(address) => address,
+            Err(err) => {
+                tracing::error!("Failed to parse bridge address: {}", err);
+                return None;
             }
+        };
+        if wallets.bridge == bridge {
+            tracing::info!("Bridge wallet already exists, skipping");
+            return None;
         }
-        Ok(false)
+
+        let verifiers = proposal
+            .input
+            .verifier_p2wpkh_addresses
+            .into_iter()
+            .map(|address| address.assume_checked())
+            .collect();
+        Some((
+            &update.common,
+            vec![(WalletRole::Bridge, vec![bridge]), (WalletRole::Verifier, verifiers)],
+        ))
     }
+}
 
-    async fn handle_update_sequencer(
-        &self,
-        storage: &mut Connection<'_, Indexer>,
-        update_sequencer_msg: UpdateSequencer,
-        indexer: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool> {
-        tracing::info!("Received UpdateSequencer message");
+type Rotation<'a> = (&'a CommonFields, Vec<(WalletRole, Vec<BitcoinAddress>)>);
 
-        // jscpd:ignore-start Indexer selects and validates its wallet projection within indexer's SQL owner.
-        let system_wallets_map =
-            storage.via_wallet_dal().get_system_wallets_raw().await.unwrap().unwrap_or_default();
-
-        let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-
-        let new_sequencer_address = update_sequencer_msg.input.address.assume_checked();
-
-        // Skip if sequencer already registered
-        if system_wallets.sequencer == new_sequencer_address {
-            tracing::info!("Sequencer wallet already exists, skipping");
-            return Ok(false);
-        }
-        // jscpd:ignore-end
-
-        let mut wallets_details = SystemWalletsDetails::default();
-
-        wallets_details.0.insert(
-            WalletRole::Sequencer,
-            WalletInfo {
-                addresses: vec![new_sequencer_address.clone()],
-                txid: update_sequencer_msg.common.tx_id,
-            },
-        );
-
-        storage
-            .via_wallet_dal()
-            .insert_wallets(&wallets_details)
-            .await?;
-
-        indexer.update_system_wallets(Some(new_sequencer_address), None, None, None);
-
-        tracing::info!("New sequencer address updated: {:?}", &wallets_details);
-
-        Ok(true)
-    }
-
-    async fn handle_update_governance(
-        &self,
-        storage: &mut Connection<'_, Indexer>,
-        update_governance_msg: UpdateGovernance,
-        indexer: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool> {
-        tracing::info!("Received UpdateGovernance message");
-
-        // jscpd:ignore-start Indexer selects and validates its wallet projection within indexer's SQL owner.
-        let system_wallets_map =
-            storage.via_wallet_dal().get_system_wallets_raw().await.unwrap().unwrap_or_default();
-
-        let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-
-        let new_governance_address = update_governance_msg.input.address.assume_checked();
-
-        // Skip if sequencer already registered
-        if system_wallets.governance == new_governance_address {
-            tracing::info!("Sequencer wallet already exists, skipping");
-            return Ok(false);
-        }
-        // jscpd:ignore-end
-
-        let mut wallets_details = SystemWalletsDetails::default();
-
-        wallets_details.0.insert(
-            WalletRole::Gov,
-            WalletInfo {
-                addresses: vec![new_governance_address.clone()],
-                txid: update_governance_msg.common.tx_id,
-            },
-        );
-
-        storage
-            .via_wallet_dal()
-            .insert_wallets(&wallets_details)
-            .await?;
-
-        indexer.update_system_wallets(None, None, None, Some(new_governance_address));
-
-        tracing::info!("New governance address updated: {:?}", &wallets_details);
-
-        Ok(true)
-    }
+fn role_rotation<'a>(
+    common: &'a CommonFields,
+    role: WalletRole,
+    current: &BitcoinAddress,
+    address: &BitcoinAddress<NetworkUnchecked>,
+) -> Option<Rotation<'a>> {
+    let address = address.assume_checked_ref();
+    (current != address).then(|| (common, vec![(role, vec![address.clone()])]))
 }
