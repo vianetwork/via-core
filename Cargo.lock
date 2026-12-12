@@ -12178,6 +12178,7 @@ dependencies = [
  "tracing",
  "via_btc_client",
  "via_indexer_dal",
+ "via_indexer_storage_init",
  "via_test_utils",
  "via_verifier_types",
  "vise",

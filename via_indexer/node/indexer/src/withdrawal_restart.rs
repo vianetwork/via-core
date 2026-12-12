@@ -16,6 +16,7 @@ use via_btc_client::{
 use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
 use via_test_utils::{bitcoin_rpc::BitcoinRpcServer, utils::test_wallets};
 use zksync_config::{configs::via_btc_client::ViaBtcClientConfig, ViaBtcWatchConfig};
+use zksync_types::via_wallet::SystemWalletsDetails;
 
 use crate::L1Indexer;
 
@@ -136,6 +137,9 @@ async fn restart_recovers_all_outputs_after_read_and_write_interruptions() -> an
 
     let pool = ConnectionPool::<Indexer>::test_pool().await;
     let mut observer = pool.connection().await?;
+    let details = SystemWalletsDetails::try_from(test_wallets())?;
+    observer.via_wallet_dal().insert_wallets(&details, 41).await?;
+    observer.via_indexer_dal().init_indexer_metadata(L1Indexer::module_name(), 41).await?;
     let receiver = test_wallets().sequencer.to_string();
     let expected = [
         (first_payment, 0, 2),
@@ -170,12 +174,12 @@ async fn restart_recovers_all_outputs_after_read_and_write_interruptions() -> an
 
     let error = restart(&pool, &rpc.url("missing-stats")).await.unwrap_err();
     assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))));
-    assert_history(&mut observer, 41, &expected[..2]).await?;
+    assert_history(&mut observer, 41, &[]).await?;
 
     restart(&pool, &rpc.url("healthy")).await?;
     assert_history(&mut observer, 43, &expected).await?;
 
-    // Model a stop after both payments committed but before the checkpoint write.
+    // Older readers could commit payments before saving the checkpoint.
     observer.via_indexer_dal().update_last_processed_l1_block(L1Indexer::module_name(), 41).await?;
     assert_history(&mut observer, 41, &expected).await?;
     restart(&pool, &rpc.url("healthy")).await?;

@@ -1,28 +1,19 @@
 use std::{
-    collections::HashMap,
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 
-use bitcoin::{
-    absolute,
-    consensus::encode::serialize_hex,
-    hashes::Hash,
-    secp256k1::{Keypair, Secp256k1, SecretKey},
-    taproot::LeafVersion,
-    transaction, Address, Amount, Block, BlockHash, CompressedPublicKey, Network, OutPoint, ScriptBuf, Transaction,
-    TxIn, TxOut, Txid, Witness,
-};
+use bitcoin::{hashes::Hash, Address, BlockHash, Transaction, Txid};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
-use via_btc_client::{client::BitcoinClient, indexer::BitcoinInscriptionIndexer, types::NodeAuth};
+use via_btc_client::{client::BitcoinClient, indexer::BitcoinInscriptionIndexer};
 use via_main_node_reorg_detector::ViaMainNodeReorgDetector;
-use via_test_utils::{bitcoin_rpc::BitcoinRpcServer, inscription::inscription_script};
-use zksync_config::{
-    configs::{via_btc_client::ViaBtcClientConfig, via_reorg_detector::ViaReorgDetectorConfig},
-    ViaBtcWatchConfig,
+use via_test_utils::{
+    bitcoin_chain::{self, inscription, packed_version},
+    bitcoin_rpc::BitcoinRpcServer,
 };
+use zksync_config::{configs::via_reorg_detector::ViaReorgDetectorConfig, ViaBtcWatchConfig};
 use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use zksync_types::{
     protocol_version::ProtocolSemanticVersion,
@@ -36,9 +27,7 @@ type FetchBarrier = (String, oneshot::Sender<()>, mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct Chain {
-    canonical: HashMap<u32, BlockHash>,
-    blocks: HashMap<String, Block>,
-    transactions: HashMap<String, Transaction>,
+    base: bitcoin_chain::Chain,
     requests: Vec<Value>,
     barrier: Option<FetchBarrier>,
 }
@@ -60,45 +49,6 @@ struct BitcoinFixture {
     wallets: SystemWallets,
 }
 
-fn keypair() -> Keypair {
-    Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[1; 32]).unwrap())
-}
-
-fn transaction(outputs: Vec<TxOut>) -> Transaction {
-    Transaction {
-        version: transaction::Version::TWO,
-        lock_time: absolute::LockTime::ZERO,
-        input: vec![TxIn::default()],
-        output: outputs,
-    }
-}
-
-fn push(bytes: &[u8]) -> bitcoin::script::PushBytesBuf {
-    bitcoin::script::PushBytesBuf::try_from(bytes.to_vec()).unwrap()
-}
-
-fn inscription(kind: &[u8], fields: Vec<Vec<u8>>) -> Transaction {
-    let key = keypair();
-    let (internal, _) = key.x_only_public_key();
-    let script = inscription_script(internal, kind, &fields);
-    let mut control = vec![LeafVersion::TapScript.to_consensus()];
-    control.extend(internal.serialize());
-    let mut tx = transaction(vec![]);
-    tx.input[0].witness = Witness::from_slice(&[vec![0; 64], script.into_bytes(), control]);
-    tx.input.push(TxIn {
-        witness: Witness::from_slice(&[vec![0; 64], key.public_key().serialize().to_vec()]),
-        ..TxIn::default()
-    });
-    tx
-}
-
-fn packed_version(minor: ProtocolVersionId) -> Vec<u8> {
-    let version = ProtocolSemanticVersion { minor, ..ProtocolSemanticVersion::default() };
-    let mut bytes = vec![0; 32];
-    version.pack().to_big_endian(&mut bytes);
-    bytes
-}
-
 impl BitcoinFixture {
     fn new() -> anyhow::Result<Self> {
         let chain = Arc::new(Mutex::new(Chain::default()));
@@ -109,15 +59,7 @@ impl BitcoinFixture {
                 let (result, barrier) = {
                     let mut chain = chain.lock().unwrap();
                     chain.requests.push(request.clone());
-                    let result = match request["method"].as_str().unwrap() {
-                        "getblockcount" => json!(chain.canonical.keys().max().unwrap()),
-                        "getblockhash" => json!(chain.canonical[&(request["params"][0].as_u64().unwrap() as u32)]),
-                        "getblock" => json!(serialize_hex(&chain.blocks[request["params"][0].as_str().unwrap()])),
-                        "getrawtransaction" => {
-                            json!(serialize_hex(&chain.transactions[request["params"][0].as_str().unwrap()]))
-                        }
-                        method => panic!("unexpected Bitcoin RPC {method}"),
-                    };
+                    let result = chain.base.answer(&request);
                     let barrier = if chain.barrier.as_ref().is_some_and(|(hash, _, _)| {
                         (request["method"] == "getblock" && request["params"][0] == *hash)
                             || (request["method"] == "getblockhash" && result == *hash)
@@ -135,53 +77,19 @@ impl BitcoinFixture {
                 result
             })?
         };
-        let key = keypair();
-        let sender = Address::p2wpkh(&CompressedPublicKey(key.public_key()), Network::Regtest);
-        let (internal, _) = key.x_only_public_key();
-        let wallets = SystemWallets {
-            sequencer: sender.clone(),
-            governance: sender.clone(),
-            verifiers: vec![sender],
-            bridge: Address::p2tr(&Secp256k1::new(), internal, None, Network::Regtest),
-        };
-        Ok(Self { chain, server, wallets })
+        Ok(Self { chain, server, wallets: bitcoin_chain::fixture_wallets() })
     }
 
     fn client(&self, actor: &str) -> Arc<BitcoinClient> {
-        Arc::new(
-            BitcoinClient::new(
-                &self.server.url(actor),
-                NodeAuth::None,
-                ViaBtcClientConfig {
-                    network: "regtest".into(),
-                    external_apis: vec![],
-                    fee_strategies: vec![],
-                    use_rpc_for_fee_rate: Some(true),
-                },
-            )
-            .unwrap(),
-        )
+        bitcoin_chain::regtest_client(&self.server.url(actor))
     }
 
     fn block(&self, height: u32, fork: u32, txdata: Vec<Transaction>) -> BlockHash {
-        let mut chain = self.chain.lock().unwrap();
-        let mut block = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
-        block.header.nonce = height + fork;
-        block.header.prev_blockhash =
-            chain.canonical.get(&height.saturating_sub(1)).copied().unwrap_or_else(BlockHash::all_zeros);
-        block.txdata = txdata;
-        block.header.merkle_root = block.compute_merkle_root().unwrap_or_else(bitcoin::TxMerkleNode::all_zeros);
-        let hash = block.block_hash();
-        chain.canonical.insert(height, hash);
-        chain.blocks.insert(hash.to_string(), block);
-        hash
+        self.chain.lock().unwrap().base.block(height, fork, txdata)
     }
 
     fn deposit(&self) -> Transaction {
-        transaction(vec![
-            TxOut { value: Amount::from_sat(50_000), script_pubkey: self.wallets.bridge.script_pubkey() },
-            TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(push(&[7; 20])) },
-        ])
+        bitcoin_chain::deposit(&self.wallets.bridge)
     }
 
     fn upgrade(&self) -> Transaction {
@@ -189,64 +97,23 @@ impl BitcoinFixture {
             b"SystemContractUpgradeProposal",
             vec![packed_version(ProtocolVersionId::Version28), vec![2; 32], vec![3; 32], vec![4; 32]],
         );
-        let funding = transaction(vec![TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: self.wallets.governance.script_pubkey(),
-        }]);
-        let mut payload = b"VIA_PROTOCOL:UPGRADE".to_vec();
-        payload.push(0);
+        let mut payload = b"VIA_PROTOCOL:UPGRADE\0".to_vec();
         payload.extend(proposal.compute_txid().to_byte_array());
-        let mut approval = transaction(vec![
-            TxOut { value: Amount::from_sat(90_000), script_pubkey: self.wallets.governance.script_pubkey() },
-            TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(push(&payload)) },
-        ]);
-        approval.input[0].previous_output = OutPoint { txid: funding.compute_txid(), vout: 0 };
         let mut chain = self.chain.lock().unwrap();
-        for tx in [proposal, funding] {
-            chain.transactions.insert(tx.compute_txid().to_string(), tx);
-        }
-        approval
+        chain.base.transactions.insert(proposal.compute_txid().to_string(), proposal);
+        chain.base.approval(&self.wallets.governance, &payload)
     }
 
     fn governance_update(&self) -> (Transaction, Address) {
-        let key = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[2; 32]).unwrap());
-        let address = Address::p2wpkh(&CompressedPublicKey(key.public_key()), Network::Regtest);
-        let funding = transaction(vec![TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: self.wallets.governance.script_pubkey(),
-        }]);
-        let mut payload = b"VIA_PROTOCOL:GOV".to_vec();
-        payload.push(0);
-        payload.extend(address.to_string().as_bytes());
-        let mut approval = transaction(vec![
-            TxOut { value: Amount::from_sat(90_000), script_pubkey: self.wallets.governance.script_pubkey() },
-            TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(push(&payload)) },
-        ]);
-        approval.input[0].previous_output = OutPoint { txid: funding.compute_txid(), vout: 0 };
-        self.chain.lock().unwrap().transactions.insert(funding.compute_txid().to_string(), funding);
-        (approval, address)
+        let address = bitcoin_chain::p2wpkh(2);
+        (
+            self.chain.lock().unwrap().base.governance_update(&self.wallets.governance, &address),
+            address,
+        )
     }
 
     fn bootstrap_config(&self) -> zksync_config::configs::via_consensus::ViaGenesisConfig {
-        let address = self.wallets.sequencer.to_string().into_bytes();
-        let tx = inscription(
-            b"SystemBootstrappingMessage",
-            vec![
-                1_u32.to_be_bytes().to_vec(),
-                packed_version(ProtocolVersionId::Version27),
-                vec![1; 32],
-                vec![2; 32],
-                vec![3; 32],
-                vec![4; 32],
-                address.clone(),
-                address.clone(),
-                self.wallets.bridge.to_string().into_bytes(),
-                address,
-            ],
-        );
-        let txid = tx.compute_txid();
-        self.chain.lock().unwrap().transactions.insert(txid.to_string(), tx);
-        zksync_config::configs::via_consensus::ViaGenesisConfig { bootstrap_txids: vec![txid.to_string()] }
+        self.chain.lock().unwrap().base.bootstrap(&self.wallets)
     }
 
     fn pause(&self, hash: BlockHash) -> FetchPause {
@@ -268,7 +135,7 @@ impl BitcoinFixture {
             ..ProtocolVersion::default()
         };
         storage.protocol_versions_dal().save_protocol_version_with_tx(&version).await?;
-        let canonical = self.chain.lock().unwrap().canonical.clone();
+        let canonical = self.chain.lock().unwrap().base.canonical.clone();
         for (height, hash) in canonical {
             storage.via_l1_block_dal().insert_l1_block(i64::from(height), hash.to_string()).await?;
         }
@@ -306,7 +173,7 @@ impl BitcoinFixture {
     }
 
     async fn sync_headers(&self, pool: &ConnectionPool<Core>) -> anyhow::Result<()> {
-        let hash = self.chain.lock().unwrap().canonical[&3];
+        let hash = self.chain.lock().unwrap().base.canonical[&3];
         self.detect_until(pool, &format!("SELECT EXISTS(SELECT 1 FROM via_l1_blocks WHERE number=3 AND hash='{hash}')"))
             .await
     }
@@ -572,7 +439,7 @@ async fn initialization_seed_and_configured_restart_wait_for_owner() -> anyhow::
     wait_until(&pool, "SELECT EXISTS(SELECT 1 FROM via_l1_blocks WHERE number=3)").await?;
     stop.send(true)?;
     detector.await??;
-    let first_hash = fixture.chain.lock().unwrap().canonical[&1];
+    let first_hash = fixture.chain.lock().unwrap().base.canonical[&1];
     assert_eq!(storage.via_l1_block_dal().get_l1_block_hash(1).await?, Some(first_hash.to_string()));
     fixture.seed(&pool).await?;
     let mut reader = fixture.reader(pool.clone()).await?;
