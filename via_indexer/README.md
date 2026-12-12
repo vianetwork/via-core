@@ -9,5 +9,5 @@ Index the L1 deposit transaction and map it with the L2 hash.
 
 ## Reindexing
 
-`restart_indexing` deletes all indexed history and wallets, then replays from the bootstrap block.
+`restart_indexing` deletes all indexed history and wallets, then replays every block after the bootstrap block.
 The indexer ignores `start_l1_block_number`: wallets rotate by block height, so a partial replay would start with the wrong wallets.
