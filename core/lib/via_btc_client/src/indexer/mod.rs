@@ -197,9 +197,10 @@ impl BitcoinInscriptionIndexer {
                 {
                     let prevouts = self.verified_withdrawal_prevouts(&tx.tx, &mut parents).await?;
                     if self.has_bridge_input(&prevouts) {
-                        return Err(BitcoinError::InvalidTransaction(
-                            "Credible bridge withdrawal has incomplete metadata; scan halted".into(),
-                        )
+                        return Err(BitcoinError::InvalidTransaction(format!(
+                            "Bridge withdrawal {} in block {block_height} has incomplete metadata; scan halted",
+                            tx.tx.compute_txid(),
+                        ))
                         .into());
                     }
                 }
@@ -945,16 +946,18 @@ mod tests {
         };
         let parent = update(OutPoint::new(Txid::all_zeros(), 0));
         let governance_input = OutPoint::new(parent.compute_txid(), 0);
-        let coinbase = update(OutPoint::null());
-        // Spends non-governance output: sender never held governance coins.
-        let outsider = update(OutPoint::new(coinbase.compute_txid(), 1));
-        let block = test_block(vec![coinbase.clone(), outsider, update(governance_input)]);
+        // Funding output pays non-governance script: sender never held governance coins.
+        let mut funding = update(OutPoint::new(Txid::all_zeros(), 1));
+        funding.output[0].script_pubkey = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
+        let funding_txid = funding.compute_txid();
+        let outsider = update(OutPoint::new(funding_txid, 0));
+        let block = test_block(vec![update(OutPoint::null()), outsider, update(governance_input)]);
         let mut client = flaky_parent_client(block, parent);
         client
             .expect_get_transaction()
-            .with(eq(coinbase.compute_txid()))
+            .with(eq(funding_txid))
             .times(2)
-            .returning(move |_| Ok(coinbase.clone()));
+            .returning(move |_| Ok(funding.clone()));
         let mut indexer = get_indexer_with_mock(client);
         assert!(is_rpc_error(&indexer.process_block(42).await));
         let messages = indexer.process_block(42).await.unwrap();
