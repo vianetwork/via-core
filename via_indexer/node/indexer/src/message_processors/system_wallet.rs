@@ -21,12 +21,12 @@ impl SystemWalletProcessor {
 }
 
 impl SystemWalletProcessor {
-    /// Records one block's rotations, each checked against `wallets` that opened the block.
+    /// Records one block's rotations and applies each to `wallets`, so a later one compares against it.
     pub async fn process_block(
         &self,
         storage: &mut Connection<'_, Indexer>,
         msgs: &[FullInscriptionMessage],
-        wallets: &SystemWallets,
+        wallets: &mut SystemWallets,
     ) -> anyhow::Result<bool> {
         let mut wallets_updated = false;
         for msg in msgs {
@@ -43,6 +43,14 @@ impl SystemWalletProcessor {
             let Some((common, roles)) = rotation else {
                 continue;
             };
+            for (role, addresses) in &roles {
+                match role {
+                    WalletRole::Sequencer => wallets.sequencer = addresses[0].clone(),
+                    WalletRole::Gov => wallets.governance = addresses[0].clone(),
+                    WalletRole::Bridge => wallets.bridge = addresses[0].clone(),
+                    WalletRole::Verifier => wallets.verifiers = addresses.clone(),
+                }
+            }
             // Rows carry authorizing update's ID: reused proposal rotates again.
             let details = SystemWalletsDetails(
                 roles

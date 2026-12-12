@@ -116,7 +116,8 @@ impl L1Indexer {
             Some(wallets.verifiers),
             Some(wallets.governance),
         );
-        let opening = self.indexer.get_state();
+        // Scanner authorizes with block-opening wallets: processor compares with copy it updates.
+        let mut wallets = SystemWallets::clone(&self.indexer.get_state());
 
         // Rotation in block H applies from H+1: batch ends at H.
         let mut messages = Vec::new();
@@ -126,7 +127,7 @@ impl L1Indexer {
             let block_messages = self.indexer.process_block(last_block).await?;
             let rotated = self
                 .system_wallet_processor
-                .process_block(&mut transaction, &block_messages, &opening)
+                .process_block(&mut transaction, &block_messages, &mut wallets)
                 .await?;
             messages.extend(block_messages);
             if rotated {
