@@ -87,6 +87,7 @@ impl ViaNodeBuilder {
     fn add_init_indexer_storage_layer(mut self) -> anyhow::Result<Self> {
         self.node.add_layer(ViaIndexerStorageInitializerLayer::new(
             self.via_indexer_config.via_genesis_config.clone(),
+            self.via_indexer_config.via_btc_watch_config.restart_indexing,
         ));
         Ok(self)
     }

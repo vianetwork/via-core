@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient};
 use via_indexer_dal::{Indexer, IndexerDal};
 use zksync_config::configs::via_consensus::ViaGenesisConfig;
@@ -10,6 +11,8 @@ use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
 pub struct ViaIndexerStorageInitializer {
     pool: ConnectionPool<Indexer>,
     bootstrap: ViaBootstrap,
+    module: &'static str,
+    restart_indexing: bool,
 }
 
 impl ViaIndexerStorageInitializer {
@@ -17,54 +20,44 @@ impl ViaIndexerStorageInitializer {
         pool: ConnectionPool<Indexer>,
         client: Arc<BitcoinClient>,
         config: ViaGenesisConfig,
+        module: &'static str,
+        restart_indexing: bool,
     ) -> Self {
         let bootstrap = ViaBootstrap::new(client, config);
 
-        Self { pool, bootstrap }
+        Self { pool, bootstrap, module, restart_indexing }
     }
 
+    /// Returns the wallets valid after the indexer checkpoint.
+    /// A fresh start or `restart_indexing` deletes all history and wallets and replays from the bootstrap block.
     pub async fn indexer_wallets(&self) -> anyhow::Result<SystemWallets> {
-        if let Some(system_wallets) = self.fetch_indexer_wallets_from_db().await? {
-            return Ok(system_wallets);
+        let mut storage = self.pool.connection().await?;
+        let mut transaction = storage.start_transaction().await?;
+        let checkpoint =
+            transaction.via_indexer_dal().get_last_processed_l1_block(self.module).await?;
+
+        if checkpoint != 0 && !self.restart_indexing {
+            let wallets = transaction
+                .via_wallet_dal()
+                .get_system_wallets_raw(checkpoint as i64)
+                .await?
+                .context("Indexer wallets are missing")?;
+            return SystemWallets::try_from(wallets);
         }
-        self.init_indexer_wallets().await
-    }
 
-    pub async fn init_indexer_wallets(&self) -> anyhow::Result<SystemWallets> {
         let state = self.bootstrap.process_bootstrap_messages().await?;
-
-        let indexer_wallets_details = SystemWalletsDetails::try_from(&state)?;
-
-        self.pool
-            .connection()
-            .await?
+        let start = state.starting_block_number;
+        transaction.via_transactions_dal().delete_transactions(0).await?;
+        transaction.via_indexer_dal().delete_metadata().await?;
+        transaction.via_wallet_dal().delete_wallets().await?;
+        transaction
             .via_wallet_dal()
-            .insert_wallets(&indexer_wallets_details)
+            .insert_wallets(&SystemWalletsDetails::try_from(&state)?, start.into())
             .await?;
+        transaction.via_indexer_dal().init_indexer_metadata(self.module, start).await?;
+        transaction.commit().await?;
 
-        let wallets = state.wallets;
-
-        tracing::info!("Loaded the indexer wallets from bootstrap inscriptions");
-
-        Ok(wallets)
-    }
-
-    async fn fetch_indexer_wallets_from_db(&self) -> anyhow::Result<Option<SystemWallets>> {
-        let system_wallet_raw_opt = self
-            .pool
-            .connection()
-            .await?
-            .via_wallet_dal()
-            .get_system_wallets_raw()
-            .await?;
-
-        let Some(system_wallet_raw) = system_wallet_raw_opt else {
-            return Ok(None);
-        };
-
-        let parsed_system_wallets = SystemWallets::try_from(system_wallet_raw)?;
-        tracing::info!("Loaded the indexer wallets from DB");
-
-        Ok(Some(parsed_system_wallets))
+        tracing::info!("Indexer replays from bootstrap block {start}");
+        Ok(state.wallets)
     }
 }

@@ -9,11 +9,17 @@ pub struct ViaWalletDal<'c, 'a> {
     pub(crate) storage: &'c mut Connection<'a, Indexer>,
 }
 
+// jscpd:ignore-start Indexer DB uses separate DbMarker and sqlx data: Core DAL unusable.
+
+// Adapted from main node ViaWalletDal: same insert, lookup orders by height then id.
+// Rows of one transaction share created_at: it cannot pick newest.
+// https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/lib/dal/src/via_wallet_dal.rs#L12-L90
 impl ViaWalletDal<'_, '_> {
     /// Inserts a new set of wallets.
     pub async fn insert_wallets(
         &mut self,
         wallets_details: &SystemWalletsDetails,
+        l1_block_number: i64,
     ) -> DalResult<()> {
         let mut transaction = self.storage.start_transaction().await?;
 
@@ -29,14 +35,15 @@ impl ViaWalletDal<'_, '_> {
             sqlx::query!(
                 r#"
                 INSERT INTO
-                via_wallets (role, address, tx_hash)
+                via_wallets (role, address, tx_hash, l1_block_number)
                 VALUES
-                ($1, $2, $3)
+                ($1, $2, $3, $4)
                 ON CONFLICT (tx_hash, address, role) DO NOTHING
                 "#,
                 role.to_string(),
                 addresses_str,
                 role_info.txid.to_string(),
+                l1_block_number,
             )
             .instrument("insert_wallet")
             .report_latency()
@@ -48,8 +55,11 @@ impl ViaWalletDal<'_, '_> {
         Ok(())
     }
 
-    /// Fetch the latest system wallets from the DB (raw data).
-    pub async fn get_system_wallets_raw(&mut self) -> DalResult<Option<HashMap<String, String>>> {
+    /// Fetch the system wallets valid after `l1_block_number` from the DB (raw data).
+    pub async fn get_system_wallets_raw(
+        &mut self,
+        l1_block_number: i64,
+    ) -> DalResult<Option<HashMap<String, String>>> {
         let rows = sqlx::query!(
             r#"
             SELECT DISTINCT
@@ -58,10 +68,14 @@ impl ViaWalletDal<'_, '_> {
                 ADDRESS
             FROM
                 VIA_WALLETS
+            WHERE
+                L1_BLOCK_NUMBER <= $1
             ORDER BY
                 ROLE,
-                CREATED_AT DESC
-            "#
+                L1_BLOCK_NUMBER DESC,
+                ID DESC
+            "#,
+            l1_block_number
         )
         .instrument("get_system_wallets_raw")
         .report_latency()
@@ -80,4 +94,18 @@ impl ViaWalletDal<'_, '_> {
 
         Ok(Some(wallets))
     }
+
+    pub async fn delete_wallets(&mut self) -> DalResult<()> {
+        sqlx::query!(
+            r#"
+            DELETE FROM via_wallets
+            "#,
+        )
+        .instrument("delete_wallets")
+        .execute(self.storage)
+        .await?;
+
+        Ok(())
+    }
 }
+// jscpd:ignore-end
