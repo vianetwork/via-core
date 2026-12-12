@@ -133,7 +133,7 @@ guarantees, not instantaneous knowledge of the global Bitcoin tip.
 Extend existing Via owners rather than maintaining a second withdrawal implementation:
 
 - Shared Bitcoin scanning owns inclusion metadata and explicit scan modes. The main watcher ignores withdrawal
-  observations, the public indexer uses best-effort recognition, and the verifier requires complete payment provenance.
+  observations, and the public indexer and the verifier require complete payment provenance.
 - Shared withdrawal and MuSig2 owners perform complete import and fixed monetary construction.
 - The verifier DAL owns durable facts, attempts, reservations and transactional invalidation.
 - Node adapters own HTTP, polling, signer lifetime and reorg scheduling.

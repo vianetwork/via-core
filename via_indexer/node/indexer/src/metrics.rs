@@ -3,10 +3,10 @@ use vise::{Gauge, Metrics};
 #[derive(Debug, Metrics)]
 #[metrics(prefix = "via_verifier_btc_watch")]
 pub struct ViaVerifierBtcWatcherMetrics {
-    /// Last indexed l1 batch number.
+    /// Persisted scan checkpoint: the next scan starts at the following block.
     pub last_indexed_block_number: Gauge<usize>,
 
-    /// Last indexed l1 batch number.
+    /// Bitcoin chain tip, compared with `last_indexed_block_number` to show indexer lag.
     pub current_block_number: Gauge<usize>,
 }
 
