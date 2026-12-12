@@ -123,8 +123,8 @@ impl L1Indexer {
         &mut self,
         storage: &mut Connection<'_, Indexer>,
     ) -> anyhow::Result<()> {
-        if let Some(client) = self.repair_client.clone() {
-            match repair_deposits(client.as_ref(), storage).await {
+        if let Some(client) = self.repair_client.as_deref() {
+            match repair_deposits(client, storage).await {
                 Ok(()) => self.repair_client = None,
                 Err(err) => tracing::error!(
                     "Deposit repair stopped, the next iteration resumes it: {err:#}"

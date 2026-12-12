@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use bitcoin::{hashes::Hash, Txid};
+use bitcoin::{hashes::Hash, Transaction, Txid};
 use via_btc_client::{
     client::BitcoinClient,
     indexer::BitcoinInscriptionIndexer,
@@ -106,11 +106,16 @@ impl L1ToL2MessageProcessor {
             );
 
             let height = u64::from(msg.common.block_height);
-            // Missing transaction means reorg since scan. Error makes loop rescan chunk on next tick.
-            let origin = deposit_origin(self.client.as_ref(), height, msg.common.tx_id)
+            // Missing transaction means reorg since scan.
+            // Error makes loop rescan chunk on next tick.
+            let origin =
+                deposit_origin(self.client.as_ref(), height, msg.common.tx_id, Some(deposit.tx_index))
                 .await?
                 .with_context(|| {
-                    format!("deposit {} is no longer in block {height}", msg.common.tx_id)
+                    format!(
+                        "deposit {} is no longer at index {} in block {height}",
+                        msg.common.tx_id, deposit.tx_index
+                    )
                 })?;
 
             return Ok(Some(Deposit {
@@ -149,15 +154,21 @@ struct DepositOrigin {
 }
 
 /// Reads the Deposit transaction from its block by the ntxid the parser records.
-/// `None` when the block no longer holds it.
+/// `None` when the block no longer holds it at `tx_index`, or anywhere when `tx_index` is unknown.
+/// A live Deposit must keep its scanned position: its canonical hash commits to it.
 async fn deposit_origin(
     client: &dyn BitcoinOps,
     block_height: u64,
     ntxid: Txid,
+    tx_index: Option<usize>,
 ) -> anyhow::Result<Option<DepositOrigin>> {
     let block = client.fetch_block(block_height.into()).await?;
-    let Some(tx) = block.txdata.iter().find(|tx| Txid::from_raw_hash(tx.compute_ntxid()) == ntxid)
-    else {
+    let is_deposit = |tx: &&Transaction| Txid::from_raw_hash(tx.compute_ntxid()) == ntxid;
+    let tx = match tx_index {
+        Some(index) => block.txdata.get(index).filter(is_deposit),
+        None => block.txdata.iter().find(is_deposit),
+    };
+    let Some(tx) = tx else {
         return Ok(None);
     };
     let sender = if tx.is_coinbase() {
@@ -192,7 +203,7 @@ pub(crate) async fn repair_deposits(
         let mut ntxid: [u8; 32] = tx_id.as_slice().try_into()?;
         ntxid.reverse();
         let ntxid = Txid::from_byte_array(ntxid);
-        let origin = deposit_origin(client, block_number as u64, ntxid)
+        let origin = deposit_origin(client, block_number as u64, ntxid, None)
             .await
             .with_context(|| format!("repairing deposit {ntxid}"))?;
         match origin {
@@ -216,10 +227,9 @@ pub(crate) async fn repair_deposits(
 #[cfg(test)]
 mod tests {
     use bitcoin::{
-        absolute::LockTime, block, key::TweakedPublicKey, script::PushBytesBuf,
-        transaction::Version, Address, Amount, Block, BlockHash, CompactTarget,
-        CompressedPublicKey, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Witness,
+        absolute::LockTime, blockdata::constants::genesis_block, key::TweakedPublicKey,
+        script::PushBytesBuf, transaction::Version, Address, Amount, Block, CompressedPublicKey,
+        Network, OutPoint, ScriptBuf, TxIn, TxOut,
     };
     use via_btc_client::inscriber::test_utils::MockBitcoinOps;
 
@@ -232,21 +242,14 @@ mod tests {
     }
 
     fn spend(previous_output: OutPoint, script_sig: ScriptBuf) -> TxIn {
-        TxIn { previous_output, script_sig, sequence: Sequence::MAX, witness: Witness::new() }
+        TxIn { previous_output, script_sig, ..TxIn::default() }
     }
 
     fn block(txdata: Vec<Transaction>) -> Block {
-        Block {
-            header: block::Header {
-                version: block::Version::TWO,
-                prev_blockhash: BlockHash::all_zeros(),
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: BLOCK_TIME,
-                bits: CompactTarget::from_consensus(0),
-                nonce: 0,
-            },
-            txdata,
-        }
+        let mut block = genesis_block(Network::Bitcoin);
+        block.header.time = BLOCK_TIME;
+        block.txdata = txdata;
+        block
     }
 
     #[tokio::test]
@@ -293,10 +296,11 @@ mod tests {
                 ..Default::default()
             };
 
-            let origin = deposit_origin(&client, 1, Txid::from_raw_hash(deposit.compute_ntxid()))
-                .await
-                .unwrap()
-                .unwrap();
+            let origin =
+                deposit_origin(&client, 1, Txid::from_raw_hash(deposit.compute_ntxid()), Some(0))
+                    .await
+                    .unwrap()
+                    .unwrap();
 
             assert_eq!(
                 origin,
@@ -317,17 +321,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coinbase_has_no_sender_and_a_transaction_not_in_the_block_has_no_origin() {
+    async fn coinbase_has_no_sender_and_a_moved_or_missing_transaction_has_no_origin() {
         let coinbase =
             transaction(vec![spend(OutPoint::null(), ScriptBuf::from_bytes(vec![0x51]))], vec![]);
         let client =
             MockBitcoinOps { block: Some(block(vec![coinbase.clone()])), ..Default::default() };
+        let ntxid = Txid::from_raw_hash(coinbase.compute_ntxid());
 
-        let origin = deposit_origin(&client, 1, Txid::from_raw_hash(coinbase.compute_ntxid()))
-            .await
-            .unwrap()
-            .unwrap();
+        let origin = deposit_origin(&client, 1, ntxid, Some(0)).await.unwrap().unwrap();
         assert_eq!(origin.sender, "");
-        assert_eq!(deposit_origin(&client, 1, Txid::all_zeros()).await.unwrap(), None);
+        assert_eq!(origin, deposit_origin(&client, 1, ntxid, None).await.unwrap().unwrap());
+        assert_eq!(deposit_origin(&client, 1, ntxid, Some(1)).await.unwrap(), None);
+        assert_eq!(deposit_origin(&client, 1, Txid::all_zeros(), Some(0)).await.unwrap(), None);
+        assert_eq!(deposit_origin(&client, 1, Txid::all_zeros(), None).await.unwrap(), None);
     }
 }
