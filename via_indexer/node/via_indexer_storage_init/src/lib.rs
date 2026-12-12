@@ -29,7 +29,8 @@ impl ViaIndexerStorageInitializer {
     }
 
     /// Returns the wallets valid after the indexer checkpoint.
-    /// A fresh start or `restart_indexing` deletes all history and wallets and replays from the bootstrap block.
+    /// A fresh start or `restart_indexing` deletes all history and wallets.
+    /// Scanning then resumes at the block after the bootstrap block, where bootstrap wallets apply.
     pub async fn indexer_wallets(&self) -> anyhow::Result<SystemWallets> {
         let mut storage = self.pool.connection().await?;
         let mut transaction = storage.start_transaction().await?;
@@ -57,7 +58,7 @@ impl ViaIndexerStorageInitializer {
         transaction.via_indexer_dal().init_indexer_metadata(self.module, start).await?;
         transaction.commit().await?;
 
-        tracing::info!("Indexer replays from bootstrap block {start}");
+        tracing::info!("Indexer replays the blocks after bootstrap block {start}");
         Ok(state.wallets)
     }
 }
