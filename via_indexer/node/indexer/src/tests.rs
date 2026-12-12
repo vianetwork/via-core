@@ -243,6 +243,20 @@ async fn reused_bridge_proposal_rotates_again() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn same_block_rotation_and_restore_ends_on_restored_wallet() -> anyhow::Result<()> {
+    let fixture = Fixture::new(|chain, old| {
+        let away = chain.governance_update(&old.governance, &p2wpkh(2));
+        let back = chain.governance_update(&old.governance, &old.governance);
+        chain.block(2, 0, vec![away, back]);
+    })
+    .await?;
+    fixture.scan(&[2], &Recorder::default()).await?;
+
+    assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::Result<()> {
     let fixture = Fixture::new(|_, _| {}).await?;
     let legacy = SystemWallets { governance: p2wpkh(2), bridge: taproot(3), ..fixture_wallets() };
