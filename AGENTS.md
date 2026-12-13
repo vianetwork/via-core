@@ -152,8 +152,9 @@ optional. For intentional copies and CI deferral, see `.github/lint/via-structur
 Also run `just via-check-strict` for paths covered by
 `.github/sibling-paths.yml`, `.github/lint/via-structural/ast-grep/rules/` or
 `.github/scripts/check-via-structural-rules.sh`. Its duplication and structural
-gates must pass. It runs `just via-dup-check` first, so it replaces the separate
-duplication run on those paths. Advisory checks do not replace it. Explain false positives
+gates must pass. It runs `just via-dup-check` against the default base first, so
+it replaces the separate duplication run on those paths unless you need `--base`.
+Advisory checks do not replace it. Explain false positives
 rather than suppressing rules without justification.
 
 Documentation-only changes need content and reference checks. The strict path
