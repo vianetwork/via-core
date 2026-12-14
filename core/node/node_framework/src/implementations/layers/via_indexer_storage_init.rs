@@ -1,3 +1,4 @@
+use via_indexer::L1Indexer;
 use via_indexer_storage_init::ViaIndexerStorageInitializer;
 use zksync_config::configs::via_consensus::ViaGenesisConfig;
 
@@ -14,6 +15,7 @@ use crate::{
 #[derive(Debug)]
 pub struct ViaIndexerStorageInitializerLayer {
     via_genesis_config: ViaGenesisConfig,
+    restart_indexing: bool,
 }
 
 #[derive(Debug, FromContext)]
@@ -30,8 +32,11 @@ pub struct Output {
 }
 
 impl ViaIndexerStorageInitializerLayer {
-    pub fn new(via_genesis_config: ViaGenesisConfig) -> Self {
-        Self { via_genesis_config }
+    pub fn new(via_genesis_config: ViaGenesisConfig, restart_indexing: bool) -> Self {
+        Self {
+            via_genesis_config,
+            restart_indexing,
+        }
     }
 }
 
@@ -48,8 +53,13 @@ impl WiringLayer for ViaIndexerStorageInitializerLayer {
         let client = input.btc_client_resource.default;
         let pool = input.indexer_pool.get().await?;
 
-        let initializer =
-            ViaIndexerStorageInitializer::new(pool, client.clone(), self.via_genesis_config);
+        let initializer = ViaIndexerStorageInitializer::new(
+            pool,
+            client.clone(),
+            self.via_genesis_config,
+            L1Indexer::module_name(),
+            self.restart_indexing,
+        );
         let system_wallets = initializer.indexer_wallets().await?;
         let system_wallets_resource = ViaSystemWalletsResource::from(system_wallets);
 
