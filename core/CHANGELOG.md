@@ -17,6 +17,7 @@
 * **via-btc:** reject invalid deposit address lengths ([c058bac](https://github.com/vianetwork/via-core/commit/c058bac44f43dffe3252f723b080abad9115fda6))
 * **via-btc:** serialize main-node Bitcoin recovery ([#404](https://github.com/vianetwork/via-core/issues/404)) ([813fddd](https://github.com/vianetwork/via-core/commit/813fddd858c3db3408e9cd9a216785b2a48bdbff))
 * **via-btc:** stop Bitcoin RPC from blocking async workers and fetch only block hashes ([ba71528](https://github.com/vianetwork/via-core/commit/ba71528609d7b3551f61ca7eb6704d4d8c68b6f3))
+* **via-btc:** synchronize external-node settlement details ([9a76dd3](https://github.com/vianetwork/via-core/commit/9a76dd3b18e427794c3c44c858facf9a95e17059)). When upgrading from 28.1.0, apply the `via_en_execution_timestamp` migration and upgrade the main node before the external node. The migration leaves historical execution times unset.
 * **via-btc:** trace getblockhash like the other RPC methods ([5067739](https://github.com/vianetwork/via-core/commit/50677398c7bcb80cdc83715aecdf5f03b36c82f3))
 * **via-da:** reject malformed Celestia blob IDs and manifests without panicking ([61a6e22](https://github.com/vianetwork/via-core/commit/61a6e2237b3fa2ea2868d3a4002459e9250049e8))
 * **via-verifier:** compact authenticated signing snapshots ([b685036](https://github.com/vianetwork/via-core/commit/b685036325e6587986e9e65798c46cd6bbdc0f33))
