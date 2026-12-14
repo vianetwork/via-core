@@ -26,6 +26,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS cacher
+COPY rust-toolchain ./
 COPY --from=planner /usr/src/via/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json --bin via_indexer_bin
 
