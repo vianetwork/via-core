@@ -24,6 +24,7 @@ impl ViaTransactionsDal<'_, '_> {
                 deposits (
                     priority_id,
                     tx_id,
+                    bitcoin_txid,
                     block_number,
                     sender,
                     receiver,
@@ -33,11 +34,12 @@ impl ViaTransactionsDal<'_, '_> {
                     created_at
                 )
                 VALUES
-                ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 ON CONFLICT (tx_id) DO NOTHING
                 "#,
                 deposit.priority_id,
                 deposit.tx_id,
+                deposit.bitcoin_txid,
                 i64::from(deposit.block_number),
                 deposit.sender,
                 deposit.receiver,
@@ -71,6 +73,42 @@ impl ViaTransactionsDal<'_, '_> {
         .unwrap_or(false);
 
         Ok(exists)
+    }
+
+    /// Deposits stored before `bitcoin_txid` was recorded, as `(block_number, tx_id)`.
+    pub async fn deposits_without_bitcoin_txid(&mut self) -> DalResult<Vec<(i64, Vec<u8>)>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT block_number, tx_id FROM deposits WHERE bitcoin_txid IS NULL ORDER BY block_number
+            "#
+        )
+        .instrument("deposits_without_bitcoin_txid")
+        .fetch_all(self.storage)
+        .await?;
+
+        Ok(rows.into_iter().map(|row| (row.block_number, row.tx_id)).collect())
+    }
+
+    pub async fn set_deposit_origin(
+        &mut self,
+        tx_id: &[u8],
+        sender: &str,
+        bitcoin_txid: &[u8],
+    ) -> DalResult<()> {
+        sqlx::query!(
+            r#"
+            UPDATE deposits SET sender = $2, bitcoin_txid = $3
+            WHERE tx_id = $1 AND bitcoin_txid IS NULL
+            "#,
+            tx_id,
+            sender,
+            bitcoin_txid,
+        )
+        .instrument("set_deposit_origin")
+        .execute(self.storage)
+        .await?;
+
+        Ok(())
     }
 
     async fn delete_all_deposits(&mut self, block_number: i64) -> DalResult<()> {
