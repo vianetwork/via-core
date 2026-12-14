@@ -3,6 +3,14 @@
 ## [28.2.0](https://github.com/vianetwork/via-core/compare/core-v28.1.0...core-v28.2.0) (2026-10-24)
 
 
+### Testnet4 upgrade from 28.1.0
+
+Do not roll out the deposit decoder one node at a time. Follow [ADR 0003](https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/docs/adr/0003-decode-op-return-deposit-pushes.md#coordinated-testnet4-rollout).
+
+1. Before upgrading any role, stop every process that parses, stores, executes or verifies deposits. Include the main node, every external node, verifiers, coordinators and the public indexer. Block restarts and wait for writes to finish.
+2. Record the Bitcoin tip height and hash. Refresh the raw bridge transaction and bootstrap census through that cutoff. Keep all roles stopped if messages or canonical hashes differ or any role cannot participate.
+3. While stopped, apply the settlement migration and upgrade the main node before external nodes. Install and verify the corrected parser in every role before resuming any. Keep old binaries disabled.
+
 ### Features
 
 * **via-verifier:** implement the durable withdrawal lifecycle ([666dc9e](https://github.com/vianetwork/via-core/commit/666dc9e8124502dbbbd109ea3a18712d51db68a8))
