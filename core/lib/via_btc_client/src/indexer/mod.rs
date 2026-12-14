@@ -1,7 +1,11 @@
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{hash_map::Entry, HashMap},
+    sync::Arc,
+};
 
 use bitcoin::{Address, Amount, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, info, instrument};
 
 mod parser;
 pub use parser::{get_eth_address, MessageParser};
@@ -12,8 +16,8 @@ use crate::{
     client::BitcoinClient,
     traits::BitcoinOps,
     types::{
-        BitcoinIndexerResult, BridgeWithdrawal, FullInscriptionMessage, L1ToL2Message,
-        SystemTransactions, TransactionWithMetadata,
+        BitcoinClientResult, BitcoinError, BitcoinIndexerResult, BridgeWithdrawal,
+        FullInscriptionMessage, L1ToL2Message, SystemTransactions, TransactionWithMetadata,
     },
 };
 
@@ -22,21 +26,21 @@ pub mod withdrawal;
 /// Controls withdrawal provenance work independently of deposit and system-message ingestion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WithdrawalScanMode {
-    /// Defer the whole scan on unavailable parents or credible malformed metadata.
-    /// The RPC adapter needs historical transaction availability (normally txindex).
+    /// Fail the whole scan on unavailable parents or credible malformed metadata.
     /// Worst case: one RPC per distinct historical candidate parent per block scan,
     /// including third-party candidates. Same-block parents and repeats are cached.
-    Required,
-    /// Emit verified observations; skip unclassifiable withdrawals, not other messages.
     #[default]
-    BestEffort,
+    Required,
     /// Do not recognize withdrawals or fetch their parents; still parse deposits.
     Ignore,
 }
 
-type WithdrawalParents<'a> = HashMap<Txid, Result<Cow<'a, BitcoinTransaction>, String>>;
+type WithdrawalParents<'a> = HashMap<Txid, Cow<'a, BitcoinTransaction>>;
 
-/// The main indexer struct for processing Bitcoin inscriptions
+/// The main indexer struct for processing Bitcoin inscriptions.
+///
+/// Every role's authoritative Bitcoin node needs `txindex=1` to fetch historical parents.
+/// A failed fetch fails the scan: callers retry the block rather than lose a message.
 #[derive(Debug, Clone)]
 pub struct BitcoinInscriptionIndexer {
     client: Arc<dyn BitcoinOps>,
@@ -134,24 +138,11 @@ impl BitcoinInscriptionIndexer {
         let mut system_txs = self.extract_important_transactions(&block.txdata);
 
         // Parse protocol upgrade messages (Upgrade system contracts, bridge addresses, sequencer address)
-        if !system_txs.governance_txs.is_empty() {
-            let parsed_messages: Vec<_> = system_txs
-                .governance_txs
-                .iter()
-                .flat_map(|tx| {
-                    self.parser
-                        .parse_protocol_upgrade_transactions(tx, block_height)
-                })
-                .collect();
-
-            let mut messages = vec![];
-            for message in parsed_messages {
-                if self.is_valid_gov_message(&message).await {
-                    messages.push(message);
-                }
+        for tx in &system_txs.governance_txs {
+            let messages = self.parser.parse_protocol_upgrade_transactions(tx, block_height);
+            if !messages.is_empty() && self.spends_from_governance(&tx.tx).await? {
+                valid_messages.extend(messages);
             }
-
-            valid_messages.extend(messages);
         }
 
         if !system_txs.system_txs.is_empty() {
@@ -191,7 +182,7 @@ impl BitcoinInscriptionIndexer {
                     block
                         .txdata
                         .iter()
-                        .map(|tx| (tx.compute_txid(), Ok(Cow::Borrowed(tx)))),
+                        .map(|tx| (tx.compute_txid(), Cow::Borrowed(tx))),
                 );
             }
             for tx in &mut system_txs.bridge_txs {
@@ -204,36 +195,17 @@ impl BitcoinInscriptionIndexer {
                         matches!(message, FullInscriptionMessage::BridgeWithdrawal(_))
                     })
                 {
-                    let prevouts = self
-                        .verified_withdrawal_prevouts(&tx.tx, &mut parents)
-                        .await
-                        .map_err(|err| {
-                            crate::types::BitcoinError::InvalidTransaction(err.to_string())
-                        })?;
+                    let prevouts = self.verified_withdrawal_prevouts(&tx.tx, &mut parents).await?;
                     if self.has_bridge_input(&prevouts) {
-                        return Err(crate::types::BitcoinError::InvalidTransaction(
-                            "Credible bridge withdrawal has incomplete metadata; defer scan".into(),
-                        )
+                        return Err(BitcoinError::InvalidTransaction(format!(
+                            "Bridge withdrawal {} in block {block_height} has incomplete metadata; scan halted",
+                            tx.tx.compute_txid(),
+                        ))
                         .into());
                     }
                 }
                 for mut message in parsed {
-                    let valid = match self
-                        .is_valid_bridge_message(&mut message, &mut parents)
-                        .await
-                    {
-                        Ok(valid) => valid,
-                        Err(err) if self.withdrawal_mode == WithdrawalScanMode::BestEffort => {
-                            warn!("Skipping unclassifiable withdrawal: {err}");
-                            false
-                        }
-                        Err(err) => {
-                            return Err(crate::types::BitcoinError::InvalidTransaction(
-                                err.to_string(),
-                            )
-                            .into())
-                        }
-                    };
+                    let valid = self.is_valid_bridge_message(&mut message, &mut parents).await?;
                     if valid {
                         if let FullInscriptionMessage::BridgeWithdrawal(withdrawal) = &mut message {
                             withdrawal.input.block_hash = Some(block_hash);
@@ -408,7 +380,7 @@ impl BitcoinInscriptionIndexer {
         &self,
         message: &mut FullInscriptionMessage,
         parents: &mut WithdrawalParents<'_>,
-    ) -> anyhow::Result<bool> {
+    ) -> BitcoinClientResult<bool> {
         match message {
             FullInscriptionMessage::L1ToL2Message(m) => Ok(self.is_valid_l1_to_l2_transfer(m)),
             FullInscriptionMessage::BridgeWithdrawal(m) => {
@@ -421,18 +393,18 @@ impl BitcoinInscriptionIndexer {
         }
     }
 
-    async fn is_valid_gov_message(&self, message: &FullInscriptionMessage) -> bool {
-        let maybe_input = match message {
-            FullInscriptionMessage::SystemContractUpgrade(m) => m.input.inputs.first(),
-            FullInscriptionMessage::UpdateBridge(m) => m.input.inputs.first(),
-            FullInscriptionMessage::UpdateSequencer(m) => m.input.inputs.first(),
-            FullInscriptionMessage::UpdateGovernance(m) => m.input.inputs.first(),
-            _ => return false,
+    #[instrument(skip(self, tx), target = "bitcoin_indexer")]
+    async fn spends_from_governance(&self, tx: &BitcoinTransaction) -> BitcoinClientResult<bool> {
+        let first_input = tx.input.first().map(|input| &input.previous_output);
+        // Coinbase input spends no output: never governance.
+        let Some(outpoint) = first_input.filter(|outpoint| !outpoint.is_null()) else {
+            return Ok(false);
         };
-
-        self.is_valid_gov_upgrade(maybe_input)
-            .await
-            .unwrap_or(false)
+        let tx = self.client.get_transaction(&outpoint.txid).await?;
+        Ok(tx
+            .output
+            .get(outpoint.vout as usize)
+            .is_some_and(|txout| txout.script_pubkey == self.wallets.governance.script_pubkey()))
     }
 
     #[instrument(skip(self, message), target = "bitcoin_indexer")]
@@ -464,7 +436,7 @@ impl BitcoinInscriptionIndexer {
         &self,
         message: &mut BridgeWithdrawal,
         parents: &mut WithdrawalParents<'_>,
-    ) -> anyhow::Result<bool> {
+    ) -> BitcoinClientResult<bool> {
         let prevouts = self
             .verified_withdrawal_prevouts(&message.input.transaction, parents)
             .await?;
@@ -487,46 +459,29 @@ impl BitcoinInscriptionIndexer {
         &self,
         transaction: &BitcoinTransaction,
         parents: &mut WithdrawalParents<'_>,
-    ) -> anyhow::Result<Vec<(OutPoint, bitcoin::TxOut)>> {
+    ) -> BitcoinClientResult<Vec<(OutPoint, bitcoin::TxOut)>> {
         let mut prevouts = Vec::with_capacity(transaction.input.len());
-        for input in &transaction.input {
+        // Coinbase input spends no output: no parent to fetch.
+        for input in transaction.input.iter().filter(|input| !input.previous_output.is_null()) {
             let outpoint = input.previous_output;
-            if let std::collections::hash_map::Entry::Vacant(entry) = parents.entry(outpoint.txid) {
-                let parent = self
-                    .client
-                    .get_transaction(&outpoint.txid)
-                    .await
-                    .map_err(|err| err.to_string())
-                    .and_then(|parent| {
-                        if parent.compute_txid() == outpoint.txid {
-                            Ok(Cow::Owned(parent))
-                        } else {
-                            Err("Parent transaction ID mismatch".into())
-                        }
-                    });
-                entry.insert(parent);
-            }
-            let parent = parents[&outpoint.txid]
-                .as_ref()
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let txout = parent
-                .output
-                .get(outpoint.vout as usize)
-                .ok_or_else(|| anyhow::anyhow!("Withdrawal parent output unavailable"))?;
+            let parent = match parents.entry(outpoint.txid) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let parent = self.client.get_transaction(&outpoint.txid).await?;
+                    if parent.compute_txid() != outpoint.txid {
+                        return Err(BitcoinError::InvalidTransaction(
+                            "Parent transaction ID mismatch".into(),
+                        ));
+                    }
+                    entry.insert(Cow::Owned(parent))
+                }
+            };
+            let txout = parent.output.get(outpoint.vout as usize).ok_or_else(|| {
+                BitcoinError::InvalidTransaction("Withdrawal parent output unavailable".into())
+            })?;
             prevouts.push((outpoint, txout.clone()));
         }
         Ok(prevouts)
-    }
-
-    #[instrument(skip(self, outpoint_opt), target = "bitcoin_indexer")]
-    async fn is_valid_gov_upgrade(&self, outpoint_opt: Option<&OutPoint>) -> anyhow::Result<bool> {
-        if let Some(outpoint) = outpoint_opt {
-            let tx = self.client.get_transaction(&outpoint.txid).await?;
-            if let Some(txout) = tx.output.get(outpoint.vout as usize) {
-                return Ok(txout.script_pubkey == self.wallets.governance.script_pubkey());
-            }
-        }
-        Ok(false)
     }
 
     async fn get_l1_batch_number_from_proof_tx_id(
@@ -642,8 +597,79 @@ mod tests {
             client: Arc::new(mock_client),
             parser: MessageParser::new(Network::Testnet),
             wallets,
-            withdrawal_mode: WithdrawalScanMode::Required,
+            withdrawal_mode: WithdrawalScanMode::default(),
         }
+    }
+
+    fn test_block(txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: Header {
+                version: Default::default(),
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 0,
+                bits: Default::default(),
+                nonce: 0,
+            },
+            txdata,
+        }
+    }
+
+    fn test_tx(input: Vec<TxIn>, output: Vec<TxOut>) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input,
+            output,
+        }
+    }
+
+    fn spend(previous_output: OutPoint) -> TxIn {
+        TxIn { previous_output, ..TxIn::default() }
+    }
+
+    fn withdrawal_metadata() -> TxOut {
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::new_op_return(
+                bitcoin::script::PushBytesBuf::try_from(
+                    [b"VIA_WI\0".as_slice(), &[1; 10]].concat(),
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// Spends `parent:0` into a payment carrying complete withdrawal metadata.
+    fn withdrawal_payment(parent: &Transaction) -> Transaction {
+        test_tx(
+            vec![spend(OutPoint::new(parent.compute_txid(), 0))],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(9_000),
+                    script_pubkey: get_test_addr().script_pubkey(),
+                },
+                withdrawal_metadata(),
+            ],
+        )
+    }
+
+    fn parent_unavailable(_: &Txid) -> BitcoinClientResult<Transaction> {
+        Err(types::BitcoinError::Rpc("parent unavailable".into()))
+    }
+
+    fn is_rpc_error<T>(result: &BitcoinIndexerResult<T>) -> bool {
+        matches!(result, Err(types::IndexerError::BitcoinClientError(types::BitcoinError::Rpc(_))))
+    }
+
+    /// Serves `block`, fails the first parent lookup, then serves `parent`.
+    fn flaky_parent_client(block: Block, parent: Transaction) -> MockBitcoinOps {
+        let txid = parent.compute_txid();
+        let mut client = MockBitcoinOps::new();
+        client.expect_fetch_block().returning(move |_| Ok(block.clone()));
+        client.expect_get_transaction().with(eq(txid)).times(1).returning(parent_unavailable);
+        client.expect_get_transaction().with(eq(txid)).times(1).return_once(move |_| Ok(parent));
+        client
     }
 
     #[tokio::test]
@@ -696,23 +722,8 @@ mod tests {
             witness: Witness::from_slice(&[vec![0; 64], keypair.public_key().serialize().to_vec()]),
             ..TxIn::default()
         });
-        let transaction = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: inputs,
-            output: vec![],
-        };
-        let block = Block {
-            header: Header {
-                version: Default::default(),
-                prev_blockhash: BlockHash::all_zeros(),
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: 42,
-                bits: Default::default(),
-                nonce: 7,
-            },
-            txdata: vec![transaction.clone()],
-        };
+        let transaction = test_tx(inputs, vec![]);
+        let block = test_block(vec![transaction.clone()]);
         let scanned_hash = block.block_hash();
         let common = |message: FullInscriptionMessage| match message {
             FullInscriptionMessage::ProofDAReference(proof) => proof.common,
@@ -725,11 +736,7 @@ mod tests {
         for message in parsed {
             assert_eq!(common(message).block_hash, None);
         }
-        for mode in [
-            WithdrawalScanMode::Ignore,
-            WithdrawalScanMode::BestEffort,
-            WithdrawalScanMode::Required,
-        ] {
+        for mode in [WithdrawalScanMode::Ignore, WithdrawalScanMode::Required] {
             let mut client = MockBitcoinOps::new();
             let scanned_block = block.clone();
             client
@@ -770,43 +777,34 @@ mod tests {
             None,
             Network::Testnet,
         );
-        for mode in [
-            WithdrawalScanMode::Ignore,
-            WithdrawalScanMode::BestEffort,
-            WithdrawalScanMode::Required,
+        let ordinary = OutPoint::new(Txid::all_zeros(), 0);
+        for (mode, previous_output, lookups) in [
+            (WithdrawalScanMode::Ignore, ordinary, 0),
+            (WithdrawalScanMode::Required, ordinary, 1),
+            (WithdrawalScanMode::Required, OutPoint::null(), 0),
         ] {
             for malformed in [false, true] {
                 let metadata = if malformed {
-                    b"VIA_WI".to_vec()
+                    TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(b"VIA_WI") }
                 } else {
-                    [b"VIA_WI\0".as_slice(), &[1; 10]].concat()
+                    withdrawal_metadata()
                 };
-                let mut candidate = Transaction {
-                    version: transaction::Version::TWO,
-                    lock_time: absolute::LockTime::ZERO,
-                    input: vec![TxIn::default()],
-                    output: vec![
+                let mut candidate = test_tx(
+                    vec![spend(previous_output)],
+                    vec![
                         TxOut {
                             value: Amount::from_sat(100_000),
                             script_pubkey: bridge.script_pubkey(),
                         },
-                        TxOut {
-                            value: Amount::ZERO,
-                            script_pubkey: ScriptBuf::new_op_return(
-                                bitcoin::script::PushBytesBuf::try_from(metadata).unwrap(),
-                            ),
-                        },
+                        metadata,
                     ],
-                };
-                // An unrelated deposit on the same transaction must survive skipping
-                // its withdrawal classification, as must a separate deposit transaction.
+                );
+                // Unrelated deposit on candidate and separate one survive withdrawal rejection.
                 candidate.input[0].witness =
                     parser::tests::inscription_witness(&[0x83; 20], &[0; 20]);
-                let deposit = Transaction {
-                    version: transaction::Version::TWO,
-                    lock_time: absolute::LockTime::ZERO,
-                    input: vec![TxIn::default()],
-                    output: vec![
+                let deposit = test_tx(
+                    vec![TxIn::default()],
+                    vec![
                         TxOut {
                             value: Amount::from_sat(100_000),
                             script_pubkey: bridge.script_pubkey(),
@@ -816,39 +814,18 @@ mod tests {
                             script_pubkey: ScriptBuf::new_op_return([0x81; 20]),
                         },
                     ],
-                };
-                let block = Block {
-                    header: Header {
-                        version: Default::default(),
-                        prev_blockhash: BlockHash::all_zeros(),
-                        merkle_root: TxMerkleNode::all_zeros(),
-                        time: 0,
-                        bits: Default::default(),
-                        nonce: 0,
-                    },
-                    txdata: vec![candidate, deposit],
-                };
+                );
+                let block = test_block(vec![candidate, deposit]);
                 let mut client = MockBitcoinOps::new();
                 client
                     .expect_fetch_block()
                     .returning(move |_| Ok(block.clone()));
-                let lookups = usize::from(
-                    mode != WithdrawalScanMode::Ignore
-                        && (!malformed || mode == WithdrawalScanMode::Required),
-                );
-                client
-                    .expect_get_transaction()
-                    .times(lookups)
-                    .returning(|_| {
-                        Err(types::BitcoinError::InvalidTransaction(
-                            "parent unavailable".into(),
-                        ))
-                    });
+                client.expect_get_transaction().times(lookups).returning(parent_unavailable);
                 let mut indexer = get_indexer_with_mock(client).with_withdrawal_mode(mode);
                 Arc::make_mut(&mut indexer.wallets).bridge = bridge.clone();
                 let result = indexer.process_blocks(42, 42).await;
-                if mode == WithdrawalScanMode::Required {
-                    assert!(result.is_err());
+                if lookups == 1 {
+                    assert!(is_rpc_error(&result));
                 } else {
                     let messages = result.unwrap();
                     let receivers: Vec<_> = messages
@@ -874,158 +851,65 @@ mod tests {
 
     #[tokio::test]
     async fn same_block_parents_preserve_verified_mixed_input_payments_without_rpc() {
-        for mode in [WithdrawalScanMode::Required, WithdrawalScanMode::BestEffort] {
-            let parent = Transaction {
-                version: transaction::Version::TWO,
-                lock_time: absolute::LockTime::ZERO,
-                input: vec![TxIn::default()],
-                output: vec![
-                    TxOut {
-                        value: Amount::from_sat(10_000),
-                        script_pubkey: ScriptBuf::new(),
-                    },
-                    TxOut {
-                        value: Amount::from_sat(10_000),
-                        script_pubkey: get_test_addr().script_pubkey(),
-                    },
-                ],
-            };
-            let payment = Transaction {
-                version: transaction::Version::TWO,
-                lock_time: absolute::LockTime::ZERO,
-                input: [0, 1]
-                    .into_iter()
-                    .map(|vout| TxIn {
-                        previous_output: OutPoint {
-                            txid: parent.compute_txid(),
-                            vout,
-                        },
-                        ..TxIn::default()
-                    })
-                    .collect(),
-                output: vec![
-                    TxOut {
-                        value: Amount::from_sat(19_000),
-                        script_pubkey: get_test_addr().script_pubkey(),
-                    },
-                    TxOut {
-                        value: Amount::ZERO,
-                        script_pubkey: ScriptBuf::new_op_return(
-                            bitcoin::script::PushBytesBuf::try_from(
-                                [b"VIA_WI\0".as_slice(), &[1; 10]].concat(),
-                            )
-                            .unwrap(),
-                        ),
-                    },
-                ],
-            };
-            let block = Block {
-                header: Header {
-                    version: Default::default(),
-                    prev_blockhash: BlockHash::all_zeros(),
-                    merkle_root: TxMerkleNode::all_zeros(),
-                    time: 0,
-                    bits: Default::default(),
-                    nonce: 0,
+        let parent = test_tx(
+            vec![TxIn::default()],
+            vec![
+                TxOut { value: Amount::from_sat(10_000), script_pubkey: ScriptBuf::new() },
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: get_test_addr().script_pubkey(),
                 },
-                txdata: vec![parent.clone(), payment.clone()],
-            };
-            let mut client = MockBitcoinOps::new();
-            client
-                .expect_fetch_block()
-                .returning(move |_| Ok(block.clone()));
-            client.expect_get_transaction().times(0);
-            let mut indexer = get_indexer_with_mock(client).with_withdrawal_mode(mode);
-            let messages = indexer.process_blocks(42, 42).await.unwrap();
-            let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice()
-            else {
-                panic!("expected complete mixed-input observation, got {messages:?}");
-            };
-            assert_eq!(observation.input.transaction, payment);
-            assert_eq!(observation.common.tx_id, payment.compute_txid());
-            assert_eq!(
-                observation.input.prevouts,
-                payment
-                    .input
-                    .iter()
-                    .zip(&parent.output)
-                    .map(|(input, output)| (input.previous_output, output.clone()))
-                    .collect::<Vec<_>>()
-            );
-        }
+            ],
+        );
+        let payment = test_tx(
+            [0, 1]
+                .into_iter()
+                .map(|vout| spend(OutPoint::new(parent.compute_txid(), vout)))
+                .collect(),
+            vec![
+                TxOut {
+                    value: Amount::from_sat(19_000),
+                    script_pubkey: get_test_addr().script_pubkey(),
+                },
+                withdrawal_metadata(),
+            ],
+        );
+        let block = test_block(vec![parent.clone(), payment.clone()]);
+        let mut client = MockBitcoinOps::new();
+        client.expect_fetch_block().returning(move |_| Ok(block.clone()));
+        client.expect_get_transaction().times(0);
+        let mut indexer = get_indexer_with_mock(client);
+        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice() else {
+            panic!("expected complete mixed-input observation, got {messages:?}");
+        };
+        assert_eq!(observation.input.transaction, payment);
+        assert_eq!(observation.common.tx_id, payment.compute_txid());
+        assert_eq!(
+            observation.input.prevouts,
+            payment
+                .input
+                .iter()
+                .zip(&parent.output)
+                .map(|(input, output)| (input.previous_output, output.clone()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
     async fn withdrawal_parent_unavailability_defers_and_retry_retains_whole_payment() {
-        let parent = BitcoinTransaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn::default()],
-            output: vec![TxOut {
+        let parent = test_tx(
+            vec![TxIn::default()],
+            vec![TxOut {
                 value: Amount::from_sat(10_000),
                 script_pubkey: get_test_addr().script_pubkey(),
             }],
-        };
-        let payment = BitcoinTransaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: parent.compute_txid(),
-                    vout: 0,
-                },
-                ..TxIn::default()
-            }],
-            output: vec![
-                TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: get_test_addr().script_pubkey(),
-                },
-                TxOut {
-                    value: Amount::ZERO,
-                    script_pubkey: ScriptBuf::new_op_return(
-                        bitcoin::script::PushBytesBuf::try_from(
-                            [b"VIA_WI\0".as_slice(), &[1; 10]].concat(),
-                        )
-                        .unwrap(),
-                    ),
-                },
-            ],
-        };
-        let block = Block {
-            header: Header {
-                version: Default::default(),
-                prev_blockhash: BlockHash::all_zeros(),
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: 0,
-                bits: Default::default(),
-                nonce: 0,
-            },
-            txdata: vec![payment.clone()],
-        };
+        );
+        let payment = withdrawal_payment(&parent);
+        let block = test_block(vec![payment.clone()]);
         let block_hash = block.block_hash();
-        let mut client = MockBitcoinOps::new();
-        client
-            .expect_fetch_block()
-            .returning(move |_| Ok(block.clone()));
-        let mut sequence = mockall::Sequence::new();
-        client
-            .expect_get_transaction()
-            .times(1)
-            .in_sequence(&mut sequence)
-            .returning(|_| {
-                Err(types::BitcoinError::InvalidTransaction(
-                    "parent unavailable".into(),
-                ))
-            });
-        let verified_parent = parent.clone();
-        client
-            .expect_get_transaction()
-            .times(1)
-            .in_sequence(&mut sequence)
-            .returning(move |_| Ok(verified_parent.clone()));
-        let mut indexer = get_indexer_with_mock(client);
-        assert!(indexer.process_blocks(42, 42).await.is_err());
+        let mut indexer = get_indexer_with_mock(flaky_parent_client(block, parent.clone()));
+        assert!(is_rpc_error(&indexer.process_blocks(42, 42).await));
         let messages = indexer.process_blocks(42, 42).await.unwrap();
         let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice() else {
             panic!("expected bridge payment");
@@ -1039,12 +923,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn governance_lookup_error_defers_scan_and_coinbase_needs_no_lookup() {
+        let update = |previous_output| {
+            test_tx(
+                vec![spend(previous_output)],
+                vec![
+                    TxOut {
+                        value: Amount::from_sat(1_000),
+                        script_pubkey: get_test_addr().script_pubkey(),
+                    },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: ScriptBuf::new_op_return(
+                            bitcoin::script::PushBytesBuf::try_from(
+                                format!("VIA_PROTOCOL:SEQ:{}", get_test_addr()).into_bytes(),
+                            )
+                            .unwrap(),
+                        ),
+                    },
+                ],
+            )
+        };
+        let parent = update(OutPoint::new(Txid::all_zeros(), 0));
+        let governance_input = OutPoint::new(parent.compute_txid(), 0);
+        // Funding output pays non-governance script: sender never held governance coins.
+        let mut funding = update(OutPoint::new(Txid::all_zeros(), 1));
+        funding.output[0].script_pubkey = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
+        let funding_txid = funding.compute_txid();
+        let outsider = update(OutPoint::new(funding_txid, 0));
+        let block = test_block(vec![update(OutPoint::null()), outsider, update(governance_input)]);
+        let mut client = flaky_parent_client(block, parent);
+        client
+            .expect_get_transaction()
+            .with(eq(funding_txid))
+            .times(2)
+            .returning(move |_| Ok(funding.clone()));
+        let mut indexer = get_indexer_with_mock(client);
+        assert!(is_rpc_error(&indexer.process_block(42).await));
+        let messages = indexer.process_block(42).await.unwrap();
+        let [FullInscriptionMessage::UpdateSequencer(update)] = messages.as_slice() else {
+            panic!("expected one governance message, got {messages:?}");
+        };
+        assert_eq!(update.input.inputs, vec![governance_input]);
+    }
+
+    #[tokio::test]
     async fn third_party_metadata_does_not_create_a_bridge_observation() {
-        let parent = BitcoinTransaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn::default()],
-            output: vec![
+        let parent = test_tx(
+            vec![TxIn::default()],
+            vec![
                 TxOut {
                     value: Amount::from_sat(10_000),
                     script_pubkey: ScriptBuf::new(),
@@ -1054,33 +981,8 @@ mod tests {
                     script_pubkey: get_test_addr().script_pubkey(),
                 },
             ],
-        };
-        let mut tx = BitcoinTransaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: parent.compute_txid(),
-                    vout: 0,
-                },
-                ..TxIn::default()
-            }],
-            output: vec![
-                TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: get_test_addr().script_pubkey(),
-                },
-                TxOut {
-                    value: Amount::ZERO,
-                    script_pubkey: ScriptBuf::new_op_return(
-                        bitcoin::script::PushBytesBuf::try_from(
-                            [b"VIA_WI\0".as_slice(), &[1; 10]].concat(),
-                        )
-                        .unwrap(),
-                    ),
-                },
-            ],
-        };
+        );
+        let mut tx = withdrawal_payment(&parent);
         let mut client = MockBitcoinOps::new();
         client
             .expect_get_transaction()
@@ -1095,13 +997,7 @@ mod tests {
             .is_valid_bridge_message(&mut message, &mut WithdrawalParents::new())
             .await
             .unwrap());
-        tx.input.push(TxIn {
-            previous_output: OutPoint {
-                txid: tx.input[0].previous_output.txid,
-                vout: 1,
-            },
-            ..TxIn::default()
-        });
+        tx.input.push(spend(OutPoint::new(tx.input[0].previous_output.txid, 1)));
         let mut mixed = indexer
             .parser
             .parse_op_return_withdrawal(&tx, 42, &indexer.wallets)
@@ -1124,26 +1020,13 @@ mod tests {
     async fn test_are_blocks_connected() {
         let parent_hash = BlockHash::all_zeros();
         let child_hash = BlockHash::all_zeros();
-        let mock_block = Block {
-            header: Header {
-                version: Default::default(),
-                prev_blockhash: parent_hash,
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: 0,
-                bits: Default::default(),
-                nonce: 0,
-            },
-            txdata: vec![],
-        };
+        let mock_block = test_block(vec![]);
 
         let mut mock_client = MockBitcoinOps::new();
         mock_client
             .expect_fetch_block_by_hash()
             .with(eq(child_hash))
             .returning(move |_| Ok(mock_block.clone()));
-        mock_client
-            .expect_get_network()
-            .returning(|| Network::Testnet);
 
         let indexer = get_indexer_with_mock(mock_client);
 
@@ -1157,11 +1040,9 @@ mod tests {
     #[tokio::test]
     async fn malformed_bridge_metadata_defers_but_unrelated_metadata_does_not() {
         for bridge_spend in [true, false] {
-            let parent = Transaction {
-                version: transaction::Version::TWO,
-                lock_time: absolute::LockTime::ZERO,
-                input: vec![TxIn::default()],
-                output: vec![TxOut {
+            let parent = test_tx(
+                vec![TxIn::default()],
+                vec![TxOut {
                     value: Amount::from_sat(10_000),
                     script_pubkey: if bridge_spend {
                         get_test_addr().script_pubkey()
@@ -1169,33 +1050,15 @@ mod tests {
                         ScriptBuf::new()
                     },
                 }],
-            };
-            let payment = Transaction {
-                version: transaction::Version::TWO,
-                lock_time: absolute::LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: parent.compute_txid(),
-                        vout: 0,
-                    },
-                    ..TxIn::default()
-                }],
-                output: vec![TxOut {
+            );
+            let payment = test_tx(
+                vec![spend(OutPoint::new(parent.compute_txid(), 0))],
+                vec![TxOut {
                     value: Amount::ZERO,
                     script_pubkey: ScriptBuf::new_op_return(b"VIA_WI"),
                 }],
-            };
-            let block = Block {
-                header: Header {
-                    version: Default::default(),
-                    prev_blockhash: BlockHash::all_zeros(),
-                    merkle_root: TxMerkleNode::all_zeros(),
-                    time: 0,
-                    bits: Default::default(),
-                    nonce: 0,
-                },
-                txdata: vec![payment],
-            };
+            );
+            let block = test_block(vec![payment]);
             let mut client = MockBitcoinOps::new();
             client
                 .expect_fetch_block()
@@ -1220,11 +1083,9 @@ mod tests {
 
         let mut op_return_script = vec![0x6a, 0x13];
         op_return_script.extend([0x55; 19]);
-        let malformed_transaction = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn::default()],
-            output: vec![
+        let malformed_transaction = test_tx(
+            vec![TxIn::default()],
+            vec![
                 TxOut {
                     value: Amount::from_sat(100_000),
                     script_pubkey: get_test_addr().script_pubkey(),
@@ -1234,7 +1095,7 @@ mod tests {
                     script_pubkey: ScriptBuf::from_bytes(op_return_script),
                 },
             ],
-        };
+        );
         let mut valid_transaction = malformed_transaction.clone();
         valid_transaction.output[1].script_pubkey = ScriptBuf::new_op_return([0x81; 20]);
         let mut malformed_receiver = malformed_transaction.clone();
@@ -1242,36 +1103,24 @@ mod tests {
             parser::tests::inscription_witness(&[0x55; 19], &[0; 20]);
         let mut malformed_withdrawal = malformed_transaction.clone();
         malformed_withdrawal.output[1].script_pubkey = ScriptBuf::new_op_return(b"VIA_WI");
-        let unrelated_parent = Transaction {
-            version: transaction::Version::TWO,
-            lock_time: absolute::LockTime::ZERO,
-            input: vec![TxIn::default()],
-            output: vec![TxOut {
+        let unrelated_parent = test_tx(
+            vec![TxIn::default()],
+            vec![TxOut {
                 value: Amount::from_sat(100_000),
                 script_pubkey: ScriptBuf::new(),
             }],
-        };
+        );
         malformed_withdrawal.input[0].previous_output = OutPoint {
             txid: unrelated_parent.compute_txid(),
             vout: 0,
         };
 
-        let mock_block = Block {
-            header: Header {
-                version: Default::default(),
-                prev_blockhash: BlockHash::all_zeros(),
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: 0,
-                bits: Default::default(),
-                nonce: 0,
-            },
-            txdata: vec![
-                malformed_transaction,
-                malformed_receiver,
-                malformed_withdrawal,
-                valid_transaction,
-            ],
-        };
+        let mock_block = test_block(vec![
+            malformed_transaction,
+            malformed_receiver,
+            malformed_withdrawal,
+            valid_transaction,
+        ]);
 
         let mut mock_client = MockBitcoinOps::new();
         mock_client

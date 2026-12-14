@@ -205,7 +205,7 @@ RPC fallback. The current coordinator fetches its proposal parents through that 
 withdrawal scanning: its RPC needs historical full transactions, normally Bitcoin Core with `txindex=1` and the relevant
 history available. Missing parents defer the scan; supplied signing parents do not satisfy this separate watcher
 dependency. Same-block parents and repeated lookups are cached, but third-party metadata can still impose
-historical-parent RPC work. The main-node watcher ignores withdrawals; the public indexer uses best-effort recognition
+historical-parent RPC work. The main-node watcher ignores withdrawals; the public indexer uses the same required scanning
 and is not the verifier's authority.
 
 A recognized `VIA_WI` payment needs verified bridge-input provenance. Unknown, conflicting or nonconforming payments
