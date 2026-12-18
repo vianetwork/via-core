@@ -27,7 +27,7 @@ leaves the verifier visibly stopped at that batch until a separately decided rec
 deposit-order disagreement each yield no verdict. Neither establishes that the inscribed batch is invalid: the proof's
 public inputs come from the package, and the deposit comparison depends on this node's own index. The verifier therefore
 approves a batch or stops at it, and a batch without a local verdict cannot finalize. Recording rejections again
-requires the binding selected in #397’s statement-binding decision.
+requires the binding selected in ADR 0022.
 
 **Proof-free operation is a verifier-side development mode.** Local end-to-end runs without a prover are required. The
 verifier's own configuration enables this mode, never the proof package. It refuses non-regtest/non-development networks
@@ -80,8 +80,8 @@ that is a comparison mechanism, not proof of Via's binding.
 Sufficient binding is a separate required follow-up design task. It blocks historical trust claims and withdrawal
 activation. This ADR selects no binding design, historical checkpoint or activation order.
 
-The subsequent [#397’s statement-binding decision](https://github.com/vianetwork/via-core/blob/caa3000e57a5e8ccafe5a9741bb774204063d4ce/docs/adr/0008-bind-proofs-by-chaining-verified-commitments.md) selects commitment chaining with root
-openings. It does not discharge the binding proof obligations or select an anchor, failed-opening outcome, historical
-range or activation order.
+[ADR 0022](0022-bind-proofs-to-inscribed-batches.md) selects commitment chaining with root openings.
+The design still needs offline evidence. A failed opening gives no verdict under the current policy. The anchor,
+historical range and activation order remain open.
 
 The decision records accepted policy, not implementation or deployment.
