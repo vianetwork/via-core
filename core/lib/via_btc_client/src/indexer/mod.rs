@@ -400,11 +400,28 @@ impl BitcoinInscriptionIndexer {
         let Some(outpoint) = first_input.filter(|outpoint| !outpoint.is_null()) else {
             return Ok(false);
         };
-        let tx = self.client.get_transaction(&outpoint.txid).await?;
-        Ok(tx
-            .output
-            .get(outpoint.vout as usize)
-            .is_some_and(|txout| txout.script_pubkey == self.wallets.governance.script_pubkey()))
+        let parent = self.fetch_parent(outpoint).await?;
+        let output = parent
+            .tx_out(outpoint.vout as usize)
+            .map_err(|_| BitcoinError::InvalidOutpoint(outpoint.to_string()))?;
+        Ok(output.script_pubkey == self.wallets.governance.script_pubkey())
+    }
+
+    async fn fetch_parent(&self, outpoint: &OutPoint) -> BitcoinClientResult<BitcoinTransaction> {
+        let parent =
+            self.client.get_transaction(&outpoint.txid).await.map_err(|err| match err {
+                BitcoinError::Rpc(message) => {
+                    BitcoinError::Rpc(format!("Failed to fetch parent {outpoint}: {message}"))
+                }
+                other => other,
+            })?;
+        let actual = parent.compute_txid();
+        if actual != outpoint.txid {
+            return Err(BitcoinError::InvalidTransaction(format!(
+                "Parent transaction ID mismatch for {outpoint}: got {actual}"
+            )));
+        }
+        Ok(parent)
     }
 
     #[instrument(skip(self, message), target = "bitcoin_indexer")]
@@ -467,17 +484,13 @@ impl BitcoinInscriptionIndexer {
             let parent = match parents.entry(outpoint.txid) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let parent = self.client.get_transaction(&outpoint.txid).await?;
-                    if parent.compute_txid() != outpoint.txid {
-                        return Err(BitcoinError::InvalidTransaction(
-                            "Parent transaction ID mismatch".into(),
-                        ));
-                    }
-                    entry.insert(Cow::Owned(parent))
+                    entry.insert(Cow::Owned(self.fetch_parent(&outpoint).await?))
                 }
             };
-            let txout = parent.output.get(outpoint.vout as usize).ok_or_else(|| {
-                BitcoinError::InvalidTransaction("Withdrawal parent output unavailable".into())
+            let txout = parent.tx_out(outpoint.vout as usize).map_err(|_| {
+                BitcoinError::InvalidTransaction(format!(
+                    "Withdrawal parent output {outpoint} unavailable"
+                ))
             })?;
             prevouts.push((outpoint, txout.clone()));
         }
@@ -628,30 +641,27 @@ mod tests {
         TxIn { previous_output, ..TxIn::default() }
     }
 
-    fn withdrawal_metadata() -> TxOut {
+    fn withdrawal_metadata(tags: &[u8]) -> TxOut {
+        let mut data = b"VIA_WI\0".to_vec();
+        for &tag in tags {
+            data.extend_from_slice(&[tag; 10]);
+        }
         TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::new_op_return(
-                bitcoin::script::PushBytesBuf::try_from(
-                    [b"VIA_WI\0".as_slice(), &[1; 10]].concat(),
-                )
-                .unwrap(),
+                bitcoin::script::PushBytesBuf::try_from(data).unwrap(),
             ),
         }
     }
 
-    /// Spends `parent:0` into a payment carrying complete withdrawal metadata.
-    fn withdrawal_payment(parent: &Transaction) -> Transaction {
-        test_tx(
-            vec![spend(OutPoint::new(parent.compute_txid(), 0))],
-            vec![
-                TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: get_test_addr().script_pubkey(),
-                },
-                withdrawal_metadata(),
-            ],
-        )
+    fn withdrawal_payment(parent: &Transaction, tags: &[u8]) -> Transaction {
+        let recipient = TxOut {
+            value: Amount::from_sat(9_000),
+            script_pubkey: get_test_addr().script_pubkey(),
+        };
+        let mut outputs = vec![recipient; tags.len()];
+        outputs.push(withdrawal_metadata(tags));
+        test_tx(vec![spend(OutPoint::new(parent.compute_txid(), 0))], outputs)
     }
 
     fn parent_unavailable(_: &Txid) -> BitcoinClientResult<Transaction> {
@@ -662,7 +672,7 @@ mod tests {
         matches!(result, Err(types::IndexerError::BitcoinClientError(types::BitcoinError::Rpc(_))))
     }
 
-    /// Serves `block`, fails the first parent lookup, then serves `parent`.
+    /// Fails the first lookup of this parent, then serves it on retry.
     fn flaky_parent_client(block: Block, parent: Transaction) -> MockBitcoinOps {
         let txid = parent.compute_txid();
         let mut client = MockBitcoinOps::new();
@@ -787,7 +797,7 @@ mod tests {
                 let metadata = if malformed {
                     TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(b"VIA_WI") }
                 } else {
-                    withdrawal_metadata()
+                    withdrawal_metadata(&[1])
                 };
                 let mut candidate = test_tx(
                     vec![spend(previous_output)],
@@ -871,7 +881,7 @@ mod tests {
                     value: Amount::from_sat(19_000),
                     script_pubkey: get_test_addr().script_pubkey(),
                 },
-                withdrawal_metadata(),
+                withdrawal_metadata(&[1]),
             ],
         );
         let block = test_block(vec![parent.clone(), payment.clone()]);
@@ -897,61 +907,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn withdrawal_parent_unavailability_defers_and_retry_retains_whole_payment() {
-        let parent = test_tx(
-            vec![TxIn::default()],
-            vec![TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey: get_test_addr().script_pubkey(),
-            }],
-        );
-        let payment = withdrawal_payment(&parent);
-        let block = test_block(vec![payment.clone()]);
-        let block_hash = block.block_hash();
-        let mut indexer = get_indexer_with_mock(flaky_parent_client(block, parent.clone()));
-        assert!(is_rpc_error(&indexer.process_blocks(42, 42).await));
-        let messages = indexer.process_blocks(42, 42).await.unwrap();
-        let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice() else {
-            panic!("expected bridge payment");
+    async fn missing_second_parent_defers_both_payments_and_retry_keeps_every_output() {
+        let funding = |sats| {
+            test_tx(
+                vec![TxIn::default()],
+                vec![TxOut {
+                    value: Amount::from_sat(sats),
+                    script_pubkey: get_test_addr().script_pubkey(),
+                }],
+            )
         };
-        assert_eq!(observation.input.transaction, payment);
-        assert_eq!(
-            observation.input.prevouts,
-            vec![(payment.input[0].previous_output, parent.output[0].clone())]
-        );
-        assert_eq!(observation.input.block_hash, Some(block_hash));
+        let first = funding(20_000);
+        let second = funding(70_000);
+        // Tag 1 recurs across transactions with identical recipients and amounts.
+        let tags: [&[u8]; 2] = [&[2, 1], &[4, 3, 6, 5, 1, 7, 8]];
+        let payments = [withdrawal_payment(&first, tags[0]), withdrawal_payment(&second, tags[1])];
+        let block = test_block(payments.to_vec());
+        let block_hash = block.block_hash();
+        let mut client = flaky_parent_client(block, second.clone());
+        client
+            .expect_get_transaction()
+            .with(eq(first.compute_txid()))
+            .times(2)
+            .return_const(Ok(first.clone()));
+        let mut indexer = get_indexer_with_mock(client);
+        let result = indexer.process_blocks(42, 42).await;
+        assert!(is_rpc_error(&result));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&payments[1].input[0].previous_output.to_string()), "{error}");
+        assert!(error.contains("parent unavailable"), "{error}");
+
+        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        assert_eq!(messages.len(), payments.len());
+        for (i, parent) in [first, second].iter().enumerate() {
+            let FullInscriptionMessage::BridgeWithdrawal(observation) = &messages[i] else {
+                panic!("expected bridge payment {i}");
+            };
+            let input = &observation.input;
+            assert_eq!(input.transaction, payments[i]);
+            assert_eq!(input.block_hash, Some(block_hash));
+            assert_eq!(
+                input.prevouts,
+                [(payments[i].input[0].previous_output, parent.output[0].clone())]
+            );
+            assert_eq!(input.withdrawals.len(), tags[i].len());
+            for (vout, withdrawal) in input.withdrawals.iter().enumerate() {
+                assert_eq!(withdrawal.vout as usize, vout);
+                assert_eq!(withdrawal.l2_meta.l2_id, hex::encode([tags[i][vout]; 10]));
+                assert_eq!(withdrawal.value, payments[i].output[vout].value);
+            }
+        }
+    }
+
+    fn sequencer_update(previous_output: OutPoint) -> Transaction {
+        test_tx(
+            vec![spend(previous_output)],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: get_test_addr().script_pubkey(),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::new_op_return(
+                        bitcoin::script::PushBytesBuf::try_from(
+                            format!("VIA_PROTOCOL:SEQ:{}", get_test_addr()).into_bytes(),
+                        )
+                        .unwrap(),
+                    ),
+                },
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn governance_requires_the_referenced_parent_and_output() {
+        let parent = sequencer_update(OutPoint::new(Txid::all_zeros(), 0));
+        let mut wrong_parent = parent.clone();
+        wrong_parent.output[0].value = Amount::from_sat(2_000);
+        let txid = parent.compute_txid();
+
+        for (vout, reply) in [(0, wrong_parent), (2, parent)] {
+            let outpoint = OutPoint::new(txid, vout);
+            let update = sequencer_update(outpoint);
+            let mut client = MockBitcoinOps::new();
+            client.expect_fetch_block().return_once(move |_| Ok(test_block(vec![update])));
+            client.expect_get_transaction().with(eq(txid)).return_once(move |_| Ok(reply));
+            let mut indexer = get_indexer_with_mock(client);
+            let error = indexer.process_block(42).await.unwrap_err();
+            assert!(error.to_string().contains(&outpoint.to_string()), "{error}");
+        }
     }
 
     #[tokio::test]
     async fn governance_lookup_error_defers_scan_and_coinbase_needs_no_lookup() {
-        let update = |previous_output| {
-            test_tx(
-                vec![spend(previous_output)],
-                vec![
-                    TxOut {
-                        value: Amount::from_sat(1_000),
-                        script_pubkey: get_test_addr().script_pubkey(),
-                    },
-                    TxOut {
-                        value: Amount::ZERO,
-                        script_pubkey: ScriptBuf::new_op_return(
-                            bitcoin::script::PushBytesBuf::try_from(
-                                format!("VIA_PROTOCOL:SEQ:{}", get_test_addr()).into_bytes(),
-                            )
-                            .unwrap(),
-                        ),
-                    },
-                ],
-            )
-        };
-        let parent = update(OutPoint::new(Txid::all_zeros(), 0));
+        let parent = sequencer_update(OutPoint::new(Txid::all_zeros(), 0));
         let governance_input = OutPoint::new(parent.compute_txid(), 0);
         // Funding output pays non-governance script: sender never held governance coins.
-        let mut funding = update(OutPoint::new(Txid::all_zeros(), 1));
+        let mut funding = sequencer_update(OutPoint::new(Txid::all_zeros(), 1));
         funding.output[0].script_pubkey = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros());
         let funding_txid = funding.compute_txid();
-        let outsider = update(OutPoint::new(funding_txid, 0));
-        let block = test_block(vec![update(OutPoint::null()), outsider, update(governance_input)]);
+        let outsider = sequencer_update(OutPoint::new(funding_txid, 0));
+        let block = test_block(vec![
+            sequencer_update(OutPoint::null()),
+            outsider,
+            sequencer_update(governance_input),
+        ]);
         let mut client = flaky_parent_client(block, parent);
         client
             .expect_get_transaction()
@@ -982,7 +1043,7 @@ mod tests {
                 },
             ],
         );
-        let mut tx = withdrawal_payment(&parent);
+        let mut tx = withdrawal_payment(&parent, &[1]);
         let mut client = MockBitcoinOps::new();
         client
             .expect_get_transaction()
