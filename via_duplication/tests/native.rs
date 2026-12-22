@@ -127,10 +127,12 @@ fn real_comparison_and_boundary_contracts() {
     assert!(!shifted.contains("&#95;"));
     put(root, a, &source(7123).replace('\n', "\r\n"));
     f.run(&["check"], 0);
-    put(root, a, &source(7123).replace("let first", "let  first"));
-    f.run(&["check"], 1);
-    put(root, a, &source(7123).replace("let first", "// explanation\n    let first"));
-    f.run(&["check"], 1);
+    // The v2 baseline fingerprints code tokens, so these edits preserve the existing copy.
+    for edit in ["let  first", "// explanation\n    let first"] {
+        put(root, a, &source(7123).replace("let first", edit));
+        let edited = f.run(&["check"], 0);
+        assert!(edited.contains("- **old copy in changed file**"));
+    }
     put(root, a, &source(7123));
     git(root, &["mv", b, "via_verifier/bin/renamed.rs"]);
     f.run(&["check"], 0);
