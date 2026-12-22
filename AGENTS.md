@@ -6,8 +6,9 @@ This repository owns Via source and runtime behavior. Deployment belongs to the
 deployment repositories. Source changes do not prove rollout.
 
 Via is a zkSync Era fork. Keep Via features cohesive and minimize divergence so
-upstream updates and a future re-fork remain manageable. The re-fork target is
-no longer zksync-era `main`. For re-fork planning, read
+upstream updates and a future re-fork remain manageable. zksync-era `main` is
+not the re-fork target. ZKsync OS is the likely eventual target, and no re-fork is
+approved. For re-fork planning, read
 `docs/research/refork-target-and-upstream-direction.md` and
 `docs/research/refork-preparation-prior-art.md`. When changing Via-owned
 behavior, read the target note's "What current via-core work does meanwhile"
@@ -63,15 +64,7 @@ Update `.github/sibling-paths.yml`, `.github/via-scopes.yml` and
 
 ## Principle skills
 
-Use these skills for the matching task, if installed:
-
-- API replacement: `principle-migrate-callers-then-delete-legacy-apis`.
-- Retries and restarts: `principle-make-operations-idempotent`.
-- Concurrent writes: `principle-separate-before-serializing-shared-state`.
-- Debugging: `principle-fix-root-causes`.
-- Tests: `principle-test-behavior-not-implementation`.
-
-For other situational principles, use the conditional index in
+For situational principle skills, use the conditional index in
 `docs/research/README.md#principle-skills-for-concrete-implementation-questions`.
 
 ## Agent skills
@@ -159,7 +152,9 @@ optional. For intentional copies and CI deferral, see `.github/lint/via-structur
 Also run `just via-check-strict` for paths covered by
 `.github/sibling-paths.yml`, `.github/lint/via-structural/ast-grep/rules/` or
 `.github/scripts/check-via-structural-rules.sh`. Its duplication and structural
-gates must pass. Advisory checks do not replace it. Explain false positives
+gates must pass. It runs `just via-dup-check` against the default base first, so
+it replaces the separate duplication run on those paths unless you need `--base`.
+Advisory checks do not replace it. Explain false positives
 rather than suppressing rules without justification.
 
 Documentation-only changes need content and reference checks. The strict path

@@ -184,7 +184,7 @@ The verdict and development policies are now accepted in
 [ADR 0016](../../adr/0016-record-only-completed-proof-verdicts.md). The verifier, not the package, selects isolated
 development mode. Its proof-free results vote normally only locally and retain their `unverified-dev` identity across
 restart; production has no bypass. Missing evidence does not create a vote or invalidation, and existing holds remain.
-The finalization rule is unchanged. [#397’s statement-binding decision](https://github.com/vianetwork/via-core/blob/caa3000e57a5e8ccafe5a9741bb774204063d4ce/docs/adr/0008-bind-proofs-by-chaining-verified-commitments.md) accepts
+The finalization rule is unchanged. [ADR 0022](../../adr/0022-bind-proofs-to-inscribed-batches.md) accepts
 commitment chaining with root openings, but its sufficiency still requires offline proof. The
 [binding research](../../research/proof-statement-binding.md) separates future rejection and anchor choices from
 parent-root, batch-identity, authorized metadata, consumed-data and persistence obligations. Historical clearance and
