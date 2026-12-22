@@ -88,7 +88,12 @@ and look-alike runs, do not describe 5.4.2. v5.4.2 keeps the same baseline finge
 The classification of these pairs by what survives a refork is in
 [Duplication paydown and the refork](duplication-paydown-and-refork.md).
 
-### jscpd's native baseline treats edited old clones as new
+### How the native baseline identifies an existing copy
+
+[jscpd 5.4.4](https://github.com/kucherenko/jscpd/releases/tag/v5.4.4) fingerprints the code tokens
+in each copy. In Via's Rust fixture, whitespace-only and comment-only edits now pass and the old
+copy stays in the report. Changing a literal or adding a third copy still blocks the PR.
+The measurements below describe the earlier, line-based baseline.
 
 jscpd 5.1 added `--baseline`, `--update-baseline`, `--baseline-from-ref <ref>` and
 `--fail-on-new-clones` ([baseline guide](https://jscpd.dev/guides/baseline)). A clone counts as new
@@ -355,7 +360,8 @@ The wrapper was decided on 2026-10-21 in [issue #415](https://github.com/vianetw
   old-copy comment. It does not parse Git hunks for the touched-copy test.
 - On the 5.4.2 fixtures, line shifts, pure file renames and LF/CRLF changes kept old copies old.
   The tested whitespace, comment, code and shrinking edits marked surviving copies `isNew: true`,
-  and a third identical copy produced a new occurrence.
+  and a third identical copy produced a new occurrence. See the [5.4.4 results](#how-the-native-baseline-identifies-an-existing-copy)
+  for the change to whitespace and comment handling.
 - Gate-critical values in jscpd's JSON are decoded as required, non-optional Serde fields without
   defaults. Missing or renamed fields are tool errors; unknown extra fields are ignored. Go was rejected because
   `encoding/json` fills missing fields with zero values; Python because the same guarantees need
