@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -22,7 +22,7 @@ use via_btc_client::{
     indexer::BitcoinInscriptionIndexer,
     types::{InscriptionMessage, L1BatchDAReferenceInput, NodeAuth, ProofDAReferenceInput},
 };
-use via_test_utils::{bitcoin_rpc::BitcoinRpcServer, inscription::inscription_script};
+use via_test_utils::{bitcoin_chain, bitcoin_rpc::BitcoinRpcServer, inscription::inscription_script};
 use via_verifier_block_reverter::ViaVerifierBlockReverter;
 use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal, BTC_WATCH_OWNER_LOCK_KEY};
 use zksync_config::{
@@ -37,6 +37,79 @@ use zksync_types::{
 use crate::{message_processors::MessageProcessorError, metrics::METRICS, VerifierBtcWatch};
 
 type FetchBarrier = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+async fn seed_wallets(
+    storage: &mut Connection<'_, Verifier>,
+    wallets: &SystemWallets,
+    cursor: Option<u32>,
+) -> anyhow::Result<()> {
+    let details = SystemWalletsDetails::try_from(wallets.clone())?;
+    storage.via_wallet_dal().insert_wallets(&details, 1).await?;
+    if let Some(cursor) = cursor {
+        storage.via_indexer_dal().init_indexer_metadata("via_btc_watch", cursor).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_restart(
+) -> anyhow::Result<()> {
+    let mut wallets = bitcoin_chain::fixture_wallets();
+    let mut chain = bitcoin_chain::Chain::default();
+    let next = bitcoin_chain::p2wpkh(2);
+    let bridge = via_test_utils::utils::test_wallets().bridge;
+    let governance = chain.governance_update(&wallets.governance, &next);
+    let (proposal, approval) =
+        chain.bridge_update(&wallets.governance, &bridge, &wallets.verifiers);
+    let hash = chain.block(2, 0, vec![governance, approval, proposal]);
+    let following = chain.block(3, 0, vec![]);
+    let available = Arc::new(AtomicBool::new(false));
+    let serve = available.clone();
+    let server = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, req| {
+        let mut reply = chain.answer(&req);
+        if req["method"] == "getrawtransaction"
+            && req["params"][1] == true
+            && !serve.load(Ordering::SeqCst)
+        {
+            reply["blockhash"] = serde_json::Value::Null;
+        }
+        reply
+    })?;
+    let pool = ConnectionPool::<Verifier>::test_pool().await;
+    let mut storage = pool.connection().await?;
+    seed_wallets(&mut storage, &wallets, Some(1)).await?;
+    storage.via_l1_block_dal().insert_l1_block(2, hash.to_string()).await?;
+    storage.via_l1_block_dal().insert_l1_block(3, following.to_string()).await?;
+    let client = bitcoin_chain::regtest_client(&server.url("verifier"));
+    let indexer = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets.clone()));
+    let mut watcher =
+        VerifierBtcWatch::new(ViaBtcWatchConfig::for_tests(), indexer, client, pool.clone())
+            .await?;
+    let mut observer = pool.connection().await?;
+    for (ready, checkpoint) in [(false, 1), (true, 2)] {
+        available.store(ready, Ordering::SeqCst);
+        let result = watcher.loop_iteration(&mut storage).await;
+        if ready {
+            result?;
+            wallets.governance = next.clone();
+            wallets.bridge = bridge.clone();
+        } else {
+            assert!(matches!(result, Err(MessageProcessorError::Internal(_))));
+        }
+        assert_eq!(
+            observer.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?,
+            checkpoint
+        );
+        let rows = observer.via_wallet_dal().get_system_wallets_raw(2).await?.unwrap();
+        assert_eq!(SystemWallets::try_from(rows)?, wallets);
+    }
+
+    // Accepting a proposal cannot release the old withdrawal wallet's holds.
+    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.to_string().contains("withdrawal wallet changed"), "{error}");
+    assert_eq!(observer.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?, 2);
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn withdrawal_scan_advances_and_records_once() -> anyhow::Result<()> {
@@ -343,11 +416,12 @@ impl BitcoinFixture {
         VerifierBtcWatch::new(config, indexer, client, pool)
     }
 
-    async fn seed(&self, storage: &mut Connection<'_, Verifier>, cursor: Option<u32>) -> anyhow::Result<()> {
-        storage.via_wallet_dal().insert_wallets(&SystemWalletsDetails::try_from(self.wallets.clone())?, 1).await?;
-        if let Some(cursor) = cursor {
-            storage.via_indexer_dal().init_indexer_metadata("via_btc_watch", cursor).await?;
-        }
+    async fn seed(
+        &self,
+        storage: &mut Connection<'_, Verifier>,
+        cursor: Option<u32>,
+    ) -> anyhow::Result<()> {
+        seed_wallets(storage, &self.wallets, cursor).await?;
         let blocks =
             self.blocks.lock().unwrap().iter().map(|(&height, block)| (height, block.block_hash())).collect::<Vec<_>>();
         for (height, hash) in blocks {

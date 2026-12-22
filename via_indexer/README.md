@@ -15,8 +15,16 @@ syncing. If a funding transaction cannot be read, the scan retries from the save
 unreadable withdrawal metadata can also stall deposits. A change to a new bridge with no readable verifier addresses
 stops the scan at the same checkpoint. Retrying the same bytes will not repair either problem.
 
-A bridge approval also names a proposal. If that separate lookup fails, the indexer can still advance past the approval
-with the old wallet. A saved checkpoint alone cannot rule out a missed wallet change.
+### Scan stalls with `Cannot verify bridge proposal`
+
+An approval in block 43 can use a proposal mined through the end of 43. If the proposal first appears in block 44,
+the indexer keeps the old bridge and moves on. The late proposal needs a new approval.
+
+An unconfirmed proposal, a missing block or a change of chain leaves the checkpoint in place. The scan retries,
+so both deposits and withdrawals can fall behind. Check the proposal ID and approval height in the log against
+Bitcoin Core's active chain. Check that the transaction index is synced and the node can still serve the block.
+If the proposal never confirms, investigate the approval before attempting recovery. Older checkpoints may already
+have passed an unverified approval. Upgrading does not repair that history.
 
 ## Upgrading the history indexer
 

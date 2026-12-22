@@ -1,18 +1,15 @@
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
-use bitcoin::{
-    address::NetworkUnchecked,
-    key::rand,
-    script::PushBytesBuf,
-    secp256k1::{self, SecretKey},
-    CompressedPublicKey, PrivateKey, ScriptBuf, TxOut,
-};
+use bitcoin::{key::rand, ScriptBuf, TxOut};
 use rand::Rng;
 use tokio::time::sleep;
 use via_btc_client::{
     client::BitcoinClient,
     indexer::{BitcoinInscriptionIndexer, MessageParser},
-    inscriber::Inscriber,
+    inscriber::{
+        test_utils::{get_mock_inscriber_and_conditions, MockBitcoinOpsConfig},
+        Inscriber,
+    },
     traits::BitcoinOps,
     types::{
         BitcoinAddress,
@@ -20,11 +17,13 @@ use via_btc_client::{
             hex::{Case, DisplayHex},
             Hash,
         },
-        BitcoinTxid, CommonFields, FullInscriptionMessage, InscriptionMessage,
-        L1BatchDAReferenceInput, NodeAuth, ProofDAReferenceInput, UpdateBridge, UpdateBridgeInput,
-        UpdateBridgeProposalInput, UpdateGovernance, UpdateGovernanceInput, UpdateSequencer,
-        UpdateSequencerInput,
+        BitcoinTxid, FullInscriptionMessage, InscriptionMessage, L1BatchDAReferenceInput, NodeAuth,
+        ProofDAReferenceInput, UpdateBridgeProposalInput,
     },
+};
+use crate::{
+    bitcoin_chain::{regtest_client, Chain},
+    bitcoin_rpc::BitcoinRpcServer,
 };
 use zksync_config::configs::via_btc_client::ViaBtcClientConfig;
 use zksync_types::{
@@ -133,87 +132,47 @@ pub fn bootstrap_state_mock() -> BootstrapState {
     }
 }
 
-/// Create a update sequencer address inscription
-pub fn create_update_sequencer_inscription(address: BitcoinAddress) -> FullInscriptionMessage {
-    FullInscriptionMessage::UpdateSequencer(UpdateSequencer {
-        common: CommonFields {
-            schnorr_signature: bitcoin::taproot::Signature::from_slice(&[0; 64])
-                .ok()
-                .unwrap(),
-            encoded_public_key: PushBytesBuf::new(),
-            block_height: 0,
-            block_hash: None,
-            tx_id: BitcoinTxid::all_zeros(),
-            p2wpkh_address: None,
-            tx_index: None,
-            output_vout: None,
-        },
-        input: UpdateSequencerInput {
-            inputs: vec![],
-            address: address.as_unchecked().clone(),
-        },
-    })
-}
-
-/// Create a update governance address inscription
-pub fn create_update_governance_inscription(address: BitcoinAddress) -> FullInscriptionMessage {
-    FullInscriptionMessage::UpdateGovernance(UpdateGovernance {
-        common: CommonFields {
-            schnorr_signature: bitcoin::taproot::Signature::from_slice(&[0; 64])
-                .ok()
-                .unwrap(),
-            encoded_public_key: PushBytesBuf::new(),
-            block_height: 0,
-            block_hash: None,
-            tx_id: BitcoinTxid::all_zeros(),
-            p2wpkh_address: None,
-            tx_index: None,
-            output_vout: None,
-        },
-        input: UpdateGovernanceInput {
-            inputs: vec![],
-            address: address.as_unchecked().clone(),
-        },
-    })
-}
-
-/// Create a update bridge address inscription
-pub async fn create_update_bridge_inscription(
-    new_bridge: BitcoinAddress,
-    new_verifiers: Vec<BitcoinAddress>,
-) -> anyhow::Result<FullInscriptionMessage> {
-    let mut inscriber = test_sequencer_inscriber().await?;
-
-    sleep(Duration::from_millis(500)).await;
-
-    let input = UpdateBridgeProposalInput {
-        bridge_musig2_address: new_bridge.as_unchecked().clone(),
-        verifier_p2wpkh_addresses: new_verifiers
-            .iter()
-            .map(|address| address.as_unchecked().clone())
-            .collect::<Vec<BitcoinAddress<NetworkUnchecked>>>(),
-    };
-
-    let result = inscriber
-        .inscribe(InscriptionMessage::UpdateBridgeProposal(input))
-        .await?;
-
-    Ok(FullInscriptionMessage::UpdateBridge(UpdateBridge {
-        common: CommonFields {
-            schnorr_signature: bitcoin::taproot::Signature::from_slice(&[0; 64]).unwrap(),
-            encoded_public_key: PushBytesBuf::new(),
-            block_height: 0,
-            block_hash: None,
-            tx_id: BitcoinTxid::all_zeros(),
-            p2wpkh_address: None,
-            tx_index: None,
-            output_vout: None,
-        },
-        input: UpdateBridgeInput {
-            inputs: vec![],
-            proposal_tx_id: result.final_reveal_tx.txid,
-        },
-    }))
+/// Mine all role changes under the governance wallet that opens block 1.
+pub async fn wallet_update_block(
+    next: &SystemWallets,
+) -> anyhow::Result<(BitcoinRpcServer, Arc<BitcoinClient>)> {
+    let wallets = test_wallets();
+    let mut chain = Chain::default();
+    let mut updates = Vec::new();
+    if wallets.governance != next.governance {
+        updates.push(chain.governance_update(&wallets.governance, &next.governance));
+    }
+    if wallets.sequencer != next.sequencer {
+        let mut payload = b"VIA_PROTOCOL:SEQ\0".to_vec();
+        payload.extend(next.sequencer.to_string().as_bytes());
+        updates.push(chain.approval(&wallets.governance, &payload));
+    }
+    if wallets.bridge != next.bridge {
+        let input = UpdateBridgeProposalInput {
+            bridge_musig2_address: next.bridge.as_unchecked().clone(),
+            verifier_p2wpkh_addresses: next
+                .verifiers
+                .iter()
+                .map(|address| address.as_unchecked().clone())
+                .collect(),
+        };
+        let proposal = get_mock_inscriber_and_conditions(MockBitcoinOpsConfig {
+            network: Some(NETWORK),
+            ..MockBitcoinOpsConfig::default()
+        })
+        .prepare_inscribe(&InscriptionMessage::UpdateBridgeProposal(input), None)
+        .await?
+        .final_reveal_tx
+        .tx;
+        updates.push(chain.approve_bridge(&wallets.governance, &proposal));
+        updates.push(proposal);
+    }
+    chain.block(1, 0, updates);
+    let server = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, req| {
+        chain.answer(&req)
+    })?;
+    let client = regtest_client(&server.url("watcher"));
+    Ok((server, client))
 }
 
 /// Returns the inscriptions and the last block hash
@@ -274,26 +233,6 @@ pub async fn create_chained_inscriptions(
 
 pub fn test_create_indexer() -> BitcoinInscriptionIndexer {
     BitcoinInscriptionIndexer::new(Arc::new(test_bitcoin_client()), Arc::new(test_wallets()))
-}
-
-pub fn random_bitcoin_wallet() -> (PrivateKey, BitcoinAddress) {
-    // Initialize secp256k1 context
-    let secp = secp256k1::Secp256k1::new();
-
-    // Generate a random secret key
-    let secret_key = SecretKey::new(&mut rand::thread_rng());
-
-    // Wrap it into a Bitcoin private key
-    let private_key = PrivateKey {
-        compressed: true,
-        network: NETWORK.into(),
-        inner: secret_key.clone(),
-    };
-
-    let cpk = CompressedPublicKey::from_private_key(&secp, &private_key).unwrap();
-    let address = BitcoinAddress::p2wpkh(&cpk, NETWORK);
-
-    (private_key, address)
 }
 
 fn dummy_txout(value: u64) -> TxOut {

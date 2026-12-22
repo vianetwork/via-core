@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use via_btc_client::{
     client::BitcoinClient,
-    indexer::MessageParser,
     traits::BitcoinOps,
-    types::{BitcoinAddress, CommonFields, FullInscriptionMessage, NetworkUnchecked, UpdateBridge},
+    types::{
+        BitcoinAddress, CommonFields, FullInscriptionMessage, NetworkUnchecked,
+        UpdateBridgeProposalInput,
+    },
 };
 use via_indexer_dal::{Connection, Indexer, IndexerDal};
 use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails, WalletInfo, WalletRole};
@@ -43,7 +45,10 @@ impl SystemWalletProcessor {
                     &m.input.address,
                 ),
                 FullInscriptionMessage::UpdateBridge(m) => {
-                    self.rotate_bridge(m, Arc::make_mut(wallets)).await
+                    let Some(proposal) = self.btc_client.bridge_proposal(m).await? else {
+                        continue;
+                    };
+                    self.rotate_bridge(&m.common, proposal.input, Arc::make_mut(wallets))
                 }
                 _ => None,
             };
@@ -64,32 +69,14 @@ impl SystemWalletProcessor {
         Ok(wallets_updated)
     }
 
-    async fn rotate_bridge<'a>(
+    fn rotate_bridge<'a>(
         &self,
-        update: &'a UpdateBridge,
+        approval: &'a CommonFields,
+        proposal: UpdateBridgeProposalInput,
         wallets: &mut SystemWallets,
     ) -> Option<Rotation<'a>> {
-        let proposal_tx_id = update.input.proposal_tx_id;
-        let proposal_tx = self
-            .btc_client
-            .get_transaction(&proposal_tx_id)
-            .await
-            .inspect_err(|err| {
-                tracing::warn!("Failed to fetch bridge proposal {proposal_tx_id}: {err}")
-            })
-            .ok()?;
-
         let network = self.btc_client.get_network();
-        let Some(FullInscriptionMessage::UpdateBridgeProposal(proposal)) =
-            MessageParser::new(network)
-                .parse_system_transaction(&proposal_tx, update.common.block_height, None)
-                .into_iter()
-                .next()
-        else {
-            return None;
-        };
-
-        let bridge = match proposal.input.bridge_musig2_address.require_network(network) {
+        let bridge = match proposal.bridge_musig2_address.require_network(network) {
             Ok(address) => address,
             Err(err) => {
                 tracing::error!("Failed to parse bridge address: {}", err);
@@ -102,7 +89,6 @@ impl SystemWalletProcessor {
         }
 
         let verifiers = proposal
-            .input
             .verifier_p2wpkh_addresses
             .into_iter()
             .map(|address| address.assume_checked())
@@ -110,7 +96,7 @@ impl SystemWalletProcessor {
         wallets.bridge.clone_from(&bridge);
         wallets.verifiers.clone_from(&verifiers);
         Some((
-            &update.common,
+            approval,
             vec![(WalletRole::Bridge, vec![bridge]), (WalletRole::Verifier, verifiers)],
         ))
     }

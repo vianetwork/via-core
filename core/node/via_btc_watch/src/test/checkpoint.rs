@@ -143,13 +143,21 @@ impl BitcoinFixture {
     }
 
     async fn reader(&self, pool: ConnectionPool<Core>) -> anyhow::Result<BtcWatch> {
+        self.reader_for_role(pool, true).await
+    }
+
+    async fn reader_for_role(
+        &self,
+        pool: ConnectionPool<Core>,
+        is_main_node: bool,
+    ) -> anyhow::Result<BtcWatch> {
         let client = self.client("reader");
         BtcWatch::new(
             ViaBtcWatchConfig::for_tests(),
             BitcoinInscriptionIndexer::new(client.clone(), Arc::new(self.wallets.clone())),
             client,
             pool,
-            true,
+            is_main_node,
         )
         .await
     }
@@ -336,6 +344,97 @@ async fn hard_detection_commits_pending_state_and_blocks_reader() -> anyhow::Res
     assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
     assert_eq!(storage.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?, 3);
     assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((2, 3)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_node_roles_retry_approval_before_switching_deposits() -> anyhow::Result<()> {
+    for is_main_node in [true, false] {
+        let fixture = BitcoinFixture::new()?;
+        let old = &fixture.wallets;
+        let next = via_test_utils::utils::test_wallets().bridge;
+        let (proposal, approval) = fixture.chain.lock().unwrap().base.bridge_update(
+            &old.governance,
+            &next,
+            &old.verifiers,
+        );
+        let id = proposal.compute_txid().to_string();
+        let before = fixture.deposit();
+        let mut after = bitcoin_chain::deposit(&next);
+        after.lock_time = bitcoin::absolute::LockTime::from_consensus(3);
+        let expected =
+            [(2, before.compute_txid().to_string()), (3, after.compute_txid().to_string())];
+        let mut stale = fixture.deposit();
+        stale.lock_time = after.lock_time;
+        fixture.block(1, 0, vec![]);
+        fixture.block(
+            2,
+            0,
+            vec![approval, bitcoin_chain::deposit(&next), before, proposal.clone()],
+        );
+        fixture.block(3, 0, vec![stale, after]);
+        let pool = ConnectionPool::<Core>::test_pool().await;
+        fixture.seed(&pool).await?;
+        let mut reader = fixture.reader_for_role(pool.clone(), is_main_node).await?;
+        let mut storage = pool.connection().await?;
+        let mut observer = pool.connection().await?;
+        fixture.chain.lock().unwrap().base.transactions.remove(&id);
+        for (height, count, bridge) in [(1, 0, &old.bridge), (2, 1, &next), (3, 2, &next)] {
+            let result = reader.loop_iteration(&mut storage).await;
+            if height == 1 {
+                assert!(result.unwrap_err().to_string().contains("Cannot verify bridge proposal"));
+                fixture
+                    .chain
+                    .lock()
+                    .unwrap()
+                    .base
+                    .transactions
+                    .insert(id.clone(), proposal.clone());
+            } else {
+                result?;
+            }
+            assert_eq!(
+                observer.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?,
+                height
+            );
+            let rows = observer.via_wallet_dal().get_system_wallets_raw(3).await?.unwrap();
+            assert_eq!(&SystemWallets::try_from(rows)?.bridge, bridge);
+            let deposits: Vec<(i32, String)> = sqlx::query_as(
+                "SELECT l1_block_number, encode(signature,'hex') FROM transactions WHERE is_priority ORDER BY l1_block_number",
+            ).fetch_all(observer.conn()).await?;
+            assert_eq!(deposits, expected[..count]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_governance_cannot_hold_progress_with_an_unmined_proposal() -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::new()?;
+    let (handover, next) = fixture.governance_update();
+    let (_, stale) = fixture.chain.lock().unwrap().base.bridge_update(
+        &fixture.wallets.governance,
+        &bitcoin_chain::p2wpkh(3),
+        &fixture.wallets.verifiers,
+    );
+    fixture.block(1, 0, vec![]);
+    fixture.block(2, 0, vec![handover]);
+    fixture.block(3, 0, vec![stale]);
+    let pool = ConnectionPool::<Core>::test_pool().await;
+    fixture.seed(&pool).await?;
+    let mut storage = pool.connection().await?;
+    for height in [2, 3] {
+        fixture.reader(pool.clone()).await?.loop_iteration(&mut storage).await?;
+        assert_eq!(
+            storage.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?,
+            height
+        );
+    }
+    let saved = storage.via_wallet_dal().get_system_wallets_raw(3).await?.unwrap();
+    assert_eq!(
+        SystemWallets::try_from(saved)?,
+        SystemWallets { governance: next, ..fixture.wallets }
+    );
     Ok(())
 }
 

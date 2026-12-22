@@ -5,7 +5,7 @@ use std::{
 };
 
 use bitcoin::{Amount, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
-use tracing::{debug, info, instrument};
+use tracing::{debug, instrument};
 
 mod parser;
 pub use parser::{get_eth_address, MessageParser};
@@ -68,22 +68,31 @@ impl BitcoinInscriptionIndexer {
         self
     }
 
+    /// Return the last height scanned and all messages through the first possible wallet change.
+    /// A later approval from retired governance could otherwise stall the handover itself.
     #[instrument(skip(self), target = "bitcoin_indexer")]
     pub async fn process_blocks(
         &mut self,
         starting_block: u32,
         ending_block: u32,
-    ) -> BitcoinIndexerResult<Vec<FullInscriptionMessage>> {
-        info!(
-            "Processing blocks from {} to {}",
-            starting_block, ending_block
-        );
-        let mut res = Vec::with_capacity((ending_block - starting_block + 1) as usize);
-        for block in starting_block..=ending_block {
-            res.extend(self.process_block(block).await?);
+    ) -> BitcoinIndexerResult<(u32, Vec<FullInscriptionMessage>)> {
+        let mut messages = Vec::new();
+        for height in starting_block..=ending_block {
+            let block = self.process_block(height).await?;
+            let may_change_wallets = block.iter().any(|message| {
+                matches!(
+                    message,
+                    FullInscriptionMessage::UpdateGovernance(_)
+                        | FullInscriptionMessage::UpdateSequencer(_)
+                        | FullInscriptionMessage::UpdateBridge(_)
+                )
+            });
+            messages.extend(block);
+            if may_change_wallets {
+                return Ok((height, messages));
+            }
         }
-        debug!("Processed {} blocks", ending_block - starting_block + 1);
-        Ok(res)
+        Ok((ending_block, messages))
     }
 
     /// A retry must restore every role from its checkpoint, even if a later scan changed one.
@@ -112,11 +121,24 @@ impl BitcoinInscriptionIndexer {
 
         let mut system_txs = self.extract_important_transactions(&block.txdata);
 
-        // Parse protocol upgrade messages (Upgrade system contracts, bridge addresses, sequencer address)
+        // The approval is in an OP_RETURN output, so its txid commits to the referenced proposal.
+        let approval_root_valid = std::cell::LazyCell::new(|| block.check_merkle_root());
         for tx in &system_txs.governance_txs {
             let messages = self.parser.parse_protocol_upgrade_transactions(tx, block_height);
             if !messages.is_empty() && self.spends_from_governance(&tx.tx).await? {
-                valid_messages.extend(messages);
+                for mut message in messages {
+                    if let FullInscriptionMessage::UpdateBridge(approval) = &mut message {
+                        if !*approval_root_valid {
+                            return Err(BitcoinError::InvalidTransaction(format!(
+                                "Invalid bridge approval block body for {block_hash}"
+                            ))
+                            .into());
+                        }
+                        approval.common.block_hash = Some(block_hash);
+                        approval.common.tx_index = Some(tx.tx_index);
+                    }
+                    valid_messages.push(message);
+                }
             }
         }
 
@@ -808,7 +830,7 @@ mod tests {
                 client.expect_get_transaction().times(lookups).returning(parent_unavailable);
                 let mut indexer = get_indexer_with_mock(client).with_withdrawal_mode(mode);
                 Arc::make_mut(&mut indexer.wallets).bridge = bridge.clone();
-                let result = indexer.process_blocks(42, 42).await;
+                let result = indexer.process_block(42).await;
                 if lookups == 1 {
                     assert!(is_rpc_error(&result));
                 } else {
@@ -864,7 +886,7 @@ mod tests {
         client.expect_fetch_block().returning(move |_| Ok(block.clone()));
         client.expect_get_transaction().times(0);
         let mut indexer = get_indexer_with_mock(client);
-        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        let messages = indexer.process_block(42).await.unwrap();
         let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice() else {
             panic!("expected complete mixed-input observation, got {messages:?}");
         };
@@ -906,13 +928,13 @@ mod tests {
             .times(2)
             .return_const(Ok(first.clone()));
         let mut indexer = get_indexer_with_mock(client);
-        let result = indexer.process_blocks(42, 42).await;
+        let result = indexer.process_block(42).await;
         assert!(is_rpc_error(&result));
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&payments[1].input[0].previous_output.to_string()), "{error}");
         assert!(error.contains("parent unavailable"), "{error}");
 
-        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        let messages = indexer.process_block(42).await.unwrap();
         assert_eq!(messages.len(), payments.len());
         for (i, parent) in [first, second].iter().enumerate() {
             let FullInscriptionMessage::BridgeWithdrawal(observation) = &messages[i] else {
@@ -1103,7 +1125,7 @@ mod tests {
                 .expect_get_transaction()
                 .returning(move |_| Ok(parent.clone()));
             let mut indexer = get_indexer_with_mock(client);
-            let result = indexer.process_blocks(42, 42).await;
+            let result = indexer.process_block(42).await;
             if bridge_spend {
                 assert!(result.is_err());
             } else {
@@ -1171,10 +1193,8 @@ mod tests {
             .returning(|| Network::Testnet);
 
         let mut indexer = get_indexer_with_mock(mock_client);
-        let messages = indexer
-            .process_blocks(start_block, end_block)
-            .await
-            .unwrap();
+        let (through, messages) = indexer.process_blocks(start_block, end_block).await.unwrap();
+        assert_eq!(through, end_block);
         assert_eq!(messages.len(), 3);
         for (message, block_height) in messages.iter().zip([1, 2, 3]) {
             let FullInscriptionMessage::L1ToL2Message(deposit) = message else {

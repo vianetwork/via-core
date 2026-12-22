@@ -1,6 +1,12 @@
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
-use bitcoin::{hashes::Hash, Address, Amount, OutPoint, ScriptBuf, Transaction, TxOut, Witness};
+use bitcoin::{
+    consensus::encode::serialize_hex, hashes::Hash, Address, Amount, OutPoint, ScriptBuf,
+    Transaction, TxOut, Witness,
+};
 use serde_json::{json, Value};
 use via_btc_client::types::{BitcoinError, IndexerError};
 use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
@@ -67,6 +73,79 @@ async fn assert_history(
 }
 
 #[tokio::test]
+async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch_up(
+) -> anyhow::Result<()> {
+    let mut chain = Chain::default();
+    let old = fixture_wallets();
+    let new_bridge = test_wallets().bridge;
+    let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
+    let id = json!(proposal.compute_txid());
+    let old_payment = payment(&mut chain, &old.bridge, &[1]);
+    let new_payment = payment(&mut chain, &new_bridge, &[2]);
+    let stats = crate::tests::block_stats().await?;
+    let expected = [(
+        44,
+        old_payment.compute_txid().to_byte_array().to_vec(),
+        0,
+        format!("{:020x}", 1),
+        1,
+        old.sequencer.to_string(),
+        9_000,
+        stats["time"].as_i64().unwrap(),
+    )];
+    // Only the competing branch includes the proposal before the approval.
+    let fork = chain.block(41, 1, vec![proposal.clone()]);
+    chain.block(41, 0, vec![]);
+    chain.block(42, 0, vec![]);
+    chain.block(43, 0, vec![approval]);
+    chain.block(44, 0, vec![proposal, old_payment, new_payment]);
+    let rpc = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |path, req| {
+        let at_approval = path == "/at-approval";
+        let switched = path == "/switched-back";
+        match req["method"].as_str().unwrap() {
+            "getblockcount" if at_approval => json!(43),
+            "getrawtransaction" if (at_approval || switched) && req["params"][0] == id => {
+                let mut reply = chain.answer(&req);
+                if req["params"][1] == true {
+                    reply["blockhash"] = if switched { json!(fork) } else { Value::Null };
+                    reply["confirmations"] = Value::Null;
+                }
+                reply
+            }
+            "getblockheader" if switched && req["params"][0] == json!(fork) => {
+                let mut reply = chain.answer(&req);
+                reply["confirmations"] = json!(3);
+                reply
+            }
+            "getblockhash" if switched && req["params"][0] == 41 => json!(fork),
+            "getblockstats" => stats.clone(),
+            _ => chain.answer(&req),
+        }
+    })?;
+    for catch_up in [true, false] {
+        let pool = ConnectionPool::<Indexer>::test_pool().await;
+        let mut observer = pool.connection().await?;
+        let details = SystemWalletsDetails::try_from(old.clone())?;
+        observer.via_wallet_dal().insert_wallets(&details, 42).await?;
+        observer.via_indexer_dal().init_indexer_metadata(L1Indexer::module_name(), 42).await?;
+        if !catch_up {
+            restart(&pool, &rpc.url("at-approval")).await.unwrap_err();
+            assert_history(&mut observer, 42, &[]).await?;
+            let error = restart(&pool, &rpc.url("switched-back")).await.unwrap_err();
+            assert!(format!("{error:#}").contains("different branches"), "{error:#}");
+            assert_history(&mut observer, 42, &[]).await?;
+            let saved = observer.via_wallet_dal().get_system_wallets_raw(43).await?.unwrap();
+            assert_eq!(SystemWallets::try_from(saved)?, old);
+        }
+        restart(&pool, &rpc.url("after")).await?;
+        assert_history(&mut observer, 44, &expected).await?;
+        let saved = observer.via_wallet_dal().get_system_wallets_raw(44).await?.unwrap();
+        assert_eq!(SystemWallets::try_from(saved)?, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<()> {
     let mut chain = Chain::default();
     let old = fixture_wallets();
@@ -79,15 +158,45 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let first_payment = (42, first.compute_txid(), 1_600_000_000);
     let second_payment = (43, second.compute_txid(), 1_600_000_600);
     let third_payment = (44, third.compute_txid(), 1_600_001_200);
-    let approval = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
-    chain.block(42, 0, vec![first]);
-    chain.block(43, 0, vec![approval, second]);
+    let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
+    let proposal_id = json!(proposal.compute_txid());
+    let stale = chain.block(42, 1, vec![proposal.clone()]);
+    let mined = chain.block(42, 0, vec![first, proposal]);
+    let replacement = chain.block(43, 1, vec![]);
+    let approved = chain.block(43, 0, vec![approval, second]);
     chain.block(44, 0, vec![third]);
 
+    let mut changed_witness = chain.block_by_hash(mined).clone();
+    changed_witness.txdata.last_mut().unwrap().input[0].witness.push([7]);
+    assert!(changed_witness.check_merkle_root());
+    let mut changed_approval = chain.block_by_hash(approved).clone();
+    changed_approval.txdata[1].output[0].value = Amount::from_sat(50_000);
+    let replaced = AtomicBool::new(false);
     let stats = crate::tests::block_stats().await?;
     let rpc = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |path, req| {
         let arg = &req["params"][0];
         match req["method"].as_str().unwrap() {
+            "getblock" if path == "/changed-witness" && arg == &json!(mined) => {
+                json!(serialize_hex(&changed_witness))
+            }
+            "getblock" if path == "/changed-approval" && arg == &json!(approved) => {
+                json!(serialize_hex(&changed_approval))
+            }
+            "getrawtransaction" if path == "/stale-proposal" && arg == &proposal_id => {
+                let mut reply = chain.answer(&req);
+                reply["blockhash"] = json!(stale);
+                reply
+            }
+            "getblockheader" if path == "/reorg" => {
+                replaced.store(true, Ordering::SeqCst);
+                chain.answer(&req)
+            }
+            "getblockhash" if path == "/reorg" && arg == 43 && replaced.load(Ordering::SeqCst) => {
+                json!(replacement)
+            }
+            "getrawtransaction" if path == "/missing-proposal" && arg == &proposal_id => {
+                Value::Null
+            }
             "getrawtransaction" if path == "/missing-parent" && arg == &missing_parent => {
                 Value::Null
             }
@@ -98,7 +207,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
                 let mut reply = stats.clone();
                 reply["height"] = json!(height);
                 reply["blockhash"] = json!(hash);
-                reply["txs"] = json!(chain.blocks[&hash.to_string()].txdata.len());
+                reply["txs"] = json!(chain.block_by_hash(hash).txdata.len());
                 reply["time"] = json!(1_600_000_000 + 600 * (height - 42));
                 reply
             }
@@ -144,9 +253,21 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         Some(IndexerError::BitcoinClientError(BitcoinError::Rpc(_)))
     ));
 
-    let error = restart(&pool, &rpc.url("missing-stats")).await.unwrap_err();
-    assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))));
-    assert_history(&mut observer, 41, &[]).await?;
+    for fault in ["missing-proposal", "missing-stats"] {
+        let error = restart(&pool, &rpc.url(fault)).await.unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))), "{error:#}");
+        assert_history(&mut observer, 41, &[]).await?;
+    }
+    for (fault, reason) in [
+        ("changed-witness", "Invalid proposal block body"),
+        ("changed-approval", "Invalid bridge approval block body"),
+        ("stale-proposal", "not on the active chain"),
+        ("reorg", "replaced by"),
+    ] {
+        let error = restart(&pool, &rpc.url(fault)).await.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{fault} failed with {error:#}");
+        assert_history(&mut observer, 41, &[]).await?;
+    }
 
     let saved = observer.via_wallet_dal().get_system_wallets_raw(43).await?.unwrap();
     assert_eq!(SystemWallets::try_from(saved)?, old);

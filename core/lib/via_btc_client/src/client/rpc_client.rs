@@ -307,6 +307,18 @@ impl BitcoinRpc for BitcoinRpcClient {
     }
 
     #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
+    async fn get_block_header_info(
+        &self,
+        hash: &BlockHash,
+    ) -> BitcoinRpcResult<bitcoincore_rpc::json::GetBlockHeaderResult> {
+        let hash = *hash;
+        self.retry_rpc("getblockheader", move |client| {
+            client.get_block_header_info(&hash).map_err(Into::into)
+        })
+        .await
+    }
+
+    #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
     async fn get_block_by_height(&self, block_height: u128) -> BitcoinRpcResult<Block> {
         self.retry_rpc("getblock", move |client| {
             let hash = client.get_block_hash(block_height as u64)?;

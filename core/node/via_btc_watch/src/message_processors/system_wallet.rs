@@ -2,9 +2,12 @@ use std::sync::Arc;
 
 use via_btc_client::{
     client::BitcoinClient,
-    indexer::{BitcoinInscriptionIndexer, MessageParser},
+    indexer::BitcoinInscriptionIndexer,
     traits::BitcoinOps,
-    types::{BitcoinAddress, FullInscriptionMessage, UpdateBridge, UpdateGovernance, UpdateSequencer},
+    types::{
+        BitcoinAddress, FullInscriptionMessage, UpdateBridgeProposal, UpdateGovernance,
+        UpdateSequencer,
+    },
 };
 use zksync_dal::{Connection, Core, CoreDal};
 use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails, WalletInfo, WalletRole};
@@ -29,124 +32,73 @@ impl SystemWalletProcessor {
 #[async_trait::async_trait]
 impl MessageProcessor for SystemWalletProcessor {
     async fn process_messages(
-        &mut self, storage: &mut Connection<'_, Core>, msgs: Vec<FullInscriptionMessage>,
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+        msgs: Vec<FullInscriptionMessage>,
         _: &mut BitcoinInscriptionIndexer,
     ) -> Result<Option<u32>, MessageProcessorError> {
-        let mut l1_block_number: Option<u32> = None;
-
+        let mut changed_at = None;
         for msg in FullInscriptionMessage::sort_messages(msgs) {
-            let l1_block_number_opt = match msg {
+            let applied = match msg {
                 FullInscriptionMessage::UpdateGovernance(m) => self.handle_update_governance(storage, m).await?,
                 FullInscriptionMessage::UpdateSequencer(m) => self.handle_update_sequencer(storage, m).await?,
-                FullInscriptionMessage::UpdateBridge(m) => self.handle_update_bridge_proposal(storage, m).await?,
-                _ => None,
+                FullInscriptionMessage::UpdateBridge(approval) => {
+                    let Some(proposal) = self.btc_client.bridge_proposal(&approval).await? else {
+                        continue;
+                    };
+                    self.handle_update_bridge_proposal(storage, approval.common.block_height, proposal).await?
+                }
+                _ => continue,
             };
-
-            // Keep the smallest (earliest) block number
-            match (l1_block_number, l1_block_number_opt) {
-                (Some(current), Some(new)) if new < current => l1_block_number = Some(new),
-                (None, Some(new)) => l1_block_number = Some(new),
-                _ => {}
-            }
+            changed_at = changed_at.or(applied);
         }
-
-        Ok(l1_block_number)
+        Ok(changed_at)
     }
 }
 
 impl SystemWalletProcessor {
     async fn handle_update_bridge_proposal(
-        &self, storage: &mut Connection<'_, Core>, update_bridge_msg: UpdateBridge,
+        &self,
+        storage: &mut Connection<'_, Core>,
+        height: u32,
+        proposal: UpdateBridgeProposal,
     ) -> Result<Option<u32>, MessageProcessorError> {
-        let proposal_tx_id = update_bridge_msg.input.proposal_tx_id;
-
-        let proposal_tx = match self.btc_client.get_transaction(&proposal_tx_id).await {
-            Ok(proposal_tx) => proposal_tx,
+        let wallets = storage.via_wallet_dal().get_system_wallets_raw(height.into()).await?;
+        let system_wallets = SystemWallets::try_from(wallets.unwrap_or_default())?;
+        let new_bridge_address = match proposal
+            .input
+            .bridge_musig2_address
+            .require_network(self.btc_client.get_network())
+        {
+            Ok(address) => address,
             Err(err) => {
-                tracing::warn!("Failed to fetch update bridge proposal transaction: {}, error {}", proposal_tx_id, err);
+                tracing::error!("Failed to parse bridge address: {}", err);
                 return Ok(None);
             }
         };
-
-        let mut message_parser = MessageParser::new(self.btc_client.get_network());
-
-        let messages =
-            message_parser.parse_system_transaction(&proposal_tx, update_bridge_msg.common.block_height, None);
-
-        for message in messages {
-            match message {
-                FullInscriptionMessage::UpdateBridgeProposal(update_bridge_msg) => {
-                    let system_wallets_map = match storage
-                        .via_wallet_dal()
-                        .get_system_wallets_raw(update_bridge_msg.common.block_height as i64)
-                        .await?
-                    {
-                        Some(map) => map,
-                        None => Default::default(),
-                    };
-
-                    let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-
-                    let new_bridge_address = match update_bridge_msg
-                        .input
-                        .bridge_musig2_address
-                        .require_network(self.btc_client.get_network())
-                    {
-                        Ok(address) => address,
-                        Err(err) => {
-                            tracing::error!("Failed to parse bridge address: {}", err);
-                            return Ok(None);
-                        }
-                    };
-
-                    // Skip if bridge already registered
-                    if system_wallets.bridge == new_bridge_address {
-                        tracing::info!("Bridge wallet already exists, skipping");
-                        return Ok(None);
-                    }
-
-                    let mut wallets_details = SystemWalletsDetails::default();
-
-                    wallets_details.0.insert(
-                        WalletRole::Bridge,
-                        WalletInfo {
-                            addresses: vec![new_bridge_address.clone()],
-                            txid: update_bridge_msg.common.tx_id.clone(),
-                        },
-                    );
-
-                    let verifier_addresses = update_bridge_msg
-                        .input
-                        .verifier_p2wpkh_addresses
-                        .iter()
-                        .map(|addr| addr.clone().assume_checked())
-                        .collect::<Vec<BitcoinAddress>>();
-
-                    wallets_details.0.insert(
-                        WalletRole::Verifier,
-                        WalletInfo {
-                            addresses: verifier_addresses.clone(),
-                            txid: update_bridge_msg.common.tx_id.clone(),
-                        },
-                    );
-
-                    storage
-                        .via_wallet_dal()
-                        .insert_wallets(&wallets_details, update_bridge_msg.common.block_height as i64)
-                        .await?;
-
-                    METRICS.system_wallets
-                        [&(WalletRole::Bridge.to_string().into(), new_bridge_address.to_string().into())]
-                        .inc();
-
-                    tracing::info!("New bridge address updated: {:?}", &wallets_details);
-
-                    return Ok(Some(update_bridge_msg.common.block_height));
-                }
-                _ => return Ok(None),
-            }
+        if system_wallets.bridge == new_bridge_address {
+            tracing::info!("Bridge wallet already exists, skipping");
+            return Ok(None);
         }
-        Ok(None)
+
+        let txid = proposal.common.tx_id;
+        let mut wallets_details = SystemWalletsDetails::default();
+        wallets_details.0.insert(
+            WalletRole::Bridge,
+            WalletInfo { addresses: vec![new_bridge_address.clone()], txid },
+        );
+        let addresses = proposal
+            .input
+            .verifier_p2wpkh_addresses
+            .into_iter()
+            .map(|address| address.assume_checked())
+            .collect::<Vec<BitcoinAddress>>();
+        wallets_details.0.insert(WalletRole::Verifier, WalletInfo { addresses, txid });
+        storage.via_wallet_dal().insert_wallets(&wallets_details, height.into()).await?;
+        METRICS.system_wallets[&(WalletRole::Bridge.to_string(), new_bridge_address.to_string())]
+            .inc();
+        tracing::info!(height, proposal_height = proposal.common.block_height, bridge = %new_bridge_address, "Staged bridge wallet change");
+        Ok(Some(height))
     }
 
     async fn handle_update_sequencer(

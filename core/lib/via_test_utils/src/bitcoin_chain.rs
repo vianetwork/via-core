@@ -104,11 +104,15 @@ pub fn deposit(bridge: &Address) -> Transaction {
 #[derive(Default)]
 pub struct Chain {
     pub canonical: HashMap<u32, BlockHash>,
-    pub blocks: HashMap<String, Block>,
+    blocks: HashMap<BlockHash, (u32, Block)>,
     pub transactions: HashMap<String, Transaction>,
 }
 
 impl Chain {
+    pub fn block_by_hash(&self, hash: BlockHash) -> &Block {
+        &self.blocks[&hash].1
+    }
+
     /// Answers the Bitcoin RPC calls a scanner makes.
     pub fn answer(&self, request: &Value) -> Value {
         match request["method"].as_str().unwrap() {
@@ -116,8 +120,40 @@ impl Chain {
             "getblockhash" => {
                 json!(self.canonical[&(request["params"][0].as_u64().unwrap() as u32)])
             }
-            "getblock" => {
-                json!(serialize_hex(&self.blocks[request["params"][0].as_str().unwrap()]))
+            method @ ("getblock" | "getblockheader") => {
+                let hash: BlockHash = request["params"][0].as_str().unwrap().parse().unwrap();
+                let (height, block) = &self.blocks[&hash];
+                if method == "getblock" {
+                    return json!(serialize_hex(block));
+                }
+                let confirmations = if self.canonical.get(height) == Some(&hash) {
+                    i64::from(self.canonical.keys().max().unwrap() - height + 1)
+                } else {
+                    -1
+                };
+                json!({
+                    "hash": hash, "height": height, "confirmations": confirmations,
+                    "previousblockhash": block.header.prev_blockhash,
+                    "version": block.header.version.to_consensus(),
+                    "merkleroot": block.header.merkle_root, "nTx": block.txdata.len(),
+                    "time": block.header.time, "nonce": block.header.nonce,
+                    "bits": "207fffff", "chainwork": "00", "difficulty": 1.0,
+                })
+            }
+            "getrawtransaction" if request["params"][1] == true => {
+                let Some(tx) = self.transactions.get(request["params"][0].as_str().unwrap()) else {
+                    return Value::Null;
+                };
+                let hash = self
+                    .canonical
+                    .values()
+                    .find(|hash| self.block_by_hash(**hash).txdata.contains(tx));
+                json!({
+                    "txid": tx.compute_txid(), "hash": tx.compute_wtxid(), "hex": serialize_hex(tx),
+                    "size": tx.total_size(), "vsize": tx.vsize(), "version": tx.version.0,
+                    "locktime": tx.lock_time.to_consensus_u32(), "vin": [], "vout": [],
+                    "blockhash": hash,
+                })
             }
             "getrawtransaction" => {
                 json!(serialize_hex(&self.transactions[request["params"][0].as_str().unwrap()]))
@@ -134,12 +170,29 @@ impl Chain {
             .get(&height.saturating_sub(1))
             .copied()
             .unwrap_or_else(BlockHash::all_zeros);
-        block.txdata = txdata;
+        if txdata.iter().any(|tx| tx.input.iter().any(|input| !input.witness.is_empty())) {
+            // Commit the proposal witness so changing only the wallet bytes invalidates the block.
+            // Adapted from Via's reader fixture (commit all supplied transactions with witnesses).
+            // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_storage/tests/reader.rs#L1388-L1399
+            block.txdata.extend(txdata);
+            block.txdata[0].input[0].witness = Witness::from_slice(&[[0u8; 32]]);
+            let commitment =
+                Block::compute_witness_commitment(&block.witness_root().unwrap(), &[0; 32]);
+            block.txdata[0].output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(
+                    [vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed], commitment.to_byte_array().to_vec()]
+                        .concat(),
+                ),
+            });
+        } else {
+            block.txdata = txdata;
+        }
         block.header.merkle_root =
             block.compute_merkle_root().unwrap_or_else(bitcoin::TxMerkleNode::all_zeros);
         let hash = block.block_hash();
         self.canonical.insert(height, hash);
-        self.blocks.insert(hash.to_string(), block);
+        self.blocks.insert(hash, (height, block));
         hash
     }
 
@@ -166,13 +219,13 @@ impl Chain {
         self.approval(governance, &payload)
     }
 
-    /// `governance` approves a proposal moving the bridge to `bridge` with `verifiers`.
+    /// Returns the proposal and its approval so tests can mine them independently.
     pub fn bridge_update(
         &mut self,
         governance: &Address,
         bridge: &Address,
         verifiers: &[Address],
-    ) -> Transaction {
+    ) -> (Transaction, Transaction) {
         let mut fields: Vec<_> =
             verifiers.iter().map(|verifier| verifier.to_string().into_bytes()).collect();
         fields.push(bridge.to_string().into_bytes());
@@ -180,9 +233,18 @@ impl Chain {
             inscription(via_btc_client::types::UPGRADE_BRIDGE_MSG.as_bytes(), fields);
         // Txid skips witness holding inscription: each proposal needs distinct lock time.
         proposal.lock_time = absolute::LockTime::from_consensus(self.transactions.len() as u32);
+        let approval = self.approve_bridge(governance, &proposal);
+        (proposal, approval)
+    }
+
+    pub(crate) fn approve_bridge(
+        &mut self,
+        governance: &Address,
+        proposal: &Transaction,
+    ) -> Transaction {
         let mut payload = b"VIA_PROTOCOL:BRI\0".to_vec();
         payload.extend(proposal.compute_txid().to_byte_array());
-        self.transactions.insert(proposal.compute_txid().to_string(), proposal);
+        self.transactions.insert(proposal.compute_txid().to_string(), proposal.clone());
         self.approval(governance, &payload)
     }
 

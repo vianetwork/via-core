@@ -261,29 +261,13 @@ impl VerifierBtcWatch {
 
         self.indexer.update_system_wallets(system_wallets);
 
-        let mut messages = self
-            .indexer
-            .process_blocks(from_block, to_block)
-            .await
-            .map_err(|e| MessageProcessorError::Internal(e.into()))?;
+        let (to_block, messages) = self.indexer.process_blocks(from_block, to_block).await?;
+        self.system_wallet_processor
+            .process_messages(storage, messages.clone(), &mut self.indexer)
+            .await?;
 
-        // Re-process blocks if system wallets were updated, since the new wallet state
-        // may change how subsequent messages are interpreted.
-        let updated_at =
-            self.system_wallet_processor.process_messages(storage, messages.clone(), &mut self.indexer).await?;
-        // The active withdrawal wallet is an immutable activation boundary. Stop before
-        // rescanning or advancing under a rotated wallet; old holds remain authoritative.
+        // Old holds remain authoritative across the handover.
         storage.via_withdrawal_dal().verify_withdrawal_wallet(self.indexer.bridge_script_pubkey().as_bytes()).await?;
-        if let Some(block_number) = updated_at {
-            // Process the blocks until where the update wallets block.
-            to_block = block_number;
-
-            messages = self
-                .indexer
-                .process_blocks(from_block, to_block)
-                .await
-                .map_err(|e| MessageProcessorError::Internal(e.into()))?;
-        }
 
         for processor in self.message_processors.iter_mut() {
             processor.process_messages(storage, messages.clone(), &mut self.indexer).await?;

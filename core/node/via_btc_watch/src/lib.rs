@@ -156,29 +156,14 @@ impl BtcWatch {
         let system_wallets = SystemWallets::try_from(system_wallets_map)?;
         self.indexer.update_system_wallets(system_wallets);
 
-        let mut messages = self
+        let (to_block, messages) = self
             .indexer
             .process_blocks(from_block, to_block)
             .await
             .map_err(|e| MessageProcessorError::Internal(e.into()))?;
-
-        // Re-process blocks if system wallets were updated, since the new wallet state
-        // may change how subsequent messages are interpreted.
-        if let Some(block_number) = self
-            .system_wallet_processor
+        self.system_wallet_processor
             .process_messages(storage, messages.clone(), &mut self.indexer)
-            .await
-            .map_err(|e| MessageProcessorError::Internal(e.into()))?
-        {
-            // Process the blocks until where the update wallets block.
-            to_block = block_number;
-
-            messages = self
-                .indexer
-                .process_blocks(from_block, to_block)
-                .await
-                .map_err(|e| MessageProcessorError::Internal(e.into()))?;
-        }
+            .await?;
 
         for processor in self.message_processors.iter_mut() {
             processor

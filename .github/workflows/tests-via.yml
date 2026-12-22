@@ -122,10 +122,6 @@ jobs:
                test(=integration_tests::test_opreturn_deposit_multiple_amounts) |
                test(=integration_tests::test_opreturn_deposit_with_real_bitcoin_node) |
                test(=integration_tests::test_opreturn_insufficient_funds_deposit_failure)))
-            | ((package(=via_btc_watch) | package(=via_verifier_btc_watch)) &
-              (test(=test::system_wallets::tests::test_update_bridge_wallet_with_4_new_verifiers_when_old_3) |
-               test(=test::system_wallets::tests::test_update_bridge_wallet_with_2_new_verifiers_when_old_3) |
-               test(=test::system_wallets::tests::test_update_governance_bridge_wallet_and_sequencer)))
             | (package(=via_verifier_btc_watch) &
               (test(=test::verifier::tests::test_insert_first_batch) |
                test(=test::verifier::tests::test_insert_two_times_first_batch) |

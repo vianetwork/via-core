@@ -132,11 +132,11 @@ async fn rotation_applies_from_next_block_and_new_governance_authorizes_next_rot
         (1..=5).map(|nonce| deposit(&old.bridge, nonce)).chain([deposit(&bridge, 6)]).collect();
     let fixture = Fixture::new(|chain, old| {
         let rotate_governance = chain.governance_update(&old.governance, &governance);
-        let rotate_bridge = chain.bridge_update(&governance, &bridge, &verifiers);
+        let (proposal, rotate_bridge) = chain.bridge_update(&governance, &bridge, &verifiers);
         let stale_governance = chain.governance_update(&old.governance, &p2wpkh(9));
         chain.block(2, 0, vec![deposits[0].clone()]);
         chain.block(3, 0, vec![deposits[1].clone(), rotate_governance, deposits[2].clone()]);
-        chain.block(4, 0, vec![rotate_bridge, stale_governance, deposits[3].clone()]);
+        chain.block(4, 0, vec![rotate_bridge, stale_governance, deposits[3].clone(), proposal]);
         chain.block(5, 0, deposits[4..].to_vec());
     })
     .await?;
@@ -194,12 +194,13 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
 async fn reused_bridge_proposal_rotates_again() -> anyhow::Result<()> {
     let bridge = taproot(3);
     let fixture = Fixture::new(|chain, old| {
-        let away = chain.bridge_update(&old.governance, &bridge, &[p2wpkh(4), p2wpkh(5)]);
-        let back = chain.bridge_update(&old.governance, &old.bridge, &[p2wpkh(6), p2wpkh(7)]);
+        let (first, away) = chain.bridge_update(&old.governance, &bridge, &[p2wpkh(4), p2wpkh(5)]);
+        let (second, back) =
+            chain.bridge_update(&old.governance, &old.bridge, &[p2wpkh(6), p2wpkh(7)]);
         // Same proposal as `away`, approved by another transaction.
         let again = chain.approval(&old.governance, &away.output[1].script_pubkey.as_bytes()[2..]);
-        chain.block(2, 0, vec![away]);
-        chain.block(3, 0, vec![back]);
+        chain.block(2, 0, vec![first, away]);
+        chain.block(3, 0, vec![second, back]);
         chain.block(4, 0, vec![again]);
     })
     .await?;
@@ -246,9 +247,9 @@ async fn undated_rotation_prevents_resume_and_implicit_reset() -> anyhow::Result
     let deposit = deposit(&fixture_wallets().bridge, 1);
     let fixture = Fixture::new(|chain, old| {
         let payment = crate::withdrawal_restart::payment(chain, &old.bridge, &[1, 1]);
-        let approval = chain.bridge_update(&old.governance, &bridge, &old.verifiers);
+        let (proposal, approval) = chain.bridge_update(&old.governance, &bridge, &old.verifiers);
         chain.block(2, 0, vec![deposit.clone(), payment]);
-        chain.block(3, 0, vec![approval]);
+        chain.block(3, 0, vec![proposal, approval]);
     })
     .await?;
     fixture.scan(&[3]).await?;

@@ -8,6 +8,7 @@ use futures::future::join_all;
 use tracing::{debug, error, instrument};
 use zksync_config::configs::via_btc_client::ViaBtcClientConfig;
 
+mod bridge_proposal;
 mod fee_limits;
 mod rpc_client;
 
@@ -354,6 +355,7 @@ mod tests {
             where
                 'life0: 'async_trait,
                 Self: 'async_trait;
+            async fn get_block_header_info(&self, hash: &BlockHash) -> BitcoinRpcResult<bitcoincore_rpc::json::GetBlockHeaderResult>;
             async fn get_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinClientResult<Block>;
             async fn get_best_block_hash(&self) -> BitcoinClientResult<BlockHash>;
             async fn get_raw_transaction_info(&self, txid: &Txid) -> BitcoinClientResult<GetRawTransactionResult>;

@@ -262,6 +262,15 @@ For this example we will use those wallets on regtest:
 
 ### Update the bridge address on localhost
 
+Wait for Bitcoin to mine the proposal before submitting the approval. The main and external nodes, verifier and
+history indexer accept either order within one block. The old wallet covers the entire approval block. A proposal
+mined later requires a fresh approval. A reader that cannot verify inclusion retries from its saved checkpoint.
+It needs the transaction index and the full proposal block, including witness data.
+
+The verifier can save the approval block and still stop before the next block. Check for a fulfillment wallet
+mismatch or `withdrawal wallet changed: explicit offline reconciliation required`. A bridge approval alone cannot
+release existing withdrawal holds. Keep them in place during reconciliation.
+
 1. Create a new bridge address, follow this [doc](musig2.md). You should have a json file on your local `my_wallet.json`
 2. Create a proposal update bridge.
 
