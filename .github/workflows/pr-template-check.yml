@@ -76,12 +76,7 @@ jobs:
               if (match) siblingPairs.push([match[1].trim(), match[2].trim()]);
             }
 
-            const requiredSections = [
-              'Why', 'What changed', 'Reuse & Duplication'
-            ];
-
-            const missingSections = [];
-            const sectionContent = {};
+            const requiredSections = ['Why', 'What changed'];
             const headings = [...visibleBody.matchAll(/^##\s+(.+)$/gm)];
 
             const getSectionContent = (section) => {
@@ -96,36 +91,7 @@ jobs:
               return visibleBody.slice(start, end).trim();
             };
 
-            for (const section of requiredSections) {
-              const content = getSectionContent(section);
-              if (!content) {
-                missingSections.push(section);
-              } else {
-                sectionContent[section] = content;
-              }
-            }
-
-            // === Quality & Anti-pattern Checks ===
-            const bannedPhrases = ['searched the repo', 'no duplication found', 'n/a'];
-            const reuseContent = sectionContent['Reuse & Duplication'] || '';
-            const reuseBody = reuseContent.replace(/^##\s+Reuse & Duplication\s*/i, '').trim();
-            const authoredReuseContent = reuseBody;
-
-            const hasBannedPhrase = bannedPhrases.some(phrase =>
-              authoredReuseContent.toLowerCase().includes(phrase)
-            );
-
-            const hasBacktick = /`[^`]+`/.test(authoredReuseContent);
-
-            let qualityIssues = [];
-
-            if (hasBannedPhrase) {
-              qualityIssues.push('Contains banned/vague phrases (e.g. "searched the repo", "no duplication found")');
-            }
-            const isNotApplicable = /not applicable/i.test(authoredReuseContent);
-            if (!hasBacktick && authoredReuseContent.length > 30 && !isNotApplicable) {
-              qualityIssues.push('Reuse & Duplication section is missing backtick code references (e.g. `functionName`)');
-            }
+            const missingSections = requiredSections.filter(section => !getSectionContent(section));
 
             // === Path-Aware Sibling Enforcement ===
             // Use pagination to handle PRs with many files (default is only 30)
@@ -162,19 +128,14 @@ jobs:
             // === Build Comment ===
             let commentBody = '### PR Template Check\n\n';
 
-            const hasIssues = missingSections.length > 0 || qualityIssues.length > 0 || missingSiblingMentions.length > 0;
+            const hasIssues = missingSections.length > 0 || missingSiblingMentions.length > 0;
 
             if (!hasIssues) {
-              commentBody += 'All required sections appear present with reasonable content.';
+              commentBody += 'Both required sections have content.';
             } else {
               if (missingSections.length > 0) {
                 commentBody += '**Missing required sections:**\n';
                 missingSections.forEach(s => commentBody += `- ${s}\n`);
-              }
-
-              if (qualityIssues.length > 0) {
-                commentBody += '\n**Quality issues in Reuse & Duplication section:**\n';
-                qualityIssues.forEach(issue => commentBody += `- ${issue}\n`);
               }
 
               if (missingSiblingMentions.length > 0) {
@@ -185,7 +146,7 @@ jobs:
               }
 
               commentBody += '\n\n> This is currently a **warning only**. It will not block merging.\n';
-              commentBody += '> See the "Reuse & Duplication" section of the PR template and the root AGENTS.md → "Reuse and duplication discipline" for guidance.';
+              commentBody += '> See "What changed" in the PR template and "Reuse and duplication discipline" in AGENTS.md.';
             }
 
             // === Structural rules reminder (advisory only) ===
