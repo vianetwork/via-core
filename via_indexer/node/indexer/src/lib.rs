@@ -1,5 +1,7 @@
 mod message_processors;
 mod metrics;
+#[cfg(test)]
+mod withdrawal_restart;
 
 use std::sync::Arc;
 

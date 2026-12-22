@@ -40,7 +40,7 @@ type WithdrawalParents<'a> = HashMap<Txid, Cow<'a, BitcoinTransaction>>;
 /// The main indexer struct for processing Bitcoin inscriptions.
 ///
 /// Every role's authoritative Bitcoin node needs `txindex=1` to fetch historical parents.
-/// A failed fetch fails the scan: callers retry the block rather than lose a message.
+/// A failed funding lookup aborts the block range before the reader advances its checkpoint.
 #[derive(Debug, Clone)]
 pub struct BitcoinInscriptionIndexer {
     client: Arc<dyn BitcoinOps>,
