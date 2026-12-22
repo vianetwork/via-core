@@ -66,7 +66,7 @@ jobs:
       - name: Install prebuilt SQLx
         run: |
           curl -fsSL https://github.com/cargo-bins/cargo-quickinstall/releases/download/sqlx-cli-0.8.2/sqlx-cli-0.8.2-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/sqlx.tar.gz"
-          echo "c6b7546820f23febfda09d8a9df487abef4a3177673a830fa1b01258fd16e00d  $RUNNER_TEMP/sqlx.tar.gz" | sha256sum --check
+          echo "88169be38388ce6b09119b3ceb66e150817adda1a879007bb5b6a423c87bc4be  $RUNNER_TEMP/sqlx.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/sqlx.tar.gz" -C "$HOME/.cargo/bin"
           cargo sqlx --version
       - name: Provision pinned Bitcoin Core

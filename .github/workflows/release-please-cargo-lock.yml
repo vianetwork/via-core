@@ -52,9 +52,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
+          git add ./Cargo.lock
+          if git diff --cached --quiet -- Cargo.lock; then
+            echo "Cargo.lock is already up to date"
+            exit 0
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
+          fi
           git config --global user.email "6548898+romanornr@users.noreply.github.com"
           git config --global user.name "Romano"
           git remote set-url origin 'https://${{ secrets.RELEASE_TOKEN }}@github.com/vianetwork/via-core.git'
-          git add ./Cargo.lock
           git commit -m "Update Cargo.lock"
           git push

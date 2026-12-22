@@ -5,7 +5,7 @@ wayfinder map [issue #410](https://github.com/vianetwork/via-core/issues/410). E
 on its ticket and summarized under "Decisions and open proposals". Other recommendations below are
 proposals. The current gate is unchanged until the build lands.
 
-Last verified: 2026-10-21.
+Last verified: 2026-10-21. Baseline behavior rechecked with jscpd 5.4.4 on 2026-12-22.
 
 ## Question
 
@@ -26,6 +26,7 @@ How should via-core detect duplicated code on current jscpd so that it:
 | via-core `main` | `5e837ac2911b489d953d7c96e31cd85dc23577f4`; measurement at `eec4bb8f59fff0c23ddc9cdfa21910882ca36be6` |
 | jscpd v5.4.1, the measured release (2026-10-09) | `095d6ca33e9f291c144bb05ef653b2bfdc3c1453` |
 | jscpd v5.4.2, released 2026-10-20; used for the scan scope measurements and the wrapper fixtures | `db415b5d7cc34d72a324fe5eae2147646dc3558b` |
+| jscpd v5.4.4, used for the token-based baseline fixtures | `e4d519b77fd3eac54a0167cf908c0afa317b85d7` |
 | via-core `main`, scan scope measurements | `8c7246001` |
 | PostHog / Telekom Sutura / Brave | `10e4218b671e8cf967c79993ba8607dae2f6eae7` / `1a33166e0042f4e5843be1b1634fc0a5de763413` / `279f12a02cbfd9d2b340ce1a3c248e63c808e87b` |
 | jscpd `master` | `854df3d40a4317e71ffd4e03474b4f812e533184` (2026-10-19) |
@@ -88,12 +89,18 @@ and look-alike runs, do not describe 5.4.2. v5.4.2 keeps the same baseline finge
 The classification of these pairs by what survives a refork is in
 [Duplication paydown and the refork](duplication-paydown-and-refork.md).
 
-### jscpd's native baseline treats edited old clones as new
+### How the native baseline identifies an existing copy
+
+[jscpd 5.4.4](https://github.com/kucherenko/jscpd/releases/tag/v5.4.4)
+uses code tokens for version 2 baselines. In Via's Rust fixture, edits to
+whitespace or comments alone now pass and the old copy stays in the report.
+Changing a literal or adding a third copy still blocks the PR.
 
 jscpd 5.1 added `--baseline`, `--update-baseline`, `--baseline-from-ref <ref>` and
 `--fail-on-new-clones` ([baseline guide](https://jscpd.dev/guides/baseline)). A clone counts as new
-when its fingerprint is absent from the baseline. The fingerprint hashes the raw text of both
-snippets and removes only carriage returns:
+when its fingerprint is absent from the baseline. Version 1 baselines used
+the full lines of both snippets, stripping only carriage returns before
+hashing them.
 
 ```rust
 pub fn snippet_pair_hash(a: &str, b: &str) -> u64 {
@@ -103,7 +110,7 @@ pub fn snippet_pair_hash(a: &str, b: &str) -> u64 {
 ```
 
 Source: `kucherenko/jscpd@854df3d40a4317e71ffd4e03474b4f812e533184`, `rust/crates/cpd-core/src/hash.rs`
-(unchanged from v5.4.1). The baseline and SARIF `partialFingerprints` use the same value
+(unchanged from v5.4.1). Version 1 baselines and SARIF `partialFingerprints` used the same value
 (`rust/crates/cpd-reporter/src/shared.rs`, `identity_texts`; `baseline.rs`, `compute_fingerprints`).
 The design discussion, [issue #944](https://github.com/kucherenko/jscpd/issues/944), chose
 content-only fingerprints so that renames do not fire. Edits inside a clone are not discussed there.
@@ -127,7 +134,7 @@ native `isNew` flag to identify edited copies under the chosen policy. The wrapp
 ownership rules of [issue #413](https://github.com/vianetwork/via-core/issues/413), including the
 report-only treatment of edited old Via ↔ upstream copies.
 
-With `--skip-local`, the flag today's gate uses, a third identical copy inside one scan root produced
+With `--skip-local`, the flag used by the original gate, a third identical copy inside one scan root produced
 no new cross-root pair and passed. A pair budget cannot gate a relation the detector does not report.
 
 ### How established tools decide what is new
@@ -138,7 +145,7 @@ Three families exist. Each keys an "existing finding" differently.
 | --- | --- | --- | --- | --- |
 | Committed count per key | file or file pair, plus rule, with an allowed count | [ESLint bulk suppressions](https://eslint.org/docs/latest/use/suppressions), [PHPStan baseline](https://phpstan.org/user-guide/baseline), [Notion's ratchet](https://www.notion.com/blog/how-we-evolved-our-code-notions-ratcheting-system-using-custom-eslint-rules) and its open implementation [eslint-seatbelt](https://github.com/justjake/eslint-seatbelt/blob/145514953f604f7e178d5f0fbeed44d7eca2d300/src/SeatbeltFile.ts#L29-L95), [Betterer](https://phenomnomnominal.github.io/betterer/docs/results-file/) | passes while the count holds | counts move with the tool; the file must be regenerated |
 | Live comparison with another revision | finding present in a scan of the other revision | [Semgrep `--baseline-commit`](https://docs.semgrep.dev/semgrep-ci/findings-ci), [golangci-lint `new-from-merge-base`](https://golangci-lint.run/docs/welcome/faq/), [PostHog's jscpd wrapper](https://github.com/PostHog/posthog/blob/25382eeac079624f0d9a20260b2cef03e869a279/bin/lint_duplication.py#L155-L297), [dupdelta](https://github.com/elecnix/dupdelta) | depends on the identity used | immune: one binary scans both sides |
-| Fingerprint baseline | content or line hash per finding | jscpd's native baseline, [Qodana](https://www.jetbrains.com/help/qodana/baseline.html), [detekt](https://detekt.dev/docs/introduction/baseline/), [GitHub code scanning](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support) | depends on the fingerprint and matching algorithm. jscpd hashes raw text, so edits read as new. Qodana adds shift- and refactor-tolerant [matching phases](https://github.com/JetBrains/qodana-sarif/blob/a0bdfce5de4970b16d7c9a35ac26e1a0061dd069/sarif/src/main/java/com/jetbrains/qodana/sarif/baseline/Baseline.kt#L100-L118). A reported GitHub case closed and reopened an alert after its line was edited ([codeql-action #986](https://github.com/github/codeql-action/issues/986)). | hash changes invalidate entries |
+| Fingerprint baseline | content or line hash per finding | jscpd's native baseline, [Qodana](https://www.jetbrains.com/help/qodana/baseline.html), [detekt](https://detekt.dev/docs/introduction/baseline/), [GitHub code scanning](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support) | depends on the fingerprint and matching algorithm. jscpd used whole lines in version 1 baselines and uses code tokens in version 2. Qodana adds shift- and refactor-tolerant [matching phases](https://github.com/JetBrains/qodana-sarif/blob/a0bdfce5de4970b16d7c9a35ac26e1a0061dd069/sarif/src/main/java/com/jetbrains/qodana/sarif/baseline/Baseline.kt#L100-L118). A reported GitHub case closed and reopened an alert after its line was edited ([codeql-action #986](https://github.com/github/codeql-action/issues/986)). | hash changes invalidate entries |
 
 Facts that shape the choice:
 
@@ -355,7 +362,8 @@ The wrapper was decided on 2026-10-21 in [issue #415](https://github.com/vianetw
   old-copy comment. It does not parse Git hunks for the touched-copy test.
 - On the 5.4.2 fixtures, line shifts, pure file renames and LF/CRLF changes kept old copies old.
   The tested whitespace, comment, code and shrinking edits marked surviving copies `isNew: true`,
-  and a third identical copy produced a new occurrence.
+  and a third identical copy produced a new occurrence. See the [5.4.4 results](#how-the-native-baseline-identifies-an-existing-copy)
+  for the change to whitespace and comment handling.
 - Gate-critical values in jscpd's JSON are decoded as required, non-optional Serde fields without
   defaults. Missing or renamed fields are tool errors; unknown extra fields are ignored. Go was rejected because
   `encoding/json` fills missing fields with zero values; Python because the same guarantees need

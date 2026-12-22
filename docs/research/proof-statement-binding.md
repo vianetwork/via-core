@@ -6,7 +6,7 @@ status: pending
 
 A verified zk proof establishes a transition between two batch commitments. The verifier must ensure those commitments
 describe the batch inscribed on Bitcoin and its accepted parent.
-[#397’s statement-binding decision](https://github.com/vianetwork/via-core/blob/caa3000e57a5e8ccafe5a9741bb774204063d4ce/docs/adr/0008-bind-proofs-by-chaining-verified-commitments.md) accepts the direction below: chain verified
+[ADR 0022](../adr/0022-bind-proofs-to-inscribed-batches.md) records the decision to chain verified
 commitments and open the inscribed root inside each. This note records the evidence, the inspected implementations,
 their engineering detail and the obligations that remain before implementation.
 
@@ -51,7 +51,7 @@ Opening metadata is not authorization. Independently authorize the bootloader, d
 emulator hashes against the batch's authenticated activation history. Constrain `zkporter_is_available` to false for the
 supported scheduler; authenticate the protocol selector for the encoding and emulator fallback. The selector is not
 serialized as another metadata byte field. See
-[#397’s statement-binding metadata obligation](https://github.com/vianetwork/via-core/blob/caa3000e57a5e8ccafe5a9741bb774204063d4ce/docs/adr/0008-bind-proofs-by-chaining-verified-commitments.md).
+[the metadata requirements in ADR 0022](../adr/0022-bind-proofs-to-inscribed-batches.md#authorized-metadata).
 
 The upstream scheduler circuit at `matter-labs/zksync-protocol`
 [`33d3aa0a`](https://github.com/matter-labs/zksync-protocol/blob/33d3aa0a1dd9a73175a105b09a3fd54ef3191921/crates/zkevm_circuits/src/scheduler/mod.rs#L1305-L1393),
