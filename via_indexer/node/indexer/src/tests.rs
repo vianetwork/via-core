@@ -241,7 +241,42 @@ async fn failed_reset_keeps_history_when_bootstrap_has_no_verifiers() -> anyhow:
 }
 
 #[tokio::test]
-async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::Result<()> {
+async fn undated_rotation_prevents_resume_and_implicit_reset() -> anyhow::Result<()> {
+    let bridge = taproot(3);
+    let deposit = deposit(&fixture_wallets().bridge, 1);
+    let fixture = Fixture::new(|chain, old| {
+        let payment = crate::withdrawal_restart::payment(chain, &old.bridge, &[1, 1]);
+        let approval = chain.bridge_update(&old.governance, &bridge, &old.verifiers);
+        chain.block(2, 0, vec![deposit.clone(), payment]);
+        chain.block(3, 0, vec![approval]);
+    })
+    .await?;
+    fixture.scan(&[3]).await?;
+
+    // The old reader saved the rotation before its checkpoint. Both wallets migrated at height zero.
+    let mut storage = fixture.pool.connection().await?;
+    storage.via_indexer_dal().update_last_processed_l1_block(L1Indexer::module_name(), 2).await?;
+    sqlx::query("UPDATE via_wallets SET l1_block_number = 0").execute(storage.conn()).await?;
+
+    for checkpoint in [2, 0] {
+        if checkpoint == 0 {
+            storage.via_indexer_dal().delete_metadata().await?;
+        }
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(error.to_string().contains("Undated wallet in via_wallets"), "{error:#}");
+        assert_eq!(fixture.checkpoint().await?, checkpoint);
+        assert_eq!(fixture.wallets_after(0).await?.bridge, bridge);
+        assert_eq!(fixture.deposits().await?, [deposit.compute_txid().to_string()]);
+        let outputs: Vec<i64> = sqlx::query_scalar("SELECT vout FROM withdrawals ORDER BY vout")
+            .fetch_all(storage.conn())
+            .await?;
+        assert_eq!(outputs, [0, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_explicit_reset_replaces_mixed_height_wallets() -> anyhow::Result<()> {
     let (fixture, payment) = Fixture::with_deposit().await?;
     let legacy = SystemWallets { governance: p2wpkh(2), bridge: taproot(3), ..fixture_wallets() };
     let mut storage = fixture.pool.connection().await?;
@@ -256,10 +291,15 @@ async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::R
             .unwrap_err();
     assert_eq!(error.as_database_error().unwrap().kind(), sqlx::error::ErrorKind::NotNullViolation);
 
-    storage.via_wallet_dal().insert_wallets(&SystemWalletsDetails::try_from(legacy)?, 0).await?;
+    storage
+        .via_wallet_dal()
+        .insert_wallets(&SystemWalletsDetails::try_from(legacy.clone())?, 0)
+        .await?;
 
-    // The later insert at height zero must not override the wallets valid at the checkpoint.
-    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(error.to_string().contains("Undated wallet in via_wallets"), "{error:#}");
+    assert_eq!(fixture.wallets_after(0).await?, legacy);
+    assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
     assert_eq!(fixture.checkpoint().await?, 2);
     assert_eq!(fixture.deposits().await?, [payment]);
 
@@ -273,6 +313,7 @@ async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::R
         .await?
         .is_none());
     assert_eq!(fixture.wallets_after(i64::MAX).await?, fixture_wallets());
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
     assert_eq!(fixture.checkpoint().await?, 1);
     assert!(fixture.deposits().await?.is_empty());
     Ok(())

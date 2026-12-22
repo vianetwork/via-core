@@ -24,14 +24,35 @@ Stop the old history indexer before applying the wallet migrations. Run only the
 database. Older versions omit the block height when writing a wallet, so those writes will fail. A default of zero would
 let an old reader save a new wallet that the next scan would overlook.
 
-An ordinary restart resumes from a nonzero checkpoint. Wallet rows written before the height migration have height zero.
-The migration cannot reconstruct when those wallets changed.
+An ordinary restart resumes from a nonzero checkpoint only if every wallet has a known block height. A new installation
+starts from bootstrap. The migration assigns height zero to every older wallet because it cannot reconstruct when each
+one took effect. Even an otherwise healthy legacy database will need a recovery plan before upgrading.
+
+### Startup stops with `Undated wallet in via_wallets`
+
+An older reader could save the wallet approved in block 43 while its checkpoint still said 41. Resuming with that wallet
+would miss payments to the old wallet in blocks 42 and 43. One undated row stops startup before any writes, even if
+newer rows have heights or the checkpoint is missing. All history, wallet rows and metadata stay intact.
+
+Check the service logs for `Undated wallet in via_wallets`. The process exits before serving health checks or metrics,
+so monitor service failure independently of block lag. Run this read-only query on the history database.
+
+```sql
+SELECT role, count(*) AS undated_wallets
+FROM via_wallets
+WHERE l1_block_number <= 0
+GROUP BY role;
+```
+
+Preserve the database and review recovery separately. Retrying cannot supply the missing heights. Do not assign a height
+from insertion order or enable `restart_indexing` just to clear the error.
 
 ## Reindexing
 
-**Setting `restart_indexing=true` deletes all indexed history and wallet rows on each start.** A missing or zero
-checkpoint also triggers this reset. The indexer restores the bootstrap wallets and scans from the block after
-bootstrap. It ignores `start_l1_block_number` because a partial replay could start with the wrong wallets.
+**Setting `restart_indexing=true` deletes all indexed history and wallet rows on each start, including undated rows.**
+With this flag off, a missing or zero checkpoint triggers a reset only if there are no undated wallets. The indexer
+restores the bootstrap wallets and scans from the block after bootstrap. It ignores `start_l1_block_number` because a
+partial replay could start with the wrong wallets.
 
 Stop other history readers before a reset. An older reader could otherwise write its checkpoint after the reset and skip
 part of the replay. If any bootstrap role has no addresses, the reset fails and the previous history stays intact.

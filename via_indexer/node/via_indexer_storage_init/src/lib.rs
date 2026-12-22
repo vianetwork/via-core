@@ -29,11 +29,19 @@ impl ViaIndexerStorageInitializer {
     }
 
     /// Returns the wallets valid after the indexer checkpoint.
-    /// A fresh start or `restart_indexing` deletes all history and wallets.
+    /// An undated wallet blocks resume and automatic reset. Only `restart_indexing` overrides it.
     /// Scanning then resumes at the block after the bootstrap block, where bootstrap wallets apply.
     pub async fn indexer_wallets(&self) -> anyhow::Result<SystemWallets> {
         let mut storage = self.pool.connection().await?;
         let mut transaction = storage.start_transaction().await?;
+        // A legacy reader could save a rotation ahead of its checkpoint. Height zero hides that gap.
+        if !self.restart_indexing
+            && transaction.via_wallet_dal().get_system_wallets_raw(0).await?.is_some()
+        {
+            anyhow::bail!(
+                "Undated wallet in via_wallets. History preserved. Enabling restart_indexing deletes history."
+            );
+        }
         let checkpoint =
             transaction.via_indexer_dal().get_last_processed_l1_block(self.module).await?;
 

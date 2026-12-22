@@ -13,7 +13,7 @@ use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
 
 use crate::L1Indexer;
 
-fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
+pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
     let parent = transaction(vec![TxOut {
         value: Amount::from_sat(10_000 * events.len() as u64),
         script_pubkey: bridge.script_pubkey(),
