@@ -18,60 +18,56 @@ impl SystemWalletProcessor {
     pub fn new(btc_client: Arc<BitcoinClient>) -> Self {
         Self { btc_client }
     }
-}
 
-impl SystemWalletProcessor {
-    /// Records one block's rotations and applies each to `wallets`, so a later one compares against it.
+    /// Compare updates in order without changing the wallets that authorize the block.
+    /// Only a block with a wallet message needs a private copy.
     pub async fn process_block(
         &self,
         storage: &mut Connection<'_, Indexer>,
         msgs: &[FullInscriptionMessage],
-        wallets: &mut SystemWallets,
+        wallets: &mut Arc<SystemWallets>,
     ) -> anyhow::Result<bool> {
         let mut wallets_updated = false;
         for msg in msgs {
             let rotation = match msg {
-                FullInscriptionMessage::UpdateGovernance(m) => {
-                    role_rotation(&m.common, WalletRole::Gov, &wallets.governance, &m.input.address)
+                FullInscriptionMessage::UpdateGovernance(m) => rotate_address(
+                    &m.common,
+                    WalletRole::Gov,
+                    &mut Arc::make_mut(wallets).governance,
+                    &m.input.address,
+                ),
+                FullInscriptionMessage::UpdateSequencer(m) => rotate_address(
+                    &m.common,
+                    WalletRole::Sequencer,
+                    &mut Arc::make_mut(wallets).sequencer,
+                    &m.input.address,
+                ),
+                FullInscriptionMessage::UpdateBridge(m) => {
+                    self.rotate_bridge(m, Arc::make_mut(wallets)).await
                 }
-                FullInscriptionMessage::UpdateSequencer(m) => {
-                    role_rotation(&m.common, WalletRole::Sequencer, &wallets.sequencer, &m.input.address)
-                }
-                FullInscriptionMessage::UpdateBridge(m) => self.bridge_rotation(m, wallets).await,
                 _ => None,
             };
             let Some((common, roles)) = rotation else {
                 continue;
             };
-            for (role, addresses) in &roles {
-                match role {
-                    WalletRole::Sequencer => wallets.sequencer = addresses[0].clone(),
-                    WalletRole::Gov => wallets.governance = addresses[0].clone(),
-                    WalletRole::Bridge => wallets.bridge = addresses[0].clone(),
-                    WalletRole::Verifier => wallets.verifiers = addresses.clone(),
-                }
-            }
-            // Rows carry authorizing update's ID: reused proposal rotates again.
+            // Separate approvals can reuse a proposal, so each row identifies its approval.
             let details = SystemWalletsDetails(
                 roles
                     .into_iter()
                     .map(|(role, addresses)| (role, WalletInfo { addresses, txid: common.tx_id }))
                     .collect(),
             );
-            storage
-                .via_wallet_dal()
-                .insert_wallets(&details, common.block_height.into())
-                .await?;
-            tracing::info!("System wallets rotated: {details:?}");
+            storage.via_wallet_dal().insert_wallets(&details, common.block_height.into()).await?;
+            tracing::debug!("Staged wallet update at block {}", common.block_height);
             wallets_updated = true;
         }
         Ok(wallets_updated)
     }
 
-    async fn bridge_rotation<'a>(
+    async fn rotate_bridge<'a>(
         &self,
         update: &'a UpdateBridge,
-        wallets: &SystemWallets,
+        wallets: &mut SystemWallets,
     ) -> Option<Rotation<'a>> {
         let proposal_tx_id = update.input.proposal_tx_id;
         let proposal_tx = self
@@ -111,6 +107,8 @@ impl SystemWalletProcessor {
             .into_iter()
             .map(|address| address.assume_checked())
             .collect();
+        wallets.bridge.clone_from(&bridge);
+        wallets.verifiers.clone_from(&verifiers);
         Some((
             &update.common,
             vec![(WalletRole::Bridge, vec![bridge]), (WalletRole::Verifier, verifiers)],
@@ -120,12 +118,16 @@ impl SystemWalletProcessor {
 
 type Rotation<'a> = (&'a CommonFields, Vec<(WalletRole, Vec<BitcoinAddress>)>);
 
-fn role_rotation<'a>(
+fn rotate_address<'a>(
     common: &'a CommonFields,
     role: WalletRole,
-    current: &BitcoinAddress,
+    current: &mut BitcoinAddress,
     address: &BitcoinAddress<NetworkUnchecked>,
 ) -> Option<Rotation<'a>> {
     let address = address.assume_checked_ref();
-    (current != address).then(|| (common, vec![(role, vec![address.clone()])]))
+    if current == address {
+        return None;
+    }
+    current.clone_from(address);
+    Some((common, vec![(role, vec![address.clone()])]))
 }

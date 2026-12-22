@@ -55,7 +55,7 @@ impl WiringLayer for ViaIndexerStorageInitializerLayer {
 
         let initializer = ViaIndexerStorageInitializer::new(
             pool,
-            client.clone(),
+            client,
             self.via_genesis_config,
             L1Indexer::module_name(),
             self.restart_indexing,

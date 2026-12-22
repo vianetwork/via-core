@@ -98,7 +98,10 @@ impl BtcWatch {
         Ok(())
     }
 
-    async fn process_scan(&mut self, storage: &mut Connection<'_, Core>) -> Result<(), MessageProcessorError> {
+    async fn process_scan(
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+    ) -> Result<(), MessageProcessorError> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
@@ -151,12 +154,7 @@ impl BtcWatch {
             };
 
         let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-        self.indexer.update_system_wallets(
-            Some(system_wallets.sequencer),
-            Some(system_wallets.bridge),
-            Some(system_wallets.verifiers),
-            Some(system_wallets.governance),
-        );
+        self.indexer.update_system_wallets(system_wallets);
 
         let mut messages = self
             .indexer

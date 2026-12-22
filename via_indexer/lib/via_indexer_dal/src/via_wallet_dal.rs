@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 
-use zksync_db_connection::{connection::Connection, error::DalResult, instrument::InstrumentExt};
+use zksync_db_connection::{
+    connection::Connection,
+    error::DalResult,
+    instrument::{InstrumentExt, Instrumented},
+};
 use zksync_types::via_wallet::SystemWalletsDetails;
 
 use crate::Indexer;
@@ -11,8 +15,8 @@ pub struct ViaWalletDal<'c, 'a> {
 
 // jscpd:ignore-start Indexer DB uses separate DbMarker and sqlx data: Core DAL unusable.
 
-// Adapted from main node ViaWalletDal: same insert, lookup orders by height then id.
-// Rows of one transaction share created_at: it cannot pick newest.
+// Rows in a scan share a timestamp, so created_at cannot identify the last update.
+// Adapted from main node ViaWalletDal (check borrowed lists and order by height, then row ID).
 // https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/lib/dal/src/via_wallet_dal.rs#L12-L90
 impl ViaWalletDal<'_, '_> {
     /// Inserts a new set of wallets.
@@ -23,8 +27,14 @@ impl ViaWalletDal<'_, '_> {
     ) -> DalResult<()> {
         let mut transaction = self.storage.start_transaction().await?;
 
-        for (role, role_info) in wallets_details.0.clone() {
-            // Join all addresses into a single comma-separated string
+        for (role, role_info) in &wallets_details.0 {
+            // An empty list would be stored as an address the next scan cannot read.
+            if role_info.addresses.is_empty() {
+                return Err(Instrumented::new("insert_wallet").arg_error(
+                    "addresses",
+                    anyhow::anyhow!("No addresses for {role} at Bitcoin block {l1_block_number}"),
+                ));
+            }
             let addresses_str = role_info
                 .addresses
                 .iter()
@@ -88,7 +98,6 @@ impl ViaWalletDal<'_, '_> {
 
         let mut wallets = HashMap::new();
         for row in rows {
-            // role and address are Strings
             wallets.insert(row.role, row.address);
         }
 

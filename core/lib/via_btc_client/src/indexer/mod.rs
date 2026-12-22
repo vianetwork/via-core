@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use bitcoin::{Address, Amount, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
+use bitcoin::{Amount, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
 use tracing::{debug, info, instrument};
 
 mod parser;
@@ -86,35 +86,10 @@ impl BitcoinInscriptionIndexer {
         Ok(res)
     }
 
-    #[instrument(skip(self), target = "bitcoin_indexer")]
-    pub fn update_system_wallets(
-        &mut self,
-        sequencer_opt: Option<Address>,
-        bridge_opt: Option<Address>,
-        verifiers_opt: Option<Vec<Address>>,
-        governance_opt: Option<Address>,
-    ) {
-        let mut new_wallets = SystemWallets {
-            ..(*self.wallets).clone()
-        };
-
-        if let Some(sequencer) = sequencer_opt {
-            new_wallets.sequencer = sequencer;
-        }
-
-        if let Some(bridge) = bridge_opt {
-            new_wallets.bridge = bridge;
-        }
-
-        if let Some(verifiers) = verifiers_opt {
-            new_wallets.verifiers = verifiers;
-        }
-
-        if let Some(governance) = governance_opt {
-            new_wallets.governance = governance;
-        }
-
-        self.wallets = Arc::new(new_wallets);
+    /// A retry must restore every role from its checkpoint, even if a later scan changed one.
+    #[instrument(skip(self, wallets), target = "bitcoin_indexer")]
+    pub fn update_system_wallets(&mut self, wallets: SystemWallets) {
+        self.wallets = Arc::new(wallets);
     }
 
     pub fn bridge_script_pubkey(&self) -> bitcoin::ScriptBuf {

@@ -1,13 +1,37 @@
-# VIA L1 indexer
+# Via Bitcoin history indexer
 
-- Index the deposits and compute the L2 hash.
+The indexer records deposits and withdrawal outputs from Bitcoin. It computes the corresponding Via transaction hash for
+each deposit. For withdrawals, the Bitcoin transaction ID and output number identify each payment. Several outputs can
+carry the same withdrawal reference.
 
-User should be able to find his deposit transaction User should be able to find his withdraw transaction and the current
-status Index the Bitcoin node fee Index the withdrawal fee
+## Checkpoints and wallet changes
 
-Index the L1 deposit transaction and map it with the L2 hash.
+The checkpoint is the last Bitcoin block the indexer finished. A scan starts with the wallets in effect after that
+block. If block 43 changes the bridge wallet, the old wallet still applies to every payment in 43. The indexer saves the
+payments, wallet changes and checkpoint together. Its next scan starts at 44 with the new wallet.
+
+The Bitcoin node must serve historical transactions. With Bitcoin Core, enable `txindex=1` and let the index finish
+syncing. If a funding transaction cannot be read, the scan retries from the saved checkpoint. A bridge spend with
+unreadable withdrawal metadata can also stall deposits. A change to a new bridge with no readable verifier addresses
+stops the scan at the same checkpoint. Retrying the same bytes will not repair either problem.
+
+A bridge approval also names a proposal. If that separate lookup fails, the indexer can still advance past the approval
+with the old wallet. A saved checkpoint alone cannot rule out a missed wallet change.
+
+## Upgrading the history indexer
+
+Stop the old history indexer before applying the wallet migrations. Run only the updated reader against the migrated
+database. Older versions omit the block height when writing a wallet, so those writes will fail. A default of zero would
+let an old reader save a new wallet that the next scan would overlook.
+
+An ordinary restart resumes from a nonzero checkpoint. Wallet rows written before the height migration have height zero.
+The migration cannot reconstruct when those wallets changed.
 
 ## Reindexing
 
-`restart_indexing` deletes all indexed history and wallets, then replays every block after the bootstrap block.
-The indexer ignores `start_l1_block_number`: wallets rotate by block height, so a partial replay would start with the wrong wallets.
+**Setting `restart_indexing=true` deletes all indexed history and wallet rows on each start.** A missing or zero
+checkpoint also triggers this reset. The indexer restores the bootstrap wallets and scans from the block after
+bootstrap. It ignores `start_l1_block_number` because a partial replay could start with the wrong wallets.
+
+Stop other history readers before a reset. An older reader could otherwise write its checkpoint after the reset and skip
+part of the replay. If any bootstrap role has no addresses, the reset fails and the previous history stays intact.

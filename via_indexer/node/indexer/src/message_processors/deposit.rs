@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use via_btc_client::{
     client::BitcoinClient,
-    indexer::BitcoinInscriptionIndexer,
     traits::BitcoinOps,
     types::{
         BitcoinSecp256k1::hashes::hex::{Case, DisplayHex},
@@ -28,11 +27,10 @@ impl L1ToL2MessageProcessor {
 #[async_trait::async_trait]
 impl MessageProcessor for L1ToL2MessageProcessor {
     async fn process_messages(
-        &mut self,
+        &self,
         storage: &mut Connection<'_, Indexer>,
-        msgs: Vec<FullInscriptionMessage>,
-        _: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool> {
+        msgs: &[FullInscriptionMessage],
+    ) -> anyhow::Result<()> {
         let mut deposits = Vec::new();
 
         for msg in msgs {
@@ -58,7 +56,7 @@ impl MessageProcessor for L1ToL2MessageProcessor {
                     .get_block_stats(u64::from(l1_to_l2_msg.common.block_height))
                     .await?;
                 let Some(l1_tx) =
-                    self.create_l1_tx_from_message(block.time, tx_id, &l1_to_l2_msg)?
+                    self.create_l1_tx_from_message(block.time, tx_id, l1_to_l2_msg)?
                 else {
                     tracing::warn!("Invalid deposit, l1 tx_id {}", &l1_to_l2_msg.common.tx_id);
                     continue;
@@ -73,7 +71,7 @@ impl MessageProcessor for L1ToL2MessageProcessor {
             .insert_deposit_many(deposits)
             .await?;
 
-        Ok(true)
+        Ok(())
     }
 }
 

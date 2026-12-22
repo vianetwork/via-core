@@ -1,76 +1,47 @@
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use bitcoin::{
-    absolute::LockTime, hashes::Hash, secp256k1::Secp256k1, Address, Network, Transaction, Txid,
+use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
+use serde_json::{json, Value};
+use via_btc_client::{
+    indexer::BitcoinInscriptionIndexer, inscriber::test_utils::MockBitcoinOps, traits::BitcoinOps,
 };
-use via_btc_client::{indexer::BitcoinInscriptionIndexer, types::FullInscriptionMessage};
-use via_indexer_dal::{models::deposit::Deposit, Connection, ConnectionPool, Indexer, IndexerDal};
+use via_indexer_dal::{ConnectionPool, Indexer, IndexerDal};
 use via_indexer_storage_init::ViaIndexerStorageInitializer;
 use via_test_utils::{
     bitcoin_chain::{self, fixture_wallets, keypair, p2wpkh, Chain},
     bitcoin_rpc::BitcoinRpcServer,
 };
-use zksync_config::ViaBtcWatchConfig;
+use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
 
-use crate::{message_processors::MessageProcessor, L1Indexer};
+use crate::L1Indexer;
 
-/// Keeps every message the payment processors receive and stores deposits through their storage.
-#[derive(Debug, Default, Clone)]
-struct Recorder(Arc<Mutex<Vec<FullInscriptionMessage>>>);
-
-#[async_trait::async_trait]
-impl MessageProcessor for Recorder {
-    async fn process_messages(
-        &mut self,
-        storage: &mut Connection<'_, Indexer>,
-        msgs: Vec<FullInscriptionMessage>,
-        _: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool> {
-        let deposits = msgs.iter().filter_map(|message| match message {
-            FullInscriptionMessage::L1ToL2Message(deposit) => {
-                Some(deposit_row(deposit.common.tx_id))
-            }
-            _ => None,
-        });
-        storage.via_transactions_dal().insert_deposit_many(deposits.collect()).await?;
-        self.0.lock().unwrap().extend(msgs);
-        Ok(false)
-    }
+pub(super) async fn block_stats() -> anyhow::Result<Value> {
+    let mut stats = json!(MockBitcoinOps::default().get_block_stats(0).await?);
+    // Bitcoin Core sends these five values as an array, while the RPC crate serializes a struct.
+    stats["feerate_percentiles"] = json!([0, 0, 0, 0, 0]);
+    Ok(stats)
 }
 
-/// Deposit ID in the byte order the deposit processor stores.
-fn stored_id(txid: Txid) -> Vec<u8> {
-    let mut id = txid.to_byte_array().to_vec();
-    id.reverse();
-    id
+async fn server(chain: Chain) -> anyhow::Result<BitcoinRpcServer> {
+    let stats = block_stats().await?;
+    BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, request| {
+        if request["method"] == "getblockstats" {
+            stats.clone()
+        } else {
+            chain.answer(&request)
+        }
+    })
 }
 
-fn deposit_row(txid: Txid) -> Deposit {
-    let tx_id = stored_id(txid);
-    Deposit {
-        priority_id: 0,
-        canonical_tx_hash: tx_id.clone(),
-        tx_id,
-        block_number: 1,
-        sender: String::new(),
-        receiver: String::new(),
-        value: 0,
-        calldata: vec![],
-        block_timestamp: 0,
-    }
-}
-
-async fn deposit_stored(pool: &ConnectionPool<Indexer>, tx: &Transaction) -> anyhow::Result<bool> {
-    let tx_id = stored_id(tx.compute_txid());
-    Ok(pool.connection().await?.via_transactions_dal().deposit_exists(&tx_id).await?)
+pub(super) fn reader(pool: &ConnectionPool<Indexer>, url: &str) -> L1Indexer {
+    let client = bitcoin_chain::regtest_client(url);
+    let scanner = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(fixture_wallets()));
+    L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, client, pool.clone())
 }
 
 struct Fixture {
-    chain: Arc<Mutex<Chain>>,
+    genesis: ViaGenesisConfig,
     server: BitcoinRpcServer,
     pool: ConnectionPool<Indexer>,
 }
@@ -78,44 +49,49 @@ struct Fixture {
 impl Fixture {
     /// Bootstraps the indexer at block 1 with the fixture wallets, then lets `build` add blocks.
     async fn new(build: impl FnOnce(&mut Chain, &SystemWallets)) -> anyhow::Result<Self> {
-        let chain = Arc::new(Mutex::new(Chain::default()));
-        let server = {
-            let chain = chain.clone();
-            BitcoinRpcServer::new(Some(Duration::from_secs(10)), true, move |_, request| {
-                chain.lock().unwrap().answer(&request)
-            })?
-        };
-        chain.lock().unwrap().block(1, 0, vec![]);
-        let fixture = Self { chain, server, pool: ConnectionPool::<Indexer>::test_pool().await };
+        let mut chain = Chain::default();
+        chain.block(1, 0, vec![]);
+        let wallets = fixture_wallets();
+        let genesis = chain.bootstrap(&wallets);
+        build(&mut chain, &wallets);
+        let server = server(chain).await?;
+        let fixture = Self { genesis, server, pool: ConnectionPool::<Indexer>::test_pool().await };
         fixture.initializer(false).indexer_wallets().await?;
-        build(&mut fixture.chain.lock().unwrap(), &fixture_wallets());
         Ok(fixture)
     }
 
     fn initializer(&self, restart_indexing: bool) -> ViaIndexerStorageInitializer {
-        let config = self.chain.lock().unwrap().bootstrap(&fixture_wallets());
         ViaIndexerStorageInitializer::new(
             self.pool.clone(),
             bitcoin_chain::regtest_client(&self.server.url("init")),
-            config,
+            self.genesis.clone(),
             L1Indexer::module_name(),
             restart_indexing,
         )
     }
 
-    async fn reader(&self, recorder: &Recorder) -> anyhow::Result<L1Indexer> {
-        let client = bitcoin_chain::regtest_client(&self.server.url("reader"));
-        let scanner = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(fixture_wallets()));
-        let mut reader =
-            L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, client, self.pool.clone())
-                .await?;
-        reader.message_processors = vec![Box::new(recorder.clone())];
-        Ok(reader)
+    async fn with_deposit() -> anyhow::Result<(Self, String)> {
+        let payment = bitcoin_chain::deposit(&fixture_wallets().bridge);
+        let id = payment.compute_txid().to_string();
+        let fixture = Self::new(|chain, _| {
+            chain.block(2, 0, vec![payment]);
+        })
+        .await?;
+        fixture.scan(&[2]).await?;
+        assert_eq!(fixture.deposits().await?, [id.as_str()]);
+        Ok((fixture, id))
+    }
+
+    async fn deposits(&self) -> anyhow::Result<Vec<String>> {
+        let mut storage = self.pool.connection().await?;
+        Ok(sqlx::query_scalar("SELECT encode(tx_id, 'hex') FROM deposits ORDER BY priority_id")
+            .fetch_all(storage.conn())
+            .await?)
     }
 
     /// Runs one iteration per entry of `checkpoints` and checks where each one stops.
-    async fn scan(&self, checkpoints: &[u64], recorder: &Recorder) -> anyhow::Result<()> {
-        let mut reader = self.reader(recorder).await?;
+    async fn scan(&self, checkpoints: &[u64]) -> anyhow::Result<()> {
+        let mut reader = reader(&self.pool, &self.server.url("reader"));
         let mut storage = self.pool.connection().await?;
         for &checkpoint in checkpoints {
             reader.loop_iteration(&mut storage).await?;
@@ -164,8 +140,7 @@ async fn rotation_applies_from_next_block_and_new_governance_authorizes_next_rot
         chain.block(5, 0, deposits[4..].to_vec());
     })
     .await?;
-    let recorder = Recorder::default();
-    fixture.scan(&[3, 4, 5], &recorder).await?;
+    fixture.scan(&[3, 4, 5]).await?;
 
     assert_eq!(
         fixture.wallets_after(3).await?,
@@ -175,18 +150,9 @@ async fn rotation_applies_from_next_block_and_new_governance_authorizes_next_rot
         fixture.wallets_after(5).await?,
         SystemWallets { bridge, verifiers, governance, ..old }
     );
-    let recorded: Vec<_> = recorder
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|message| match message {
-            FullInscriptionMessage::L1ToL2Message(deposit) => Some(deposit.common.tx_id),
-            _ => None,
-        })
-        .collect();
-    let expected: Vec<_> = [0, 1, 2, 3, 5].iter().map(|&i| deposits[i].compute_txid()).collect();
-    assert_eq!(recorded, expected);
+    let expected: Vec<_> =
+        [0, 1, 2, 3, 5].iter().map(|&i| deposits[i].compute_txid().to_string()).collect();
+    assert_eq!(fixture.deposits().await?, expected);
     Ok(())
 }
 
@@ -199,9 +165,10 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
         chain.block(2, 0, vec![rotate, payment.clone()]);
     })
     .await?;
-    let mut reader = fixture.reader(&Recorder::default()).await?;
+    let mut reader = reader(&fixture.pool, &fixture.server.url("reader"));
     let mut storage = fixture.pool.connection().await?;
-    // Adapted from main node failed-commit test, on indexer_metadata instead of via_indexer_metadata:
+    // Fail at commit so the test observes rollback after every payment and wallet write.
+    // Adapted from the main node's deferred trigger test (history uses indexer_metadata).
     // https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/node/via_btc_watch/src/test/checkpoint.rs#L488-L507
     sqlx::raw_sql("CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit rejected'; END $$; CREATE CONSTRAINT TRIGGER reject_commit AFTER UPDATE ON indexer_metadata DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit();")
         .execute(storage.conn())
@@ -211,7 +178,7 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
     assert!(error.to_string().contains("commit rejected"), "{error}");
     assert_eq!(fixture.checkpoint().await?, 1);
     assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
-    assert!(!deposit_stored(&fixture.pool, &payment).await?);
+    assert!(fixture.deposits().await?.is_empty());
 
     sqlx::raw_sql("DROP TRIGGER reject_commit ON indexer_metadata; DROP FUNCTION reject_commit();")
         .execute(storage.conn())
@@ -219,7 +186,7 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
     reader.loop_iteration(&mut storage).await?;
     assert_eq!(fixture.checkpoint().await?, 2);
     assert_eq!(fixture.wallets_after(2).await?.governance, governance);
-    assert!(deposit_stored(&fixture.pool, &payment).await?);
+    assert_eq!(fixture.deposits().await?, [payment.compute_txid().to_string()]);
     Ok(())
 }
 
@@ -236,7 +203,7 @@ async fn reused_bridge_proposal_rotates_again() -> anyhow::Result<()> {
         chain.block(4, 0, vec![again]);
     })
     .await?;
-    fixture.scan(&[2, 3, 4], &Recorder::default()).await?;
+    fixture.scan(&[2, 3, 4]).await?;
 
     assert_eq!(fixture.wallets_after(4).await?.bridge, bridge);
     Ok(())
@@ -250,24 +217,51 @@ async fn same_block_rotation_and_restore_ends_on_restored_wallet() -> anyhow::Re
         chain.block(2, 0, vec![away, back]);
     })
     .await?;
-    fixture.scan(&[2], &Recorder::default()).await?;
+    fixture.scan(&[2]).await?;
 
     assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
     Ok(())
 }
 
 #[tokio::test]
+async fn failed_reset_keeps_history_when_bootstrap_has_no_verifiers() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let mut chain = Chain::default();
+    chain.block(1, 0, vec![]);
+    let genesis = chain.bootstrap(&SystemWallets { verifiers: vec![], ..fixture_wallets() });
+    let reset = Fixture { genesis, server: server(chain).await?, pool: fixture.pool.clone() };
+
+    let result = reset.initializer(true).indexer_wallets().await;
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.deposits().await?, [payment]);
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("No addresses for Verifier"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::Result<()> {
-    let fixture = Fixture::new(|_, _| {}).await?;
+    let (fixture, payment) = Fixture::with_deposit().await?;
     let legacy = SystemWallets { governance: p2wpkh(2), bridge: taproot(3), ..fixture_wallets() };
     let mut storage = fixture.pool.connection().await?;
+
+    // An older writer could hide a new bridge behind the current one by omitting the height.
+    let error =
+        sqlx::query("INSERT INTO via_wallets (role, address, tx_hash) VALUES ('Bridge', $1, $2)")
+            .bind(legacy.bridge.to_string())
+            .bind(&payment)
+            .execute(storage.conn())
+            .await
+            .unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().kind(), sqlx::error::ErrorKind::NotNullViolation);
+
     storage.via_wallet_dal().insert_wallets(&SystemWalletsDetails::try_from(legacy)?, 0).await?;
-    storage.via_indexer_dal().update_last_processed_l1_block(L1Indexer::module_name(), 10).await?;
-    let old_payment = deposit(&fixture_wallets().bridge, 1);
-    storage
-        .via_transactions_dal()
-        .insert_deposit_many(vec![deposit_row(old_payment.compute_txid())])
-        .await?;
+
+    // The later insert at height zero must not override the wallets valid at the checkpoint.
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.deposits().await?, [payment]);
 
     assert_eq!(fixture.initializer(true).indexer_wallets().await?, fixture_wallets());
     assert!(fixture
@@ -280,6 +274,6 @@ async fn restart_replays_from_bootstrap_block_over_legacy_wallets() -> anyhow::R
         .is_none());
     assert_eq!(fixture.wallets_after(i64::MAX).await?, fixture_wallets());
     assert_eq!(fixture.checkpoint().await?, 1);
-    assert!(!deposit_stored(&fixture.pool, &old_payment).await?);
+    assert!(fixture.deposits().await?.is_empty());
     Ok(())
 }

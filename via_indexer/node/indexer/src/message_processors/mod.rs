@@ -1,6 +1,6 @@
 pub(crate) use deposit::L1ToL2MessageProcessor;
 pub(crate) use system_wallet::SystemWalletProcessor;
-use via_btc_client::{indexer::BitcoinInscriptionIndexer, types::FullInscriptionMessage};
+use via_btc_client::types::FullInscriptionMessage;
 use via_indexer_dal::{Connection, Indexer};
 pub(crate) use withdrawal::WithdrawalProcessor;
 
@@ -10,10 +10,10 @@ mod withdrawal;
 
 #[async_trait::async_trait]
 pub(super) trait MessageProcessor: 'static + std::fmt::Debug + Send + Sync {
+    /// Writes share the scan transaction with the wallet changes and checkpoint.
     async fn process_messages(
-        &mut self,
+        &self,
         storage: &mut Connection<'_, Indexer>,
-        msgs: Vec<FullInscriptionMessage>,
-        indexer: &mut BitcoinInscriptionIndexer,
-    ) -> anyhow::Result<bool>;
+        msgs: &[FullInscriptionMessage],
+    ) -> anyhow::Result<()>;
 }

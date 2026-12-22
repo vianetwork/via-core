@@ -177,7 +177,10 @@ impl VerifierBtcWatch {
         }
     }
 
-    async fn process_scan(&mut self, storage: &mut Connection<'_, Verifier>) -> Result<(), MessageProcessorError> {
+    async fn process_scan(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+    ) -> Result<(), MessageProcessorError> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
@@ -256,12 +259,7 @@ impl VerifierBtcWatch {
             return Ok(());
         }
 
-        self.indexer.update_system_wallets(
-            Some(system_wallets.sequencer),
-            Some(system_wallets.bridge),
-            Some(system_wallets.verifiers),
-            Some(system_wallets.governance),
-        );
+        self.indexer.update_system_wallets(system_wallets);
 
         let mut messages = self
             .indexer

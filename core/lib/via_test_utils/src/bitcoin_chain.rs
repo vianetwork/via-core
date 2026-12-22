@@ -187,24 +187,20 @@ impl Chain {
     }
 
     /// Bootstrap inscription for `wallets`, starting at block 1.
-    /// Every p2wpkh role gets the sequencer address.
     pub fn bootstrap(&mut self, wallets: &SystemWallets) -> ViaGenesisConfig {
-        let sender = wallets.sequencer.to_string().into_bytes();
-        let tx = inscription(
-            b"SystemBootstrappingMessage",
-            vec![
-                1_u32.to_be_bytes().to_vec(),
-                packed_version(ProtocolVersionId::Version27),
-                vec![1; 32],
-                vec![2; 32],
-                vec![3; 32],
-                vec![4; 32],
-                sender.clone(),
-                sender.clone(),
-                wallets.bridge.to_string().into_bytes(),
-                sender,
-            ],
-        );
+        let mut fields = vec![
+            1_u32.to_be_bytes().to_vec(),
+            packed_version(ProtocolVersionId::Version27),
+            vec![1; 32],
+            vec![2; 32],
+            vec![3; 32],
+            vec![4; 32],
+            wallets.governance.to_string().into_bytes(),
+            wallets.sequencer.to_string().into_bytes(),
+            wallets.bridge.to_string().into_bytes(),
+        ];
+        fields.extend(wallets.verifiers.iter().map(|address| address.to_string().into_bytes()));
+        let tx = inscription(b"SystemBootstrappingMessage", fields);
         let txid = tx.compute_txid();
         self.transactions.insert(txid.to_string(), tx);
         ViaGenesisConfig { bootstrap_txids: vec![txid.to_string()] }

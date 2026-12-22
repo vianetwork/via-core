@@ -58,7 +58,7 @@ impl WiringLayer for L1IndexerLayer {
         let indexer = BitcoinInscriptionIndexer::new(client.clone(), system_wallets);
         let btc_indexer_resource = BtcIndexerResource::from(indexer.clone());
 
-        let l1_indexer = L1Indexer::new(self.btc_watch_config, indexer, client, main_pool).await?;
+        let l1_indexer = L1Indexer::new(self.btc_watch_config, indexer, client, main_pool);
 
         Ok(Output {
             btc_indexer_resource,
