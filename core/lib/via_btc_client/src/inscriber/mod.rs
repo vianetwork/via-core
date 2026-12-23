@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{borrow::Borrow, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
 use anyhow::{Context, Result};
 use bitcoin::{
@@ -15,6 +15,7 @@ use bitcoin::{
 use bitcoincore_rpc::RawTx;
 use secp256k1::Message;
 use tracing::{debug, info, instrument, warn};
+use zksync_types::{btc_block::ScanCheckpoint, via_btc_sender::ViaBtcInscriptionRequest};
 
 use crate::{
     client::BitcoinClient,
@@ -180,13 +181,40 @@ impl Inscriber {
             .await
             .with_context(|| "Error prepare inscriber infos")?;
 
+        self.publish_inscription(input, inscriber_info).await
+    }
+
+    /// Preparation can span a wallet rotation. Check Bitcoin first, then admit the send under
+    /// the reader lock. Once handed off, the commit and reveal are one in-flight operation.
+    pub async fn inscribe_at_checkpoint(
+        &mut self,
+        request: &ViaBtcInscriptionRequest,
+        checkpoint: ScanCheckpoint,
+        admit: impl Future<Output = Result<()>>,
+    ) -> Result<(InscriberInfo, i64)> {
+        let bytes =
+            request.inscription_message.as_deref().context("Missing inscription payload")?;
+        let input = bincode::deserialize(bytes).context("Invalid inscription payload")?;
+        let prepared =
+            self.prepare_inscribe(&input, None).await.context("Preparing inscription")?;
+        let tip = i64::try_from(self.client.verified_tip(checkpoint).await?)?;
+        admit.await?;
+        let info = self.publish_inscription(input, prepared).await?;
+        Ok((info, tip))
+    }
+
+    async fn publish_inscription(
+        &mut self,
+        input: InscriptionMessage,
+        inscriber_info: InscriberInfo,
+    ) -> Result<InscriberInfo> {
         self.broadcast_inscription(
             &inscriber_info.final_commit_tx,
             &inscriber_info.final_reveal_tx,
         )
         .await?;
 
-        self.insert_inscription_to_context(input, inscriber_info.borrow())?;
+        self.insert_inscription_to_context(input, &inscriber_info)?;
 
         info!("Inscription process completed successfully");
         Ok(inscriber_info)
@@ -834,47 +862,21 @@ impl Inscriber {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
+    use crate::traits::MockBitcoinOps;
     use bitcoin::{
         key::UntweakedPublicKey,
         secp256k1::{
             ecdsa::Signature as ECDSASignature, schnorr::Signature as SchnorrSignature, All,
             Keypair, Message, PublicKey, Secp256k1,
         },
-        Block, BlockHash, CompressedPublicKey, OutPoint, PrivateKey, ScriptBuf, Transaction, TxOut,
-        Txid,
+        CompressedPublicKey, OutPoint, PrivateKey, ScriptBuf, TxOut, Txid,
     };
-    use bitcoincore_rpc::json::GetBlockStatsResult;
     use mockall::{mock, predicate::*};
 
     use super::*;
     use crate::types::{
-        BitcoinClientResult, BitcoinNetwork, BitcoinSignerResult, InscriptionMessage,
-        L1BatchDAReferenceInput,
+        BitcoinNetwork, BitcoinSignerResult, InscriptionMessage, L1BatchDAReferenceInput,
     };
-
-    mock! {
-        BitcoinOps {}
-        #[async_trait]
-        impl BitcoinOps for BitcoinOps {
-            async fn get_transaction(&self, txid: &Txid) -> BitcoinClientResult<Transaction>;
-            async fn fetch_block(&self, block_height: u128) -> BitcoinClientResult<Block>;
-            async fn fetch_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinClientResult<Block>;
-            async fn get_balance(&self, address: &Address) -> BitcoinClientResult<u128>;
-            async fn broadcast_signed_transaction(&self, signed_transaction: &str) -> BitcoinClientResult<Txid>;
-            async fn fetch_utxos(&self, address: &Address) -> BitcoinClientResult<Vec<(OutPoint, TxOut)>>;
-            async fn check_tx_confirmation(&self, txid: &Txid, conf_num: u32) -> BitcoinClientResult<bool>;
-            async fn fetch_block_height(&self) -> BitcoinClientResult<u64>;
-            async fn get_fee_rate(&self, conf_target: u16) -> BitcoinClientResult<u64>;
-            fn get_network(&self) -> BitcoinNetwork;
-            async fn get_block_stats(&self, height: u64) -> BitcoinClientResult<GetBlockStatsResult>;
-            async fn get_fee_history(
-                &self,
-                from_block_height: usize,
-                to_block_height: usize,
-            ) -> BitcoinClientResult<Vec<u64>>;
-        }
-    }
 
     mock! {
         BitcoinSigner {}

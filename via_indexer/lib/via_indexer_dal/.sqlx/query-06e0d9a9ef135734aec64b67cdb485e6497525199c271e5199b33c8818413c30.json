@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE indexer_metadata SET stopped = TRUE WHERE module = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "06e0d9a9ef135734aec64b67cdb485e6497525199c271e5199b33c8818413c30"
+}

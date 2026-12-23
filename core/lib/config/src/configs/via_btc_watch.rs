@@ -11,13 +11,14 @@ pub struct ViaBtcWatchConfig {
     /// Service interval in milliseconds.
     pub poll_interval: u64,
 
-    /// Minimum confirmation blocks for an inscription to be processed.
+    /// Blocks required above the node's scan position. The history indexer follows the tip.
     pub block_confirmations: u64,
 
-    /// The starting L1 block number from which indexing begins
+    /// A node restart can only assert its existing checkpoint. History ignores this height.
     pub start_l1_block_number: u32,
 
-    /// When set to true, the btc_watch starts indexing L1 blocks from the "start_l1_block_number".
+    /// History replaces all indexed rows from bootstrap on every start while enabled.
+    /// A node cannot move its checkpoint without verifying the branch.
     pub restart_indexing: bool,
 }
 

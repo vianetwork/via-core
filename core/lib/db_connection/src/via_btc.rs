@@ -1,0 +1,326 @@
+mod headers;
+
+/// Each database compiles these queries against its own SQLx schema and connection marker.
+/// The history reader owns its stop flag. The other readers use their existing reorg marker.
+#[macro_export]
+macro_rules! bitcoin_checkpoint_queries {
+    (watch, $stop:ident) => {
+        $crate::bitcoin_checkpoint_queries!("via_indexer_metadata", "FALSE");
+
+        pub async fn get_or_seed_detector_tip(
+            &mut self,
+            saved: Option<zksync_types::btc_block::ScanCheckpoint>,
+        ) -> $crate::error::DalResult<Option<i64>> {
+            if let Some((height, _)) = self.storage.via_l1_block_dal().get_last_l1_block().await? {
+                return Ok(Some(height));
+            }
+            // Looking up this height again could hide a replacement of the block the reader saved.
+            let Some(saved) = saved else { return Ok(None) };
+            let height = i64::from(saved.block.height);
+            self.storage.via_l1_block_dal().insert_l1_block(height, saved.block.hash.to_string()).await?;
+            Ok(Some(height))
+        }
+
+        pub async fn ready_watch_checkpoint(
+            &mut self,
+        ) -> $crate::error::DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
+            if self.storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+                return Ok(None);
+            }
+            self.watch_checkpoint().await.map(Some)
+        }
+
+        // A sender or verifier can see a replacement before the next scan.
+        // Persist only confirmed displacement, under the same locks as the reader.
+        pub async fn retain_displacement<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+            let Err(error) = &result else { return result };
+            let Some(replaced) = error.downcast_ref::<zksync_types::btc_block::ReplacedBlock>() else {
+                return result;
+            };
+            let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
+            let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
+            if !matches!(pending, Some((height, _)) if height <= i64::from(replaced.0.height)) {
+                tx.via_indexer_dal().$stop(replaced.0).await?;
+            }
+            tx.commit().await?;
+            result
+        }
+
+        pub async fn inscription_source(
+            &mut self,
+        ) -> anyhow::Result<(zksync_types::btc_block::ScanCheckpoint, zksync_types::via_wallet::SystemWallets)> {
+            let saved = self.ready_watch_checkpoint().await?
+                .ok_or_else(|| anyhow::anyhow!("Bitcoin recovery blocks new inscriptions"))?;
+            Ok((saved, self.wallets_at(saved.block.height).await?))
+        }
+
+        pub async fn admit_inscription(
+            &mut self,
+            saved: zksync_types::btc_block::ScanCheckpoint,
+            wallets: &zksync_types::via_wallet::SystemWallets,
+        ) -> anyhow::Result<()> {
+            let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
+            let mut dal = tx.via_indexer_dal();
+            let current = dal.ready_watch_checkpoint().await? == Some(saved)
+                && dal.wallets_at(saved.block.height).await? == *wallets;
+            tx.commit().await?;
+            anyhow::ensure!(current, "Bitcoin recovery state, checkpoint or wallet changed before broadcast");
+            Ok(())
+        }
+
+        // A deeper fork can displace the checkpoint while a marker for unread headers is pending.
+        // Batch zero has a single row. Keep the earliest affected height so recovery cannot clear the stop.
+        pub async fn record_displaced_checkpoint(
+            &mut self,
+            block: zksync_types::btc_block::BitcoinBlock,
+        ) -> $crate::error::DalResult<()> {
+            use $crate::instrument::InstrumentExt;
+
+            sqlx::query!(
+                r#"INSERT INTO via_l1_reorg (l1_block_number, l1_batch_number) VALUES ($1, 0)
+                   ON CONFLICT (l1_batch_number) DO UPDATE SET l1_block_number = EXCLUDED.l1_block_number
+                   WHERE via_l1_reorg.l1_block_number > EXCLUDED.l1_block_number"#,
+                i64::from(block.height),
+            )
+            .instrument("record_displaced_checkpoint")
+            .report_latency()
+            .execute(&mut *self.storage)
+            .await?;
+            Ok(())
+        }
+
+        pub async fn advance_watch(
+            &mut self,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+            verified: &[zksync_types::btc_block::BitcoinBlock],
+            mut rows: Vec<(i64, String)>,
+            wallets: &zksync_types::via_wallet::SystemWalletsDetails,
+        ) -> anyhow::Result<()> {
+            // The first page may be sparse. Read only the uncovered part of a new proposal path.
+            let through = rows.last().map_or(0, |row| row.0);
+            let extra = &verified[verified.partition_point(|b| i64::from(b.height) <= through)..];
+            if let Some(first) = extra.first() {
+                rows.extend(
+                    self.storage
+                        .via_l1_block_dal()
+                        .list_l1_blocks(first.height.into(), extra.len().try_into()?)
+                        .await?,
+                );
+            }
+            // Only the scanned endpoint must be present. Every stored ancestor in the overlap must agree.
+            let mut active = verified.iter();
+            let mut scanned = None;
+            for (height, hash) in rows {
+                let Some(block) = active.find(|b| i64::from(b.height) == height) else { break };
+                if *block == checkpoint.block {
+                    scanned = Some(hash);
+                } else {
+                    block.check_detector(Some(hash))?;
+                }
+            }
+            checkpoint.block.check_detector(scanned)?;
+            self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
+            Ok(())
+        }
+
+        pub async fn watch_wallets(&mut self) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            let saved = self.watch_checkpoint().await?;
+            self.wallets_at(saved.block.height).await
+        }
+
+        pub async fn watch_checkpoint(
+            &mut self,
+        ) -> $crate::error::DalResult<zksync_types::btc_block::ScanCheckpoint> {
+            self.read_checkpoint("via_btc_watch").await?.ok_or_else(|| {
+                $crate::instrument::Instrumented::new("watch_checkpoint")
+                    .constraint_error(anyhow::anyhow!("Bitcoin watch has no checkpoint. Preserve state and reconcile."))
+            })
+        }
+    };
+    ($table:literal, $stopped:literal) => {
+        pub async fn read_checkpoint(
+            &mut self,
+            module: &str,
+        ) -> $crate::error::DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
+            use $crate::instrument::{InstrumentExt, Instrumented};
+
+            let row = sqlx::query!(
+                "SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, "
+                    + $stopped + " AS \"stopped!\" FROM " + $table + " WHERE module = $1",
+                module,
+            )
+            .instrument("read_checkpoint")
+            .report_latency()
+            .fetch_optional(&mut *self.storage)
+            .await?;
+            let Some(row) = row else { return Ok(None) };
+            let query = Instrumented::new("read_checkpoint");
+            if row.stopped {
+                return Err(query.constraint_error(anyhow::anyhow!(
+                    "Bitcoin history stopped after a replaced block. Preserve history and reconcile."
+                )));
+            }
+            zksync_types::btc_block::ScanCheckpoint::from_storage(
+                row.last_indexer_l1_block,
+                row.last_indexer_l1_hash,
+                row.required_l1_block,
+                row.required_l1_hash,
+            )
+            .map(Some)
+            .map_err(|error| query.constraint_error(error))
+        }
+
+        pub async fn init_from_bootstrap(
+            &mut self,
+            module: &str,
+            state: &zksync_types::via_bootstrap::BootstrapState,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.storage.in_transaction(), "Bootstrap requires a transaction");
+            anyhow::ensure!(state.starting_block_number == checkpoint.block.height, "Bootstrap height mismatch");
+            let wallets = zksync_types::via_wallet::SystemWalletsDetails::try_from(state)?;
+            self.insert_wallets(&wallets, state.starting_block_number.into()).await?;
+            self.init_checkpoint(module, checkpoint).await?;
+            Ok(())
+        }
+
+        pub async fn init_checkpoint(
+            &mut self,
+            module: &str,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+        ) -> $crate::error::DalResult<()> {
+            use $crate::instrument::InstrumentExt;
+
+            let (height, hash, required_height, required_hash) = checkpoint.into_storage();
+            sqlx::query!(
+                "INSERT INTO " + $table +
+                " (module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, NOW())",
+                module,
+                height,
+                hash,
+                required_height,
+                required_hash,
+            )
+            .instrument("init_checkpoint")
+            .report_latency()
+            .execute(&mut *self.storage)
+            .await?;
+            Ok(())
+        }
+
+        pub async fn advance_checkpoint(
+            &mut self,
+            module: &str,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+            wallets: &zksync_types::via_wallet::SystemWalletsDetails,
+        ) -> $crate::error::DalResult<()> {
+            use $crate::instrument::{InstrumentExt, Instrumented};
+
+            if !wallets.0.is_empty() {
+                if !self.storage.in_transaction() {
+                    return Err(Instrumented::new("advance_checkpoint").constraint_error(
+                        anyhow::anyhow!("Wallet changes require the scan transaction")
+                    ));
+                }
+                self.insert_wallets(wallets, checkpoint.block.height.into()).await?;
+            }
+            let (height, hash, required_height, required_hash) = checkpoint.into_storage();
+            let result = sqlx::query!(
+                "UPDATE " + $table +
+                " SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,
+                      required_l1_block = $4, required_l1_hash = $5, updated_at = NOW()
+                  WHERE module = $1 AND NOT " + $stopped,
+                module,
+                height,
+                hash,
+                required_height,
+                required_hash,
+            )
+            .instrument("advance_checkpoint")
+            .report_latency()
+            .execute(&mut *self.storage)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(Instrumented::new("advance_checkpoint")
+                    .constraint_error(anyhow::anyhow!("Missing or stopped Bitcoin checkpoint for {module}")));
+            }
+            Ok(())
+        }
+
+        pub async fn insert_wallets(
+            &mut self,
+            wallets: &zksync_types::via_wallet::SystemWalletsDetails,
+            height: i64,
+        ) -> $crate::error::DalResult<()> {
+            use $crate::instrument::{InstrumentExt, Instrumented};
+
+            let mut tx = self.storage.start_transaction().await?;
+            for (role, wallet) in &wallets.0 {
+                if wallet.addresses.is_empty() {
+                    return Err(Instrumented::new("insert_wallet").arg_error(
+                        "addresses",
+                        anyhow::anyhow!("No addresses for {role} at Bitcoin block {height}"),
+                    ));
+                }
+                let addresses = wallet.addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+                sqlx::query!(
+                    r#"
+                INSERT INTO
+                via_wallets (role, address, tx_hash, l1_block_number)
+                VALUES
+                ($1, $2, $3, $4)
+                ON CONFLICT (tx_hash, address, role) DO NOTHING
+                "#,
+                    role.to_string(),
+                    addresses,
+                    wallet.txid.to_string(),
+                    height,
+                )
+                .instrument("insert_wallet")
+                .report_latency()
+                .execute(&mut tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+
+        pub async fn wallets_at(&mut self, height: u32) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            let rows = self.get_system_wallets_raw(height.into()).await?
+                .ok_or_else(|| anyhow::anyhow!("System wallets are missing at Bitcoin checkpoint {height}"))?;
+            zksync_types::via_wallet::SystemWallets::try_from(rows)
+        }
+
+        // All writes in a scan share a timestamp. Order by Bitcoin height and then insertion order.
+        pub async fn get_system_wallets_raw(
+            &mut self,
+            height: i64,
+        ) -> $crate::error::DalResult<Option<std::collections::HashMap<String, String>>> {
+            use $crate::instrument::InstrumentExt;
+            let rows = sqlx::query!(
+                r#"
+            SELECT DISTINCT
+            ON (ROLE)
+                ROLE,
+                ADDRESS
+            FROM
+                VIA_WALLETS
+            WHERE
+                L1_BLOCK_NUMBER <= $1
+            ORDER BY
+                ROLE,
+                L1_BLOCK_NUMBER DESC,
+                ID DESC
+            "#,
+                height,
+            )
+            .instrument("get_system_wallets_raw")
+            .report_latency()
+            .fetch_all(&mut *self.storage)
+            .await?;
+
+            Ok((!rows.is_empty()).then(|| rows.into_iter().map(|row| (row.role, row.address)).collect()))
+        }
+    };
+}

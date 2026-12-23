@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT DISTINCT signature AS \"txid!\" FROM transactions\n            WHERE octet_length(signature) = 32 AND signature = ANY($1)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "txid!",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "ByteaArray"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ab4c96deff424141217b50bb77b1a91ceee97e3821c17eb00995b90ec2eeb48a"
+}

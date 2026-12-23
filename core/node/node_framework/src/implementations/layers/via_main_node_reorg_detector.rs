@@ -13,7 +13,6 @@ use crate::{
 #[derive(Debug)]
 pub struct ViaNodeReorgDetectorLayer {
     config: ViaReorgDetectorConfig,
-    is_main_node: bool,
 }
 
 #[derive(Debug, FromContext)]
@@ -31,11 +30,8 @@ pub struct Output {
 }
 
 impl ViaNodeReorgDetectorLayer {
-    pub fn new(config: ViaReorgDetectorConfig, is_main_node: bool) -> Self {
-        Self {
-            config,
-            is_main_node,
-        }
+    pub fn new(config: ViaReorgDetectorConfig) -> Self {
+        Self { config }
     }
 }
 
@@ -53,7 +49,7 @@ impl WiringLayer for ViaNodeReorgDetectorLayer {
         let pool = input.master_pool.get().await?;
 
         let reorg_detector =
-            ViaMainNodeReorgDetector::new(self.config, pool, client.clone(), self.is_main_node);
+            ViaMainNodeReorgDetector::new(self.config, pool, client);
 
         Ok(Output { reorg_detector })
     }

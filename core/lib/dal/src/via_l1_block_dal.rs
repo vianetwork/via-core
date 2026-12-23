@@ -1,166 +1,30 @@
-use zksync_db_connection::{connection::Connection, error::DalResult, instrument::InstrumentExt};
+use zksync_db_connection::{error::DalResult, instrument::InstrumentExt};
 
-use crate::Core;
-
-pub struct ViaL1BlockDal<'c, 'a> {
-    pub(crate) storage: &'c mut Connection<'a, Core>,
-}
+zksync_db_connection::bitcoin_header_queries!(crate::Core);
 
 impl ViaL1BlockDal<'_, '_> {
-    /// Inserts a new l1 block.
-    pub async fn insert_l1_block(&mut self, number: i64, hash: String) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            INSERT INTO
-            via_l1_blocks (number, hash)
-            VALUES
-            ($1, $2)
-            ON CONFLICT (number) DO NOTHING
-            "#,
-            number,
-            hash
-        )
-        .instrument("insert_l1_block")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Fetch the latest inserted block number.
-    pub async fn get_last_l1_block(&mut self) -> DalResult<Option<(i64, String)>> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                number,
-                hash
-            FROM
-                via_l1_blocks
-            ORDER BY
-                number DESC
-            LIMIT
-                1
-            "#
-        )
-        .instrument("get_last_l1_block")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(record.map(|r| (r.number, r.hash)))
-    }
-
-    /// Fetch the block number and hash.
-    pub async fn get_l1_block_hash(&mut self, block_height: i64) -> DalResult<Option<String>> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                hash
-            FROM
-                via_l1_blocks
-            WHERE
-                number = $1
-            ORDER BY
-                number DESC
-            LIMIT
-                1
-            "#,
-            block_height
-        )
-        .instrument("get_l1_block_hash")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(record.map(|r| (r.hash)))
-    }
-
-    /// Delete L1 blocks.
-    pub async fn delete_l1_blocks(&mut self, l1_block_number: i64) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            DELETE FROM via_l1_blocks
-            WHERE
-                number > $1
-            "#,
-            l1_block_number
-        )
-        .instrument("delete_l1_blocks")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Delete reorg.
-    pub async fn delete_l1_reorg(&mut self, l1_block_number: i64) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            DELETE FROM via_l1_reorg
-            WHERE
-                l1_block_number > $1
-            "#,
-            l1_block_number
-        )
-        .instrument("delete_l1_reorg")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Fetch a list of l1 blocks (number, hash).
-    pub async fn list_l1_blocks(
-        &mut self,
-        block_height: i64,
-        limit: i64,
-    ) -> DalResult<Vec<(i64, String)>> {
-        let rows = sqlx::query!(
-            r#"
-            SELECT
-                number,
-                hash
-            FROM
-                via_l1_blocks
-            WHERE
-                number >= $1
-            ORDER BY
-                number ASC
-            LIMIT
-                $2
-            "#,
-            block_height,
-            limit,
-        )
-        .instrument("list_l1_blocks")
-        .report_latency()
-        .fetch_all(self.storage)
-        .await?;
-
-        let blocks = rows
-            .into_iter()
-            .map(|row| (row.number, row.hash))
-            .collect::<Vec<(i64, String)>>();
-
-        Ok(blocks)
-    }
-
+    /// Return the earliest affected batch, or the detector's zero marker for unbatched execution.
+    /// External sync can persist a miniblock before its batch and omit a deposit's Bitcoin height.
     pub async fn list_l1_batches_with_priority_txs(
         &mut self,
         l1_block_number: i32,
     ) -> DalResult<Option<i64>> {
+        // The index groups unknown heights at zero.
+        // Check the raw height too so a missing height without a priority ID cannot match a cutoff of zero.
         let rows = sqlx::query!(
             r#"
-            SELECT
-                MIN(l1_batch_number) AS l1_batch_number
-            FROM
-                transactions
-            WHERE
-                l1_block_number >= $1
-                AND is_priority = TRUE
+            WITH executed AS NOT MATERIALIZED (
+                SELECT l1_batch_number, l1_block_number, priority_op_id, GREATEST(l1_block_number, 0) AS height
+                FROM transactions
+                WHERE is_priority AND (miniblock_number IS NOT NULL OR l1_batch_number IS NOT NULL)
+            )
+            SELECT CASE WHEN COUNT(*) > 0 THEN COALESCE(MIN(l1_batch_number), 0) END AS l1_batch_number
+            FROM (
+                SELECT l1_batch_number FROM executed WHERE height >= $1 AND l1_block_number >= $1
+                UNION ALL
+                (SELECT l1_batch_number FROM executed WHERE height = 0 AND priority_op_id IS NOT NULL
+                 ORDER BY l1_batch_number LIMIT 1)
+            ) affected
             "#,
             l1_block_number,
         )
@@ -171,50 +35,43 @@ impl ViaL1BlockDal<'_, '_> {
 
         Ok(rows.l1_batch_number)
     }
+}
 
-    pub async fn insert_reorg_metadata(
-        &mut self,
-        l1_block_number: i64,
-        l1_batch_number: i64,
-    ) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            INSERT INTO
-            via_l1_reorg (l1_block_number, l1_batch_number)
-            VALUES
-            ($1, $2)
-            ON CONFLICT (l1_block_number) DO NOTHING
-            "#,
-            l1_block_number,
-            l1_batch_number,
+#[cfg(test)]
+#[tokio::test]
+async fn recovery_reports_the_earliest_affected_batch_then_unbatched_execution() -> anyhow::Result<()> {
+    use crate::{ConnectionPool, Core, CoreDal};
+
+    let pool = ConnectionPool::<Core>::test_pool().await;
+    let mut storage = pool.connection().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO transactions (
+            hash, is_priority, initiator_address, data, received_at, created_at, updated_at, paymaster, paymaster_input,
+            miniblock_number, l1_block_number, l1_batch_number, priority_op_id
         )
-        .instrument("insert_reorg_metadata")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
+        SELECT decode(lpad(to_hex(block), 64, '0'), 'hex'), priority, '', '{}', now(), now(), now(), '', '',
+               block, height, batch, id
+        FROM (VALUES
+            (1, TRUE, NULL, 3, 1),
+            (2, TRUE, 44, 8, NULL),
+            (3, TRUE, 0, NULL, 3),
+            (4, FALSE, 45, 1, NULL),
+            (5, TRUE, 0, 1, NULL),
+            (6, TRUE, 43, 1, 6)
+        ) AS execution(block, priority, height, batch, id)
+        "#,
+    )
+    .execute(storage.conn())
+    .await?;
 
-        Ok(())
+    for (block, expected) in [(1_i64, Some(3)), (2, Some(8)), (3, Some(0)), (4, None)] {
+        let found = storage.via_l1_block_dal().list_l1_batches_with_priority_txs(44).await?;
+        assert_eq!(found, expected);
+        sqlx::query("UPDATE transactions SET miniblock_number=NULL, l1_batch_number=NULL WHERE miniblock_number=$1")
+            .bind(block)
+            .execute(storage.conn())
+            .await?;
     }
-
-    pub async fn has_reorg_in_progress(&mut self) -> DalResult<Option<(i64, i64)>> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                l1_block_number,
-                l1_batch_number
-            FROM
-                via_l1_reorg
-            ORDER BY
-                l1_block_number ASC
-            LIMIT
-                1
-            "#
-        )
-        .instrument("has_reorg_in_progress")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(record.map(|row| (row.l1_block_number, row.l1_batch_number)))
-    }
+    Ok(())
 }

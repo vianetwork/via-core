@@ -173,8 +173,10 @@ impl ViaNodeBuilder {
     }
 
     // VIA related layers
-    fn add_init_node_storage_layer(mut self) -> anyhow::Result<Self> {
-        let via_genesis_config = try_load_config!(self.configs.via_genesis_config);
+    fn add_init_node_storage_layer(
+        mut self,
+        via_genesis_config: Option<zksync_config::configs::via_consensus::ViaGenesisConfig>,
+    ) -> anyhow::Result<Self> {
         let via_btc_watch_config = try_load_config!(self.configs.via_btc_watch_config);
 
         self.node.add_layer(ViaNodeStorageInitializerLayer {
@@ -198,11 +200,9 @@ impl ViaNodeBuilder {
     }
 
     fn add_btc_watcher_layer(mut self) -> anyhow::Result<Self> {
-        let via_bridge_config = try_load_config!(self.configs.via_bridge_config);
         let via_btc_watch_config = try_load_config!(self.configs.via_btc_watch_config);
 
         self.node.add_layer(BtcWatchLayer {
-            via_bridge_config,
             via_btc_watch_config,
             is_main_node: true,
         });
@@ -486,12 +486,13 @@ impl ViaNodeBuilder {
 
     /// Builds the node with the genesis initialization task only.
     pub fn only_genesis(mut self) -> anyhow::Result<ZkStackService> {
+        let genesis = try_load_config!(self.configs.via_genesis_config);
         self = self
             .add_pools_layer()?
             .add_query_eth_client_layer()?
             .add_btc_client_layer()?
             .add_storage_initialization_layer(LayerKind::Task)?
-            .add_init_node_storage_layer()?;
+            .add_init_node_storage_layer(Some(genesis))?;
 
         Ok(self.node.build())
     }
@@ -550,7 +551,7 @@ impl ViaNodeBuilder {
         let config = try_load_config!(self.configs.via_reorg_detector_config);
 
         self.node
-            .add_layer(ViaNodeReorgDetectorLayer::new(config, true));
+            .add_layer(ViaNodeReorgDetectorLayer::new(config));
         Ok(self)
     }
 
@@ -638,6 +639,7 @@ impl ViaNodeBuilder {
                 ViaComponent::Btc => {
                     self = self
                         .add_btc_client_layer()?
+                        .add_init_node_storage_layer(None)?
                         .add_init_node_reorg_detector_layer()?
                         .add_gas_adjuster_layer()?
                         .add_btc_watcher_layer()?

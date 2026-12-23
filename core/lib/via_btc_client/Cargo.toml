@@ -12,6 +12,7 @@ categories.workspace = true
 
 [dependencies]
 vise.workspace = true
+via_reorg.workspace = true
 zksync_types.workspace = true
 zksync_config.workspace = true
 zksync_basic_types.workspace = true

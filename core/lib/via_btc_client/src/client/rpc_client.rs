@@ -4,10 +4,7 @@ use async_trait::async_trait;
 use bitcoin::{Address, Block, BlockHash, OutPoint, Transaction, Txid};
 use bitcoincore_rpc::{
     bitcoincore_rpc_json::EstimateMode,
-    json::{
-        EstimateSmartFeeResult, GetBlockStatsResult, GetBlockchainInfoResult, GetMempoolInfoResult,
-        ScanTxOutRequest,
-    },
+    json::{EstimateSmartFeeResult, GetBlockStatsResult, GetMempoolInfoResult, ScanTxOutRequest},
     jsonrpc::{self, client::Transport, minreq_http},
     Client, RpcApi,
 };
@@ -319,29 +316,15 @@ impl BitcoinRpc for BitcoinRpcClient {
     }
 
     #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
-    async fn get_block_by_height(&self, block_height: u128) -> BitcoinRpcResult<Block> {
-        self.retry_rpc("getblock", move |client| {
-            let hash = client.get_block_hash(block_height as u64)?;
-            client.get_block(&hash).map_err(Into::into)
-        })
-        .await
-    }
-
-    #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
     async fn get_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinRpcResult<Block> {
         let block_hash = *block_hash;
         self.retry_rpc("getblock", move |client| {
-            debug!("Getting block by hash");
-            client.get_block(&block_hash).map_err(|e| e.into())
-        })
-        .await
-    }
+            use bitcoin::consensus::serde::{Hex, With};
+            #[derive(serde::Deserialize)]
+            struct Body(#[serde(with = "With::<Hex>")] Block);
 
-    #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
-    async fn get_best_block_hash(&self) -> BitcoinRpcResult<BlockHash> {
-        self.retry_rpc("getbestblockhash", move |client| {
-            debug!("Getting best block hash");
-            client.get_best_block_hash().map_err(|e| e.into())
+            let Body(block) = client.call("getblock", &[serde_json::json!(block_hash), 0.into()])?;
+            Ok(block)
         })
         .await
     }
@@ -372,15 +355,6 @@ impl BitcoinRpc for BitcoinRpcClient {
             client
                 .estimate_smart_fee(conf_target, estimate_mode)
                 .map_err(|e| e.into())
-        })
-        .await
-    }
-
-    #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
-    async fn get_blockchain_info(&self) -> BitcoinRpcResult<GetBlockchainInfoResult> {
-        self.retry_rpc("getblockchaininfo", move |client| {
-            debug!("Getting blockchain info");
-            client.get_blockchain_info().map_err(|e| e.into())
         })
         .await
     }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bincode::serialize;
 use tokio::sync::watch;
-use via_btc_client::{inscriber::Inscriber, traits::Serializable, types::InscriptionMessage};
+use via_btc_client::inscriber::Inscriber;
 use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
 use zksync_config::ViaBtcSenderConfig;
 use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
@@ -46,7 +46,10 @@ impl ViaBtcInscriptionManager {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Verifier>) -> Result<(), anyhow::Error> {
+    pub(crate) async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+    ) -> Result<(), anyhow::Error> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
@@ -155,18 +158,24 @@ impl ViaBtcInscriptionManager {
     }
 
     pub(crate) async fn send_inscription_tx(
-        &mut self, storage: &mut Connection<'_, Verifier>, tx: &ViaBtcInscriptionRequest,
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        tx: &ViaBtcInscriptionRequest,
     ) -> anyhow::Result<()> {
-        let sent_at_block = self.inscriber.get_client().await.fetch_block_height().await? as i64;
-
-        let input = InscriptionMessage::from_bytes(&tx.inscription_message.clone().unwrap_or_default());
+        let mut indexer = storage.via_indexer_dal();
+        let (saved, wallets) = indexer.inscription_source().await?;
+        wallets.is_valid_verifier_address(self.inscriber.inscriber_address()?)?;
 
         let latency = METRICS.broadcast_time.start();
-        let inscribe_info = match self.inscriber.inscribe(input).await {
-            Ok(info) => info,
-            Err(e) => {
+        let result = self
+            .inscriber
+            .inscribe_at_checkpoint(tx, saved, indexer.admit_inscription(saved, &wallets))
+            .await;
+        let (inscribe_info, sent_at_block) = match indexer.retain_displacement(result).await {
+            Ok(inscription) => inscription,
+            Err(error) => {
                 METRICS.l1_transient_errors.inc();
-                return Err(anyhow::anyhow!(e));
+                return Err(error);
             }
         };
         latency.observe();

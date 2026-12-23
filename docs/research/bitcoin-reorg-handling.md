@@ -83,7 +83,7 @@ Four RPCs expose the active chain and its forks:
 | RPC | What it returns at the pinned revision | What it means for a reader |
 | --- | --- | --- |
 | [`getblockhash h`][core-getblockhash] | The hash at height `h` in the active chain at the moment of the call. It fails with "Block height out of range" when `h` is above the active tip. | Two calls can answer from different branches. A query for a stored height fails when the active chain becomes shorter than what the reader stored. |
-| [`getblockheader hash`][core-getblockheader] | For a known block, `confirmations` is computed by [`ComputeNextBlockAndDepth`][core-membership]: `tip height - block height + 1` on the active chain, `1` for the tip, and `-1` for a known block that is not on the active chain. An unknown hash fails with "Block not found". | `confirmations: -1` is positive evidence that the node has left the stored block. A lower height and an unknown hash are different observations and prove less. |
+| [`getblockheader hash`][core-getblockheader] | For a known block, `confirmations` is computed by [`ComputeNextBlockAndDepth`][core-membership]: `tip height - block height + 1` on the active chain, `1` for the tip, and `-1` for a known block that is not on the active chain. An unknown hash fails with "Block not found". | A node catching up also returns `-1` for known headers above its active tip. A different active hash at the saved height distinguishes replacement from lag. |
 | [`getchaintips`][core-getchaintips] | Every known tip, with `branchlen`, the height difference between the tip and its fork point on the active chain, and a `status`. `valid-fork` marks a fully validated branch that is no longer active. `valid-headers` marks a branch whose blocks were never fully validated. | A `valid-fork` tip is a branch the node once had active and then left. Its `branchlen` measures the depth of that reorg against today's active chain. |
 | [`getbestblockhash`][core-getbestblockhash] | The hash of the active tip. | One call is enough to see whether anything changed since the last poll. |
 
@@ -150,7 +150,23 @@ counts are branches, not timed events, and no public dataset records testnet4 re
 The figures are historical evidence. They do not bound future reorgs, and nothing in testnet4's
 rules prevents a reorg of 100 blocks or more.
 
-## How Via reads Bitcoin today
+## Reusing parent links across polls
+
+A stored tip can be active while a lower row names an orphan. For example, the detector can read block 43, Bitcoin can
+switch branches, and a separate height lookup can supply block 44 from the new branch. A later check of 44 alone would
+miss the old row at 43. This also explains why using a local hash to fetch a body can mislead a reader.
+
+[Bitcoin Core's header reply][core-getblockheader] gives the block's parent. For an active block, [Core computes depth
+and successor together][core-membership]. Overlap adjacent replies at one hash to connect the stored rows. Check each
+reused row by height and hash before relying on the links. A fresh positive reply at the end then covers the linked
+ancestors. A gap or a failed proof requires the comparison by height. Those independent height lookups cannot establish
+links for the next poll.
+
+For a forward scan, a fresh active header can locate three consecutive bodies. The scan still checks every body. Working
+backwards from the last body would also reveal parent hashes, but it can download an entire range before discovering a
+wallet change near the start. The forward scan can stop at that change.
+
+## Via at the time of the original study
 
 Each node runs four separate tasks that touch the Bitcoin chain. On the main node and the external
 node they are the reader `core/node/via_btc_watch`, the reorg detector
@@ -301,7 +317,7 @@ Alpen distrust or tolerate a lagging source. Fulcrum, bindex and Esplora trust t
 | --- | --- | --- | --- |
 | LDK fork walk and header checks | Height-aware walk to the common ancestor, parent and chainwork checks per header. | MIT or Apache-2.0 | Copy 1:1 the walk. The proof-of-work checks are a separate choice |
 | `op-node` `AdvanceL1Block` | Parent check before the data fetch, with distinct reset, temporary and end-of-data errors. | MIT | Translate the check and its outcome table |
-| Bitcoin Core `ComputeNextBlockAndDepth` | `-1` for a known block off the active chain. | MIT | Adapt as the stale-tip rule |
+| Bitcoin Core `ComputeNextBlockAndDepth` | `-1` for a known block off the active chain. | MIT | Check for a replacement at the saved height |
 | Esplora electrs, bindex | Act on a lower tip without waiting for a new block. | MIT | Adapt, bounded |
 | Alpen pivot search | Lagging prefix versus divergence, typed `PivotNotFound` beyond history. | MIT or Apache-2.0 | Adapt the classification |
 | Fulcrum | Undo on a lower tip by height alone. | GPL-3.0-or-later | Idea only. Its height-only rule is wrong for a lagging source |

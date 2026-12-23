@@ -221,8 +221,8 @@ impl ViaNodeBuilder {
             .add_circuit_breaker_checker_layer()?
             .add_prometheus_exporter_layer()?
             .add_pools_layer()?
-            .add_block_reverter_layer()?
             .add_btc_client_layer()?
+            .add_block_reverter_layer()?
             .add_reorg_detector_layer()?
             .add_storage_initialization_layer()?
             .add_btc_sender_layer()?

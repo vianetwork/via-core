@@ -183,19 +183,20 @@ growth, replay stability and reconciliation of such drift remain operational con
 Withdrawal source authority retains proof inclusion, individual vote inclusions, and their latest scanned height and
 block hash. Writers validate observed hashes against the locally accepted Bitcoin chain under the invalidation gate;
 unknown provenance cannot be upgraded by a duplicate proof or a later vote. Legacy and in-flight-at-migration rows
-without this coverage cannot authorize withdrawals and require historical reconstruction before activation. A proof-only
-or vote-only reorg invalidates the affected withdrawal source even when no deposit was removed. The reverter
-distinguishes this invalidation boundary from proof-chain deletion: a vote-only reorg retains canonical proofs and
-pre-cut votes, removes suffix votes, and reevaluates finalization using the retained verifier set. Re-mined votes can
-attach without rewinding past a canonical proof. Removed proofs or deposit dependencies still delete the affected proof
-chain inclusively. Proof-driven rejections and rejected competing forks are not reopened by vote pruning. This is local
-accepted-chain validation, not a race-free canonical-at-signing guarantee.
+without this coverage cannot authorize withdrawals and require historical reconstruction before activation. A fork that
+reaches a saved proof, vote or later proposal dependency stops the reader. The recovery marker blocks withdrawal
+admission. The reverter preserves votes, proofs, observations, signed attempts and holds. It may discard unread headers
+beyond all consumed evidence when no batch is affected and the saved chain still matches. See the
+[read-only checks](../docs/via_guides/reorg.md#read-only-checks).
 
-The database binds one active withdrawal wallet and one chain/network/protocol domain. Before reconciliation or Bitcoin
-polling, the watcher checks the current bridge wallet against that binding and any configured fulfillment wallet.
-Rotation is not an automatic migration: wallet changes fail closed, stopping the watcher's shared cursor (including
-other message processing), even with signing disabled. Domain changes also fail closed. Do not clear the singleton
-records to bypass these checks; rotation requires separately reviewed reconciliation of old obligations and holds.
+The signer rechecks the scan position and wallets before submitting a nonce or share. The voter checks the Bitcoin chain
+and revalidates the scan position and wallets under the reader lock after preparing its inscription. A rotation or
+recovery marker cannot recall a message already handed to the network.
+
+The database binds one active withdrawal wallet and one chain, network and protocol. Before reconciling withdrawals, the
+reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch or a
+change of domain stops the entire scan group even with signing disabled. Preserve the binding records. A rotation
+requires separately reviewed reconciliation of old obligations and holds.
 
 #### Bitcoin evidence and fulfillment
 
@@ -205,16 +206,15 @@ RPC fallback. The current coordinator fetches its proposal parents through that 
 withdrawal scanning: its RPC needs historical full transactions, normally Bitcoin Core with `txindex=1` and the relevant
 history available. Missing parents defer the scan; supplied signing parents do not satisfy this separate watcher
 dependency. Same-block parents and repeated lookups are cached, but third-party metadata can still impose
-historical-parent RPC work. The main-node watcher ignores withdrawals; the public indexer uses the same required scanning
-and is not the verifier's authority.
+historical-parent RPC work. The main-node watcher ignores withdrawals; the public indexer uses the same required
+scanning and is not the verifier's authority.
 
 A recognized `VIA_WI` payment needs verified bridge-input provenance. Unknown, conflicting or nonconforming payments
 hold the referenced obligations rather than authorizing a second payment. Fulfillment additionally requires exact
 request-to-vout association, recipient and unchanged fee/net-amount construction, and an inclusion joined to the
 canonical Bitcoin block at the selected positive confirmation depth. Witness differences permit a conforming governance
-script-path payment; sequence and all other construction requirements remain exact. Source invalidation, conflicting
-evidence or loss of accepted inclusion revokes fulfillment, while retained risk continues to hold the obligation.
-Same-transaction canonical reinclusion may restore fulfillment.
+script-path payment; sequence and all other construction requirements remain exact. A recovery stop preserves the
+previous fulfillment record. Treat it as evidence for investigation. It cannot authorize another payment.
 
 Positive revalidation of that same payment is not post-signature reservation release. Inclusion uncertainty may be
 resolved only by unique canonical inclusion plus fixed payment/source validation and the configured positive depth;

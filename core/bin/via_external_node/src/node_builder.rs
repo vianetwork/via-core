@@ -580,7 +580,7 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_btc_watch_config is required"))?;
 
         self.node.add_layer(ViaNodeStorageInitializerLayer {
-            via_genesis_config,
+            via_genesis_config: Some(via_genesis_config),
             via_btc_watch_config,
         });
 
@@ -588,12 +588,6 @@ impl ExternalNodeBuilder {
     }
 
     fn add_btc_watcher_layer(mut self) -> anyhow::Result<Self> {
-        let via_bridge_config = self
-            .config
-            .via_bridge_config
-            .clone()
-            .ok_or_else(|| anyhow!("via_bridge_config is required"))?;
-
         let via_btc_watch_config = self
             .config
             .via_btc_watch_config
@@ -601,7 +595,6 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_btc_watch_config is required"))?;
 
         self.node.add_layer(BtcWatchLayer {
-            via_bridge_config,
             via_btc_watch_config,
             is_main_node: false,
         });
@@ -617,7 +610,7 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_reorg_detector_config is required"))?;
 
         self.node
-            .add_layer(ViaNodeReorgDetectorLayer::new(config, false));
+            .add_layer(ViaNodeReorgDetectorLayer::new(config));
         Ok(self)
     }
 

@@ -1,8 +1,18 @@
 //! Outcomes of `verify_batch_proof` for genuine v27 and v28 proof packages, and of `record_approval` in a database.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 use via_btc_client::types::L1BatchDAReferenceInput;
+use via_test_utils::{
+    bitcoin_chain::{regtest_client, Chain},
+    bitcoin_rpc::BitcoinRpcServer,
+};
 use via_da_client::types::L1MessengerL2ToL1Log;
 use via_verification::{
     version_27::types::ProveBatches as ProveBatchesV27,
@@ -403,17 +413,11 @@ struct LifecycleFixture {
     verifier: ViaVerifier,
     store: Arc<dyn ObjectStore>,
     deposit: H256,
-    rpc: RpcServer,
+    rpc: BitcoinRpcServer,
+    chain: Arc<Mutex<Chain>>,
+    replace_on_lookup: Arc<AtomicBool>,
     client: Arc<BitcoinClient>,
     endpoint: String,
-}
-
-struct RpcServer(tokio::task::JoinHandle<()>);
-
-impl Drop for RpcServer {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 async fn lifecycle_fixture(dev_mode: bool, mismatch: bool) -> LifecycleFixture {
@@ -426,12 +430,11 @@ async fn lifecycle_fixture_with_genesis(
     genesis_network: bitcoin::Network,
 ) -> LifecycleFixture {
     use bitcoin::consensus::encode::serialize_hex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use via_btc_client::{
         inscriber::test_utils::{get_mock_inscriber_and_conditions, MockBitcoinOpsConfig},
-        types::{InscriptionMessage, NodeAuth, ProofDAReferenceInput},
+        types::{InscriptionMessage, ProofDAReferenceInput},
     };
-    use zksync_types::via_wallet::SystemWalletsDetails;
+    use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
 
     let pool = ConnectionPool::<Verifier>::test_pool().await;
     let (mut storage, _, deposit, pubdata) =
@@ -472,11 +475,15 @@ async fn lifecycle_fixture_with_genesis(
         verifiers: vec![address.clone()],
     };
     storage
-        .via_wallet_dal()
+        .via_indexer_dal()
         .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
         .await
         .unwrap();
-    storage.via_indexer_dal().init_indexer_metadata("via_btc_watch", 1).await.unwrap();
+    let genesis = bitcoin::blockdata::constants::genesis_block(genesis_network);
+    let mut chain = Chain::default();
+    chain.canonical.insert(0, genesis.block_hash());
+    chain.block(1, 0, vec![batch_tx.clone(), proof_tx.clone()]);
+    storage.via_indexer_dal().init_checkpoint("via_btc_watch", chain.checkpoint(1)).await.unwrap();
     let version = v28_patches(&[0])[0];
     storage
         .via_protocol_versions_dal()
@@ -552,74 +559,27 @@ async fn lifecycle_fixture_with_genesis(
         .unwrap();
     drop(storage);
 
-    let transactions = std::collections::HashMap::from([
-        (batch_tx.compute_txid().to_string(), serialize_hex(&batch_tx)),
-        (proof_tx.compute_txid().to_string(), serialize_hex(&proof_tx)),
-    ]);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let genesis = bitcoin::blockdata::constants::genesis_block(genesis_network);
-    let rpc = tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let (header_end, length) = loop {
-                let mut buffer = [0; 4096];
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                bytes.extend_from_slice(&buffer[..read]);
-                if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let header = std::str::from_utf8(&bytes[..end]).unwrap();
-                    let length = header
-                        .lines()
-                        .find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
-                            key.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    break (end + 4, length);
-                }
-            };
-            while bytes.len() < header_end + length {
-                let mut buffer = [0; 4096];
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                bytes.extend_from_slice(&buffer[..read]);
-            }
-            let request: serde_json::Value =
-                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
-            let result = match request["method"].as_str().unwrap() {
-                "getblockcount" => serde_json::json!(1),
-                "getblockhash" => serde_json::json!(genesis.block_hash().to_string()),
-                "getblock" => serde_json::json!(serialize_hex(&genesis)),
-                "getrawtransaction" => {
-                    serde_json::json!(transactions[request["params"][0].as_str().unwrap()])
-                }
-                method => panic!("unexpected Bitcoin RPC {method}"),
-            };
-            let body = serde_json::json!({"result": result, "error": null, "id": request["id"]})
-                .to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
+    chain.transactions.insert(batch_tx.compute_txid().to_string(), batch_tx);
+    chain.transactions.insert(proof_tx.compute_txid().to_string(), proof_tx);
+    let chain = Arc::new(Mutex::new(chain));
+    let source = chain.clone();
+    let replace_on_lookup = Arc::new(AtomicBool::new(false));
+    let pending = replace_on_lookup.clone();
+    let rpc = BitcoinRpcServer::new(None, true, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        if request["method"] == "getrawtransaction" && pending.swap(false, Ordering::SeqCst) {
+            chain.block(1, 1, vec![]);
         }
-    });
-    let client = Arc::new(
-        BitcoinClient::new(
-            &endpoint,
-            NodeAuth::None,
-            zksync_config::configs::via_btc_client::ViaBtcClientConfig {
-                network: "regtest".into(),
-                external_apis: vec![],
-                fee_strategies: vec![],
-                use_rpc_for_fee_rate: Some(true),
-            },
-        )
-        .unwrap(),
-    );
+        if request["method"] == "getblock"
+            && request["params"][0] == genesis.block_hash().to_string()
+        {
+            return serde_json::json!(serialize_hex(&genesis));
+        }
+        chain.answer(&request)
+    })
+    .unwrap();
+    let endpoint = rpc.url("");
+    let client = regtest_client(&endpoint);
     let indexer = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets));
     let mut config = ViaVerifierConfig::for_tests();
     config.wallet_address = address.to_string();
@@ -639,7 +599,43 @@ async fn lifecycle_fixture_with_genesis(
     )
     .await
     .unwrap();
-    LifecycleFixture { verifier, store, deposit, rpc: RpcServer(rpc), client, endpoint }
+    LifecycleFixture { verifier, store, deposit, rpc, client, endpoint, chain, replace_on_lookup }
+}
+
+#[tokio::test]
+async fn the_same_height_on_a_different_branch_cannot_authorize_a_vote() {
+    for during_verification in [false, true] {
+        let mut fixture = lifecycle_fixture(true, false).await;
+        let mut db = fixture.verifier.pool.connection().await.unwrap();
+        let saved = db.via_indexer_dal().watch_checkpoint().await.unwrap().block;
+        if during_verification {
+            fixture.replace_on_lookup.store(true, Ordering::SeqCst);
+        } else {
+            fixture.chain.lock().unwrap().block(1, 1, vec![]);
+        }
+        let before = durable_effects(&mut db).await;
+        let error = fixture.verifier.loop_iteration(&mut db).await.unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error:#}");
+        assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), Some((1, 0)));
+        fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
+        fixture.verifier.loop_iteration(&mut db).await.unwrap();
+        assert_eq!(durable_effects(&mut db).await, before);
+    }
+}
+
+#[tokio::test]
+async fn membership_of_the_local_signer_does_not_authorize_a_stale_verifier_set() {
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let mut db = fixture.verifier.pool.connection().await.unwrap();
+    let mut stale = db.via_indexer_dal().watch_wallets().await.unwrap();
+    stale.verifiers.push(via_test_utils::bitcoin_chain::p2wpkh(9));
+    fixture.verifier.indexer.update_system_wallets(stale);
+    let before = durable_effects(&mut db).await;
+    let result = fixture.verifier.loop_iteration(&mut db).await;
+    assert_eq!(lifecycle_state(&fixture).await, (None, false, None, 1));
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("verifier set changed"), "{error:#}");
+    assert_eq!(durable_effects(&mut db).await, before);
 }
 
 async fn lifecycle_state(fixture: &LifecycleFixture) -> (Option<bool>, bool, Option<bool>, i64) {
@@ -921,8 +917,8 @@ async fn initialize(
     pool: ConnectionPool<Verifier>,
     client: Arc<BitcoinClient>,
     dev_mode: bool,
-) -> anyhow::Result<via_verifier_storage_init::ViaVerifierStorageInitializer> {
-    via_verifier_storage_init::ViaVerifierStorageInitializer::new(
+) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+    via_verifier_storage_init::initialize_storage(
         pool,
         client,
         zksync_config::configs::via_consensus::ViaGenesisConfig::default(),

@@ -8,8 +8,8 @@ use bitcoin::{
         ecdsa::Signature as ECDSASignature, schnorr::Signature as SchnorrSignature, All, Keypair,
         Message, PublicKey, Secp256k1,
     },
-    Address, Amount, Block, BlockHash, CompressedPublicKey, Network, OutPoint, PrivateKey,
-    ScriptBuf, Transaction, TxOut, Txid,
+    Address, Amount, BlockHash, CompressedPublicKey, Network, OutPoint, PrivateKey, ScriptBuf,
+    Transaction, TxOut, Txid,
 };
 use bitcoincore_rpc::json::{FeeRatePercentiles, GetBlockStatsResult};
 
@@ -28,7 +28,6 @@ pub struct MockBitcoinOpsConfig {
     pub block_height: u64,
     pub tx_confirmation: bool,
     pub transaction: Option<Transaction>,
-    pub block: Option<Block>,
     pub fee_history: Vec<u64>,
 }
 
@@ -99,6 +98,13 @@ impl BitcoinOps for MockBitcoinOps {
         BitcoinClientResult::Ok(self.config.tx_confirmation)
     }
 
+    async fn verified_tip(
+        &self,
+        _checkpoint: zksync_types::btc_block::ScanCheckpoint,
+    ) -> anyhow::Result<u64> {
+        Ok(self.config.block_height)
+    }
+
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
         BitcoinClientResult::Ok(self.config.block_height)
     }
@@ -111,16 +117,8 @@ impl BitcoinOps for MockBitcoinOps {
         self.config.network.unwrap_or(Network::Bitcoin)
     }
 
-    async fn fetch_block(&self, _block_height: u128) -> BitcoinClientResult<Block> {
-        BitcoinClientResult::Ok(self.config.block.clone().expect("Block not set"))
-    }
-
     async fn get_transaction(&self, _txid: &Txid) -> BitcoinClientResult<Transaction> {
         BitcoinClientResult::Ok(self.config.transaction.clone().expect("No transaction found"))
-    }
-
-    async fn fetch_block_by_hash(&self, _block_hash: &BlockHash) -> BitcoinClientResult<Block> {
-        BitcoinClientResult::Ok(self.config.block.clone().expect("No block found"))
     }
 
     async fn get_fee_history(&self, _: usize, _: usize) -> BitcoinClientResult<Vec<u64>> {

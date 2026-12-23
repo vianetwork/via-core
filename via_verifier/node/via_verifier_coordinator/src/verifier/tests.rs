@@ -1,5 +1,5 @@
 use bitcoin::{
-    absolute, hashes::Hash, key::TweakedPublicKey, transaction, Address, Amount, Block, BlockHash,
+    absolute, hashes::Hash, key::TweakedPublicKey, transaction, Address, Amount, BlockHash,
     CompressedPublicKey, Network, OutPoint, PrivateKey, TxOut, Txid,
 };
 use bitcoincore_rpc::json::GetBlockStatsResult;
@@ -10,7 +10,11 @@ use via_btc_client::{
 };
 use via_verifier_types::withdrawal::{CompleteWithdrawalBatch, WithdrawalRequest};
 use zksync_db_connection::instrument::InstrumentExt;
-use zksync_types::{via_wallet::SystemWalletsDetails, H256};
+use zksync_types::{
+    btc_block::ScanCheckpoint,
+    via_wallet::{SystemWallets, SystemWalletsDetails},
+    H256,
+};
 
 use super::*;
 
@@ -63,6 +67,9 @@ impl BitcoinOps for RecordingBitcoin {
     async fn check_tx_confirmation(&self, id: &Txid, n: u32) -> BitcoinClientResult<bool> {
         self.inner.check_tx_confirmation(id, n).await
     }
+    async fn verified_tip(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<u64> {
+        self.inner.verified_tip(checkpoint).await
+    }
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
         self.inner.fetch_block_height().await
     }
@@ -71,9 +78,6 @@ impl BitcoinOps for RecordingBitcoin {
     }
     fn get_network(&self) -> Network {
         self.inner.get_network()
-    }
-    async fn fetch_block(&self, n: u128) -> BitcoinClientResult<Block> {
-        self.inner.fetch_block(n).await
     }
     async fn get_transaction(&self, id: &Txid) -> BitcoinClientResult<Transaction> {
         use std::sync::atomic::Ordering;
@@ -86,9 +90,6 @@ impl BitcoinOps for RecordingBitcoin {
             transaction.output[0].value += Amount::from_sat(1);
         }
         Ok(transaction)
-    }
-    async fn fetch_block_by_hash(&self, h: &BlockHash) -> BitcoinClientResult<Block> {
-        self.inner.fetch_block_by_hash(h).await
     }
     async fn get_block_stats(&self, n: u64) -> BitcoinClientResult<GetBlockStatsResult> {
         self.inner.get_block_stats(n).await
@@ -110,22 +111,27 @@ pub(super) fn withdrawal_client() -> WithdrawalClient {
     )
 }
 
+async fn seed_wallets(db: &mut Connection<'_, Verifier>, wallets: &SystemWallets) -> BlockHash {
+    db.via_indexer_dal()
+        .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
+        .await
+        .unwrap();
+    let source_block = BlockHash::from_byte_array([5; 32]);
+    db.via_indexer_dal()
+        .init_checkpoint("via_btc_watch", ScanCheckpoint::at(1, source_block))
+        .await
+        .unwrap();
+    source_block
+}
+
 async fn seed(
     pool: &ConnectionPool<Verifier>,
     wallets: &SystemWallets,
     batch: &CompleteWithdrawalBatch,
 ) {
     let mut db = pool.connection().await.unwrap();
-    db.via_wallet_dal()
-        .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
-        .await
-        .unwrap();
-    db.via_indexer_dal()
-        .init_indexer_metadata("via_btc_watch", 1)
-        .await
-        .unwrap();
+    let source_block = seed_wallets(&mut db, wallets).await;
     let proof = H256::repeat_byte(4);
-    let source_block = BlockHash::from_byte_array([5; 32]);
     db.via_l1_block_dal()
         .insert_l1_block(1, source_block.to_string())
         .await
@@ -1751,12 +1757,7 @@ async fn bounded_signing_digest_precedes_bincode_and_real_signer_admission() {
     let mut client = network.writer(&server);
     let (pool, wallets) = (&network.pool, &network.wallets);
     let mut owner = pool.connection().await.unwrap();
-    owner
-        .via_wallet_dal()
-        .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
-        .await
-        .unwrap();
-    owner.via_indexer_dal().init_indexer_metadata("via_btc_watch", 1).await.unwrap();
+    seed_wallets(&mut owner, wallets).await;
     let wallet = wallets.bridge.script_pubkey().into_bytes();
     assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await.unwrap());
     let error = client.iteration(&mut owner, &wallet).await.unwrap_err();
@@ -1764,6 +1765,51 @@ async fn bounded_signing_digest_precedes_bincode_and_real_signer_admission() {
     assert!(client.live.is_none());
     let counts = withdrawal_reservation_counts(&mut owner).await;
     assert_eq!(counts, (0, 0, 0));
+    owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await.unwrap();
+}
+
+#[tokio::test]
+async fn signer_cannot_submit_after_a_rotation_even_if_the_old_wallet_is_still_pinned() {
+    let mut network = TestNetwork::empty().await;
+    network.btc = Arc::new(MockBitcoinOps::new(MockBitcoinOpsConfig {
+        block_height: 2,
+        ..Default::default()
+    }));
+    let server = network.coordinator(PeerMode::Writer, ProbeRoutes::Normal).await;
+    let client = network.writer(&server);
+    let mut owner = network.pool.connection().await.unwrap();
+    seed_wallets(&mut owner, &network.wallets).await;
+    let wallet = network.wallets.bridge.script_pubkey().into_bytes();
+    assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await.unwrap());
+    owner.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await.unwrap();
+
+    let mut scan = owner.start_transaction().await.unwrap();
+    let mut rotated = network.wallets.clone();
+    rotated.bridge = fixture_wallets(3).2.bridge;
+    let saved = ScanCheckpoint::at(2, BlockHash::from_byte_array([6; 32]));
+    scan.via_indexer_dal()
+        .advance_checkpoint(
+            "via_btc_watch",
+            saved,
+            &SystemWalletsDetails::try_from(rotated).unwrap(),
+        )
+        .await
+        .unwrap();
+    scan.commit().await.unwrap();
+
+    let error = client.check_submission(&mut owner, &wallet).await.unwrap_err();
+    assert!(error.to_string().contains("bridge address mismatch"), "{error:#}");
+    let mut observer = network.pool.connection().await.unwrap();
+    let mut scan = observer.start_transaction().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        scan.via_indexer_dal().lock_withdrawal_invalidation(),
+    )
+    .await
+    .expect("failed submission kept the invalidation lock")
+    .unwrap();
+    scan.commit().await.unwrap();
+    owner.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await.unwrap();
     owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await.unwrap();
 }
 
@@ -1783,7 +1829,7 @@ impl TestNetwork {
             public,
             wallets,
             pool: ConnectionPool::<Verifier>::test_pool().await,
-            btc: Arc::new(MockBitcoinOps::new(MockBitcoinOpsConfig::default())),
+            btc: Arc::new(MockBitcoinOps::new(MockBitcoinOpsConfig { block_height: 1, ..Default::default() })),
         }
     }
 

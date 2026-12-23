@@ -5,7 +5,7 @@ use zksync_db_connection::{
     instrument::InstrumentExt,
 };
 
-use crate::{Verifier, BTC_WATCH_OWNER_LOCK_KEY, WITHDRAWAL_INVALIDATION_LOCK_KEY};
+use crate::{Verifier, VerifierDal, BTC_WATCH_OWNER_LOCK_KEY, WITHDRAWAL_INVALIDATION_LOCK_KEY};
 
 pub const BTC_WATCH_OWNER: TransactionAdvisoryLock = TransactionAdvisoryLock::new(
     AdvisoryLockKey::BigInt(BTC_WATCH_OWNER_LOCK_KEY),
@@ -40,68 +40,15 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    pub async fn init_indexer_metadata(&mut self, module: &str, l1_block: u32) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            INSERT INTO
-            via_indexer_metadata (last_indexer_l1_block, module, updated_at)
-            VALUES
-            ($1, $2, NOW())
-            ON CONFLICT DO NOTHING
-            "#,
-            i64::from(l1_block),
-            module,
-        )
-        .instrument("init_indexer_metadata")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn update_last_processed_l1_block(
+    /// Commit the recovery marker before reporting the displaced block to the caller.
+    pub async fn stop_at_replaced_block(
         &mut self,
-        module: &str,
-        l1_block: u32,
-    ) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            UPDATE via_indexer_metadata
-            SET
-                last_indexer_l1_block = $1,
-                updated_at = NOW()
-            WHERE
-                module = $2
-            "#,
-            i64::from(l1_block),
-            module,
-        )
-        .instrument("update_last_processed_l1_block")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
+        block: zksync_types::btc_block::BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        self.lock_withdrawal_invalidation().await?;
+        self.record_displaced_checkpoint(block).await?;
         Ok(())
     }
 
-    pub async fn get_last_processed_l1_block(&mut self, module: &str) -> DalResult<u64> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                last_indexer_l1_block
-            FROM
-                via_indexer_metadata
-            WHERE
-                module = $1
-            "#,
-            module,
-        )
-        .instrument("get_last_processed_l1_block")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(record.map(|r| r.last_indexer_l1_block as u64).unwrap_or(0))
-    }
+    zksync_db_connection::bitcoin_checkpoint_queries!(watch, stop_at_replaced_block);
 }

@@ -16,16 +16,15 @@ use via_consensus::consensus::BATCH_FINALIZATION_THRESHOLD;
 use via_da_client::{pubdata::Pubdata, types::L2_BOOTLOADER_CONTRACT_ADDR};
 use via_da_dispatcher_lib::blob::find_wrapped_proof;
 use via_verification::{decode_prove_batch_data, verify_proof, ProveBatchData};
-use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
+use via_verifier_dal::{
+    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+};
 use via_verifier_state::sync::ViaState;
 use via_verifier_types::protocol_version::check_if_supported_sequencer_version;
 use zksync_config::{ViaBtcWatchConfig, ViaVerifierConfig};
 use zksync_da_client::{types::InclusionData, DataAvailabilityClient};
 use zksync_object_store::{ObjectStore, ObjectStoreError};
-use zksync_types::{
-    protocol_version::ProtocolSemanticVersion, via_wallet::SystemWallets, ProtocolVersionId, H160,
-    H256,
-};
+use zksync_types::{protocol_version::ProtocolSemanticVersion, ProtocolVersionId, H160, H256};
 
 mod metrics;
 #[cfg(test)]
@@ -61,7 +60,7 @@ impl ViaVerifier {
         via_btc_watch_config: ViaBtcWatchConfig,
         blob_store: Arc<dyn ObjectStore>,
     ) -> anyhow::Result<Self> {
-        let state = ViaState::new(pool.clone(), btc_client.clone(), via_btc_watch_config);
+        let state = ViaState::new(btc_client, via_btc_watch_config);
 
         Ok(Self {
             config: config.clone(),
@@ -120,21 +119,22 @@ impl ViaVerifier {
     ) -> anyhow::Result<()> {
         report_watermarks(storage).await?;
 
-        if self.state.is_reorg_in_progress().await? {
+        let Some(checkpoint) = self.state.synchronized_checkpoint(storage).await? else {
             return Ok(());
-        }
-
-        if self.state.is_sync_in_progress().await? {
-            return Ok(());
-        }
-
-        self.validate_verifier_address().await?;
+        };
+        let wallets = storage.via_indexer_dal().wallets_at(checkpoint.block.height).await?;
+        wallets.is_valid_verifier_address(self.config.wallet_address()?)?;
 
         if let Some((l1_batch_number, mut raw_tx_id)) = storage
             .via_votes_dal()
             .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
             .await?
         {
+            // A signer can belong to both sets. Its membership alone cannot validate a cached tally.
+            anyhow::ensure!(
+                self.indexer.get_state().verifiers == wallets.verifiers,
+                "Bitcoin verifier set changed. Reconcile pending proofs before voting."
+            );
             let latency = METRICS.verification_time.start();
             let db_raw_tx_id = H256::from_slice(&raw_tx_id);
             tracing::info!("New non executed l1_batch {l1_batch_number}, ready to be processed");
@@ -222,16 +222,29 @@ impl ViaVerifier {
             .await?;
             tracing::info!("Proof check for l1 batch {l1_batch_number}: {approval:?}");
 
+            // The proof may finish after another scan or a replacement of the same height.
+            let mut owner = BTC_WATCH_OWNER.begin(storage).await?;
+            let checked = self.state.synchronized_checkpoint(&mut owner).await;
+            if !matches!(&checked, Ok(Some(current)) if *current == checkpoint) {
+                // No verdict was written. Preserve any recovery marker from the check.
+                owner.commit().await?;
+                checked?;
+                tracing::info!(
+                    "Skipped proof verdict for batch {l1_batch_number}. The Bitcoin checkpoint changed or the reader is paused."
+                );
+                return Ok(());
+            }
             let committed = record_approval(
-                storage,
+                &mut owner,
                 l1_batch_number,
                 db_raw_tx_id,
                 approval,
                 &pubdata,
                 upgrade_tx_hash_opt,
-                self.indexer.get_number_of_verifiers(),
+                wallets.verifiers.len(),
             )
             .await?;
+            owner.commit().await?;
             if committed {
                 if approval == Approval::DevAccepted {
                     METRICS.dev_accepted_batches.inc();
@@ -298,26 +311,6 @@ impl ViaVerifier {
         let hash = batch_msg.input.l1_batch_hash;
 
         Ok((blob, hash))
-    }
-    /// Check if the wallet is in the verifier set.
-    async fn validate_verifier_address(&self) -> anyhow::Result<()> {
-        let mut storage = self.pool.connection().await?;
-
-        let last_processed_l1_block = storage
-            .via_indexer_dal()
-            .get_last_processed_l1_block("via_btc_watch")
-            .await?;
-
-        let Some(wallets_map) = storage
-            .via_wallet_dal()
-            .get_system_wallets_raw(last_processed_l1_block as i64)
-            .await?
-        else {
-            anyhow::bail!("System wallets not found")
-        };
-
-        let wallets = SystemWallets::try_from(wallets_map)?;
-        wallets.is_valid_verifier_address(self.config.wallet_address()?)
     }
 }
 
