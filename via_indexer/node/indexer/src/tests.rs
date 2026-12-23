@@ -108,7 +108,13 @@ impl Fixture {
 
     async fn checkpoint(&self) -> anyhow::Result<u64> {
         let mut storage = self.pool.connection().await?;
-        Ok(storage.via_indexer_dal().get_last_processed_l1_block(L1Indexer::module_name()).await?)
+        let height: Option<i64> = sqlx::query_scalar(
+            "SELECT last_indexer_l1_block FROM indexer_metadata WHERE module = $1",
+        )
+        .bind(L1Indexer::module_name())
+        .fetch_optional(storage.conn())
+        .await?;
+        Ok(height.unwrap_or_default().try_into()?)
     }
 }
 
@@ -237,6 +243,75 @@ async fn failed_reset_keeps_history_when_bootstrap_has_no_verifiers() -> anyhow:
     assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
     let error = result.unwrap_err();
     assert!(format!("{error:#}").contains("No addresses for Verifier"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> {
+    for (damage, expected) in [
+        ("UPDATE indexer_metadata SET last_indexer_l1_block = 0", (1, 4, 1, 2)),
+        ("TRUNCATE indexer_metadata", (0, 4, 1, 2)),
+        (
+            "TRUNCATE via_wallets, deposits, withdrawals;
+             UPDATE indexer_metadata SET last_indexer_l1_block = 0",
+            (1, 0, 0, 0),
+        ),
+        ("TRUNCATE indexer_metadata, deposits, withdrawals", (0, 4, 0, 0)),
+        ("TRUNCATE indexer_metadata, via_wallets, withdrawals", (0, 0, 1, 0)),
+        ("TRUNCATE indexer_metadata, via_wallets, deposits", (0, 0, 0, 2)),
+    ] {
+        let fixture = Fixture::new(|chain, old| {
+            let payment = crate::withdrawal_restart::payment(chain, &old.bridge, &[1, 1]);
+            chain.block(2, 0, vec![deposit(&old.bridge, 1), payment]);
+        })
+        .await?;
+        fixture.scan(&[2]).await?;
+        let mut storage = fixture.pool.connection().await?;
+        sqlx::raw_sql(damage).execute(storage.conn()).await?;
+
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("Missing or zero history checkpoint"), "{error:#}");
+        let rows: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM indexer_metadata), (SELECT count(*) FROM via_wallets),
+                    (SELECT count(*) FROM deposits), (SELECT count(*) FROM withdrawals)",
+        )
+        .fetch_one(storage.conn())
+        .await?;
+        assert_eq!(rows, expected, "{damage}");
+        assert_eq!(fixture.checkpoint().await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
+    let fixture = Fixture::new(|_, _| {}).await?;
+    let mut storage = fixture.pool.connection().await?;
+    let mut metadata = storage.via_indexer_dal();
+    let module = L1Indexer::module_name();
+    assert!(metadata.init_indexer_metadata(module, 3).await.is_err());
+    assert_eq!(fixture.checkpoint().await?, 1);
+    metadata.delete_metadata().await?;
+    assert!(metadata.update_last_processed_l1_block(module, 3).await.is_err());
+    assert_eq!(fixture.checkpoint().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_checkpoints_cannot_wrap_to_a_known_wallet_height() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let mut storage = fixture.pool.connection().await?;
+    let mut reader = reader(&fixture.pool, &fixture.server.url("reader"));
+    for bad_height in [-1, i64::from(u32::MAX) + 2] {
+        sqlx::query("UPDATE indexer_metadata SET last_indexer_l1_block = $1")
+            .bind(bad_height)
+            .execute(storage.conn())
+            .await?;
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid history checkpoint"), "{error:#}");
+        assert!(reader.loop_iteration(&mut storage).await.is_err());
+        assert_eq!(fixture.deposits().await?, [payment.as_str()]);
+    }
     Ok(())
 }
 

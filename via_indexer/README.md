@@ -24,9 +24,35 @@ Stop the old history indexer before applying the wallet migrations. Run only the
 database. Older versions omit the block height when writing a wallet, so those writes will fail. A default of zero would
 let an old reader save a new wallet that the next scan would overlook.
 
-An ordinary restart resumes from a nonzero checkpoint only if every wallet has a known block height. A new installation
-starts from bootstrap. The migration assigns height zero to every older wallet because it cannot reconstruct when each
-one took effect. Even an otherwise healthy legacy database will need a recovery plan before upgrading.
+Automatic bootstrap requires all four tables to be empty. An ordinary restart needs a valid checkpoint and a known block
+height for every wallet. The migration assigns height zero to older wallets because it cannot reconstruct when each one
+took effect. Even an otherwise healthy legacy database needs a recovery plan before upgrading.
+
+## If payment history stops updating
+
+The history reader can stop while other services still answer requests. Existing records remain available in the
+database, but recent payments can be missing from the view. Before rollout, verify that an operator receives alerts for
+both a failed start and a running reader that has fallen behind.
+
+1. Check the service state and logs. Startup can fail before the health and metrics endpoints start.
+2. Read the checkpoint below. Compare it with an independent Bitcoin tip for the same network. Check again after new
+   blocks arrive. A quiet period without payments is normal. A checkpoint that stays behind needs investigation.
+3. If Bitcoin RPC is unavailable, check the connection and transaction index. The running reader retries. If the
+   checkpoint or wallets are missing, preserve all four tables and escalate to the indexer maintainer.
+4. Confirm the saved height advances and catches up before clearing the alert. A successful restart alone is
+   insufficient.
+
+```sql
+SELECT last_indexer_l1_block, updated_at
+FROM indexer_metadata
+WHERE module = 'l1_indexer';
+```
+
+### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
+
+The indexer found existing rows without a usable scan position. Check `indexer_metadata.last_indexer_l1_block` and
+verify that the metadata, wallets, deposits and withdrawals came from the same backup. Preserve all four tables for
+recovery. Guessing a height can skip payments.
 
 ### Startup stops with `Undated wallet in via_wallets`
 
@@ -34,8 +60,7 @@ An older reader could save the wallet approved in block 43 while its checkpoint 
 would miss payments to the old wallet in blocks 42 and 43. One undated row stops startup before any writes, even if
 newer rows have heights or the checkpoint is missing. All history, wallet rows and metadata stay intact.
 
-Check the service logs for `Undated wallet in via_wallets`. The process exits before serving health checks or metrics,
-so monitor service failure independently of block lag. Run this read-only query on the history database.
+Run this read-only query on the history database.
 
 ```sql
 SELECT role, count(*) AS undated_wallets
@@ -50,9 +75,9 @@ from insertion order or enable `restart_indexing` just to clear the error.
 ## Reindexing
 
 **Setting `restart_indexing=true` deletes all indexed history and wallet rows on each start, including undated rows.**
-With this flag off, a missing or zero checkpoint triggers a reset only if there are no undated wallets. The indexer
-restores the bootstrap wallets and scans from the block after bootstrap. It ignores `start_l1_block_number` because a
-partial replay could start with the wrong wallets.
+Leave the flag off during ordinary restarts. A reset restores the bootstrap wallets and scans from the block after
+bootstrap. It ignores `start_l1_block_number` because a partial replay could start with the wrong wallets.
 
-Stop other history readers before a reset. An older reader could otherwise write its checkpoint after the reset and skip
-part of the replay. If any bootstrap role has no addresses, the reset fails and the previous history stays intact.
+Stop other history readers before a reset. Updated readers take the same database lock for scans and startup, but older
+readers can still overwrite the reset checkpoint. If any bootstrap role has no addresses, the reset fails and the
+previous history stays intact.
