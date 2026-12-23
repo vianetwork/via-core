@@ -16,7 +16,7 @@ use via_btc_client::{
     client::BitcoinClient,
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
-use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
+use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Connection, ConnectionPool, Indexer, IndexerDal};
 use zksync_config::ViaBtcWatchConfig;
 use zksync_types::via_wallet::SystemWallets;
 
@@ -75,27 +75,30 @@ impl L1Indexer {
     }
 
     // Scanning past a wallet change would authorize the next block with stale wallets.
-    // History follows the tip independently, without the node's lock, reorg checks or height cap.
+    // History follows the tip under its own lock, without the node's reorg checks or height cap.
     // Adapted from main node BtcWatch (stop at the first rotation instead of rescanning).
     // https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/node/via_btc_watch/src/lib.rs#L93-L196
     async fn loop_iteration(
         &mut self,
         storage: &mut Connection<'_, Indexer>,
     ) -> anyhow::Result<()> {
-        let mut transaction = storage.start_transaction().await?;
+        let mut transaction = HISTORY_OWNER.begin(storage).await?;
         let last_processed_bitcoin_block = transaction
             .via_indexer_dal()
             .get_last_processed_l1_block(L1Indexer::module_name())
-            .await? as u32;
+            .await?
+            .context("Missing history checkpoint during scan")?;
 
-        let current_l1_block_number = self.indexer.fetch_block_height().await? as u32;
+        let current_l1_block_number = u32::try_from(self.indexer.fetch_block_height().await?)
+            .context("Invalid Bitcoin tip height")?;
         // Report lag even if a read fails or the reader restarts at the tip.
         METRICS.current_block_number.set(current_l1_block_number as usize);
         METRICS.last_indexed_block_number.set(last_processed_bitcoin_block as usize);
         if current_l1_block_number <= last_processed_bitcoin_block {
             return Ok(());
         }
-        let to_block = current_l1_block_number.min(last_processed_bitcoin_block + L1_BLOCKS_CHUNK);
+        let to_block = current_l1_block_number
+            .min(last_processed_bitcoin_block.saturating_add(L1_BLOCKS_CHUNK));
 
         let rows = transaction
             .via_wallet_dal()

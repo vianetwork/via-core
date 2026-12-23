@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient};
-use via_indexer_dal::{Indexer, IndexerDal};
+use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Indexer, IndexerDal};
 use zksync_config::configs::via_consensus::ViaGenesisConfig;
 use zksync_dal::ConnectionPool;
 use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
@@ -29,36 +29,39 @@ impl ViaIndexerStorageInitializer {
     }
 
     /// Returns the wallets valid after the indexer checkpoint.
-    /// An undated wallet blocks resume and automatic reset. Only `restart_indexing` overrides it.
-    /// Scanning then resumes at the block after the bootstrap block, where bootstrap wallets apply.
+    /// Only an explicit reset may replace existing history.
     pub async fn indexer_wallets(&self) -> anyhow::Result<SystemWallets> {
         let mut storage = self.pool.connection().await?;
-        let mut transaction = storage.start_transaction().await?;
-        // A legacy reader could save a rotation ahead of its checkpoint. Height zero hides that gap.
-        if !self.restart_indexing
-            && transaction.via_wallet_dal().get_system_wallets_raw(0).await?.is_some()
-        {
-            anyhow::bail!(
+        let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
+        if !self.restart_indexing {
+            // A legacy reader could save a rotation ahead of its checkpoint. Height zero hides that gap.
+            anyhow::ensure!(
+                transaction.via_wallet_dal().get_system_wallets_raw(0).await?.is_none(),
                 "Undated wallet in via_wallets. History preserved. Enabling restart_indexing deletes history."
             );
-        }
-        let checkpoint =
-            transaction.via_indexer_dal().get_last_processed_l1_block(self.module).await?;
-
-        if checkpoint != 0 && !self.restart_indexing {
-            let wallets = transaction
-                .via_wallet_dal()
-                .get_system_wallets_raw(checkpoint as i64)
-                .await?
-                .context("Indexer wallets are missing")?;
-            return SystemWallets::try_from(wallets);
+            if let Some(height) =
+                transaction.via_indexer_dal().get_last_processed_l1_block(self.module).await?
+            {
+                let wallets = transaction
+                    .via_wallet_dal()
+                    .get_system_wallets_raw(height.into())
+                    .await?
+                    .context("Indexer wallets are missing")?;
+                return SystemWallets::try_from(wallets);
+            }
         }
 
         let state = self.bootstrap.process_bootstrap_messages().await?;
         let start = state.starting_block_number;
-        transaction.via_transactions_dal().delete_transactions(0).await?;
-        transaction.via_indexer_dal().delete_metadata().await?;
-        transaction.via_wallet_dal().delete_wallets().await?;
+        if self.restart_indexing {
+            tracing::warn!(
+                start,
+                "Explicit history reset requested. Replacing indexed payments and wallets"
+            );
+            transaction.via_indexer_dal().delete_metadata().await?;
+            transaction.via_transactions_dal().delete_transactions(0).await?;
+            transaction.via_wallet_dal().delete_wallets().await?;
+        }
         transaction
             .via_wallet_dal()
             .insert_wallets(&SystemWalletsDetails::try_from(&state)?, start.into())

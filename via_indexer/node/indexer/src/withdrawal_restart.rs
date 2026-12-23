@@ -56,12 +56,12 @@ type OutputRow = (i64, Vec<u8>, i64, String, i64, String, i64, i64);
 
 async fn assert_history(
     storage: &mut Connection<'_, Indexer>,
-    height: u64,
+    height: u32,
     expected: &[OutputRow],
 ) -> anyhow::Result<()> {
     let saved =
         storage.via_indexer_dal().get_last_processed_l1_block(L1Indexer::module_name()).await?;
-    assert_eq!(saved, height);
+    assert_eq!(saved, Some(height));
     let rows: Vec<OutputRow> = sqlx::query_as(
         "SELECT block_number, tx_id, vout, id, l2_tx_log_index, receiver, value, timestamp
          FROM withdrawals ORDER BY block_number, vout",
