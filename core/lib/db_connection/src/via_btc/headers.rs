@@ -8,7 +8,11 @@ macro_rules! bitcoin_header_queries {
         }
 
         impl ViaL1BlockDal<'_, '_> {
-            pub async fn insert_l1_block(&mut self, number: i64, hash: String) -> $crate::error::DalResult<()> {
+            pub async fn insert_l1_block(
+                &mut self,
+                number: i64,
+                hash: String,
+            ) -> $crate::error::DalResult<()> {
                 sqlx::query!(
                     r#"
             INSERT INTO
@@ -28,7 +32,9 @@ macro_rules! bitcoin_header_queries {
                 Ok(())
             }
 
-            pub async fn get_last_l1_block(&mut self) -> $crate::error::DalResult<Option<(i64, String)>> {
+            pub async fn get_last_l1_block(
+                &mut self,
+            ) -> $crate::error::DalResult<Option<(i64, String)>> {
                 let record = sqlx::query!(
                     r#"
             SELECT
@@ -50,31 +56,10 @@ macro_rules! bitcoin_header_queries {
                 Ok(record.map(|r| (r.number, r.hash)))
             }
 
-            pub async fn get_l1_block_hash(&mut self, block_height: i64) -> $crate::error::DalResult<Option<String>> {
-                let record = sqlx::query!(
-                    r#"
-            SELECT
-                hash
-            FROM
-                via_l1_blocks
-            WHERE
-                number = $1
-            ORDER BY
-                number DESC
-            LIMIT
-                1
-            "#,
-                    block_height
-                )
-                .instrument("get_l1_block_hash")
-                .report_latency()
-                .fetch_optional(self.storage)
-                .await?;
-
-                Ok(record.map(|r| r.hash))
-            }
-
-            pub async fn delete_l1_blocks(&mut self, l1_block_number: i64) -> $crate::error::DalResult<()> {
+            pub async fn delete_l1_blocks(
+                &mut self,
+                l1_block_number: i64,
+            ) -> $crate::error::DalResult<()> {
                 sqlx::query!(
                     r#"
             DELETE FROM via_l1_blocks
@@ -91,7 +76,10 @@ macro_rules! bitcoin_header_queries {
                 Ok(())
             }
 
-            pub async fn delete_l1_reorg(&mut self, l1_block_number: i64) -> $crate::error::DalResult<()> {
+            pub async fn delete_l1_reorg(
+                &mut self,
+                l1_block_number: i64,
+            ) -> $crate::error::DalResult<()> {
                 sqlx::query!(
                     r#"
             DELETE FROM via_l1_reorg
@@ -116,7 +104,9 @@ macro_rules! bitcoin_header_queries {
             ) -> anyhow::Result<Option<(u32, Vec<(i64, String)>)>> {
                 use anyhow::Context as _;
 
-                let Some(tip) = self.get_last_l1_block().await? else { return Ok(None) };
+                let Some(tip) = self.get_last_l1_block().await? else {
+                    return Ok(None);
+                };
                 let limit = u32::try_from(tip.0).context("Invalid detector height")?;
                 let count = end.min(limit).saturating_sub(height);
                 let rows = if count == 0 {
@@ -124,7 +114,8 @@ macro_rules! bitcoin_header_queries {
                 } else if limit == height + 1 {
                     vec![tip]
                 } else {
-                    self.list_l1_blocks(i64::from(height) + 1, count.into()).await?
+                    self.list_l1_blocks(i64::from(height) + 1, count.into())
+                        .await?
                 };
                 Ok(Some((limit, rows)))
             }
@@ -183,7 +174,9 @@ macro_rules! bitcoin_header_queries {
                 Ok(())
             }
 
-            pub async fn has_reorg_in_progress(&mut self) -> $crate::error::DalResult<Option<(i64, i64)>> {
+            pub async fn has_reorg_in_progress(
+                &mut self,
+            ) -> $crate::error::DalResult<Option<(i64, i64)>> {
                 let record = sqlx::query!(
                     r#"
             SELECT

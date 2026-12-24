@@ -285,7 +285,7 @@ async fn detector_keeps_a_replaced_successor_even_if_the_tip_returns() -> anyhow
         stop.send(true)?;
         task.await??;
         assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, Some((3, 0)));
-        assert_eq!(db.via_l1_block_dal().get_l1_block_hash(5).await?, None);
+        assert!(db.via_l1_block_dal().list_l1_blocks(5, 1).await?.is_empty());
         assert_eq!(db.via_indexer_dal().watch_checkpoint().await?, saved);
     }
     Ok(())
@@ -477,7 +477,8 @@ async fn external_execution_ahead_of_the_watch_blocks_header_cleanup() -> anyhow
             storage.via_l1_block_dal().has_reorg_in_progress().await?,
             Some((mismatch, expected))
         );
-        assert!(storage.via_l1_block_dal().get_l1_block_hash(mismatch).await?.is_some());
+        let last = storage.via_l1_block_dal().get_last_l1_block().await?;
+        assert_eq!(last.map(|(height, _)| height), Some(mismatch));
         assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?, first);
         let row: (Option<i64>, i32) = sqlx::query_as(
             "SELECT l1_batch_number, l1_block_number FROM transactions WHERE is_priority AND miniblock_number=8"
@@ -941,7 +942,10 @@ async fn initialization_seed_and_configured_restart_wait_for_owner() -> anyhow::
     stop.send(true)?;
     detector.await??;
     let first_hash = fixture.chain.lock().unwrap().base.canonical[&1];
-    assert_eq!(storage.via_l1_block_dal().get_l1_block_hash(1).await?, Some(first_hash.to_string()));
+    assert_eq!(
+        storage.via_l1_block_dal().list_l1_blocks(1, 1).await?,
+        [(1, first_hash.to_string())]
+    );
     let mut reader = fixture.reader_for_role(pool.clone(), false).await?;
     let mut pause = fixture.pause(second);
     let scan_pool = pool.clone();

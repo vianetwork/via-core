@@ -2,8 +2,9 @@ mod headers;
 
 use std::{future::Future, time::Duration};
 
-// Shutdown interrupts retries only.
-// Initial writes must finish once Bitcoin confirms displacement.
+// Callers await the first save without listening for shutdown, and come here only if it fails.
+// Every save here is a retry, so shutdown can drop it while it waits for a connection or lock.
+// `false` means unconfirmed, because PostgreSQL may still apply a commit that was already sent.
 pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
     period: Duration,
     stop: impl Future,
@@ -389,4 +390,29 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok((!rows.is_empty()).then(|| rows.into_iter().map(|row| (row.role, row.address)).collect()))
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_drops_a_waiting_retry_but_keeps_a_finished_save() {
+        let mut attempts = 0;
+        let waiting = retry_marker(Duration::ZERO, ready(()), || {
+            attempts += 1;
+            pending()
+        });
+        let interrupted = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert_eq!(interrupted, Ok(false));
+        assert_eq!(attempts, 1);
+
+        // Without `biased`, a saved marker would be reported as lost about half the time.
+        for _ in 0..32 {
+            let finished = retry_marker(Duration::ZERO, ready(()), || ready(Ok(())));
+            assert!(finished.await);
+        }
+    }
 }

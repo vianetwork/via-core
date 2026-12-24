@@ -115,12 +115,12 @@ async fn empty_detector_waits_for_the_watch_then_checks_only_its_saved_suffix() 
         saved.required = Some(ScanCheckpoint::at(3, fixture.blocks[2]).block);
         storage.via_indexer_dal().init_checkpoint("via_btc_watch", saved).await?;
         iterate(&mut detector, &mut storage).await?;
-        for (height, hash) in (1..=3).zip(fixture.blocks) {
-            assert_eq!(
-                storage.via_l1_block_dal().get_l1_block_hash(height).await?,
-                (height >= i64::from(first)).then(|| hash.to_string())
-            );
-        }
+        let expected: Vec<_> = (1..=3)
+            .zip(fixture.blocks)
+            .filter(|(height, _)| *height >= i64::from(first))
+            .map(|(height, hash)| (height, hash.to_string()))
+            .collect();
+        assert_eq!(storage.via_l1_block_dal().list_l1_blocks(1, 4).await?, expected);
         fixture.assert_hits(0, 1 + usize::from(first == 1));
 
         fixture.requests.lock().unwrap().clear();

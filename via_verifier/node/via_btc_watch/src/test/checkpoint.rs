@@ -642,7 +642,7 @@ async fn recovery_owns_unchanged_height_before_scan_fetches() -> anyhow::Result<
     recovery.await??;
     scan.await??;
     assert_progress(&mut storage, 2, Some((1, 1))).await?;
-    assert_eq!(storage.via_l1_block_dal().get_l1_block_hash(3).await?, None);
+    assert!(storage.via_l1_block_dal().list_l1_blocks(3, 1).await?.is_empty());
     Ok(())
 }
 
