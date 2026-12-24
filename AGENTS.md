@@ -118,6 +118,13 @@ and keep incremental compilation enabled. Run one Cargo command per checkout
 at a time. Broaden validation when shared code, dependency changes, or the
 required checks below need it.
 
+Each [test pool](core/lib/db_connection/src/connection_pool.rs) created from
+`TEST_DATABASE_URL` leaves a copy of the template database on disk. For tests that
+use these pools, start a fresh private PostgreSQL cluster on each local run or
+retry. Keep it across reconnects within the run. Use a locally approved database
+runner if available. Otherwise follow [CI](.github/workflows/tests-via.yml) to
+migrate the service’s template and point `TEST_DATABASE_URL` at it.
+
 Before pushing, run `git diff --check` and relevant existing checks. Format Rust
 as [docs/formatting.md](docs/formatting.md) describes:
 
