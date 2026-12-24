@@ -868,9 +868,14 @@ impl ViaVotesDal<'_, '_> {
             r#"
             SELECT EXISTS (
                 SELECT 1
-                FROM via_votable_transactions
-                WHERE l1_batch_number = $1
-                AND prev_l1_batch_hash = $2
+                FROM via_votable_transactions child
+                JOIN via_votable_transactions parent
+                  ON parent.l1_batch_hash = child.prev_l1_batch_hash
+                 AND parent.l1_batch_number = child.l1_batch_number - 1
+                WHERE child.l1_batch_number = $1
+                  AND child.prev_l1_batch_hash = $2
+                  AND parent.l1_batch_status IS NOT FALSE
+                  AND parent.is_finalized IS NOT FALSE
             )
             "#,
             l1_batch_number,

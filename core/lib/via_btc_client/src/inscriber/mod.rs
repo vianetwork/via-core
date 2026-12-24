@@ -15,7 +15,7 @@ use bitcoin::{
 use bitcoincore_rpc::RawTx;
 use secp256k1::Message;
 use tracing::{debug, info, instrument, warn};
-use zksync_types::{btc_block::ScanCheckpoint, via_btc_sender::ViaBtcInscriptionRequest};
+use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
 
 use crate::{
     client::BitcoinClient,
@@ -184,21 +184,19 @@ impl Inscriber {
         self.publish_inscription(input, inscriber_info).await
     }
 
-    /// Preparation can span a wallet rotation. Check Bitcoin first, then admit the send under
-    /// the reader lock. Once handed off, the commit and reveal are one in-flight operation.
-    pub async fn inscribe_at_checkpoint(
+    /// Preparation may span wallet rotation.
+    /// Release reader ownership before broadcast.
+    pub async fn inscribe_at_checkpoint<Admission: Future<Output = Result<u64>>>(
         &mut self,
         request: &ViaBtcInscriptionRequest,
-        checkpoint: ScanCheckpoint,
-        admit: impl Future<Output = Result<()>>,
+        admit: impl FnOnce(Arc<dyn BitcoinOps>) -> Admission,
     ) -> Result<(InscriberInfo, i64)> {
         let bytes =
             request.inscription_message.as_deref().context("Missing inscription payload")?;
         let input = bincode::deserialize(bytes).context("Invalid inscription payload")?;
         let prepared =
             self.prepare_inscribe(&input, None).await.context("Preparing inscription")?;
-        let tip = i64::try_from(self.client.verified_tip(checkpoint).await?)?;
-        admit.await?;
+        let tip = i64::try_from(admit(self.client.clone()).await?)?;
         let info = self.publish_inscription(input, prepared).await?;
         Ok((info, tip))
     }

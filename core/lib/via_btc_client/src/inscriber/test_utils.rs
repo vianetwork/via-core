@@ -100,8 +100,12 @@ impl BitcoinOps for MockBitcoinOps {
 
     async fn verified_tip(
         &self,
-        _checkpoint: zksync_types::btc_block::ScanCheckpoint,
+        checkpoint: zksync_types::btc_block::ScanCheckpoint,
     ) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.config.block_height >= u64::from(checkpoint.through().height),
+            "Bitcoin tip below saved checkpoint"
+        );
         Ok(self.config.block_height)
     }
 

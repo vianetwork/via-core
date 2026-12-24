@@ -169,9 +169,11 @@ impl ViaBtcInscriptionManager {
         let latency = METRICS.broadcast_time.start();
         let result = self
             .inscriber
-            .inscribe_at_checkpoint(tx, saved, indexer.admit_inscription(saved, &wallets))
+            .inscribe_at_checkpoint(tx, |client| async move {
+                indexer.admit_inscription(saved, &wallets, client.verified_tip(saved)).await
+            })
             .await;
-        let (inscribe_info, sent_at_block) = match indexer.retain_displacement(result).await {
+        let (inscribe_info, sent_at_block) = match result {
             Ok(inscription) => inscription,
             Err(error) => {
                 METRICS.l1_transient_errors.inc();

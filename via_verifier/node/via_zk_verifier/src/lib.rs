@@ -89,13 +89,7 @@ impl ViaVerifier {
                 _ = stop_receiver.changed() => break,
                 storage = pool.connection_tagged("via_zk_verifier") => storage?,
             };
-            // Cancellation before commit rolls back verdict transaction.
-            // Commit already in flight may finish, and next start reads its durable result.
-            let result = tokio::select! {
-                biased;
-                _ = stop_receiver.changed() => break,
-                result = self.loop_iteration(&mut storage) => result,
-            };
+            let result = self.iterate(&mut storage, stop_receiver.changed()).await;
             match result {
                 Ok(()) => {}
                 Err(err) => {
@@ -117,19 +111,40 @@ impl ViaVerifier {
         &mut self,
         storage: &mut Connection<'_, Verifier>,
     ) -> anyhow::Result<()> {
-        report_watermarks(storage).await?;
+        self.iterate(storage, std::future::pending::<()>()).await
+    }
 
-        let Some(checkpoint) = self.state.synchronized_checkpoint(storage).await? else {
+    async fn iterate(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        stop: impl std::future::Future,
+    ) -> anyhow::Result<()> {
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = report_watermarks(storage) => result?,
+        };
+
+        let Some(checkpoint) = self.state.synchronized_checkpoint_until(storage, &mut stop).await?
+        else {
             return Ok(());
         };
-        let wallets = storage.via_indexer_dal().wallets_at(checkpoint.block.height).await?;
-        wallets.is_valid_verifier_address(self.config.wallet_address()?)?;
-
-        if let Some((l1_batch_number, mut raw_tx_id)) = storage
-            .via_votes_dal()
-            .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
-            .await?
-        {
+        let pending = async {
+            let wallets = storage.via_indexer_dal().wallets_at(checkpoint.block.height).await?;
+            wallets.is_valid_verifier_address(self.config.wallet_address()?)?;
+            let batch = storage
+                .via_votes_dal()
+                .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
+                .await?;
+            Ok::<_, anyhow::Error>((wallets, batch))
+        };
+        let (wallets, batch) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = pending => result?,
+        };
+        if let Some((l1_batch_number, mut raw_tx_id)) = batch {
             // A signer can belong to both sets. Its membership alone cannot validate a cached tally.
             anyhow::ensure!(
                 self.indexer.get_state().verifiers == wallets.verifiers,
@@ -139,94 +154,21 @@ impl ViaVerifier {
             let db_raw_tx_id = H256::from_slice(&raw_tx_id);
             tracing::info!("New non executed l1_batch {l1_batch_number}, ready to be processed");
 
-            raw_tx_id.reverse();
-            let proof_txid = bytes_to_txid(&raw_tx_id).with_context(|| "Failed to parse tx_id")?;
-            tracing::info!("trying to get proof_txid: {}", proof_txid);
-            let proof_msgs = self.indexer.parse_transaction(&proof_txid).await?;
-            let proof_da = match proof_msgs.as_slice() {
-                [FullInscriptionMessage::ProofDAReference(a)] => a,
-                other => return Err(unexpected_msgs(l1_batch_number, "ProofDAReference", other)),
+            let work = async {
+                let proof = self.check_proof(storage, l1_batch_number, &mut raw_tx_id).await?;
+                let owner = BTC_WATCH_OWNER.begin(storage).await?;
+                Ok::<_, anyhow::Error>((proof, owner))
+            };
+            let ((approval, pubdata, upgrade_tx_hash_opt), mut owner) = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(()),
+                result = work => result?,
             };
 
-            let (proof_blob, batch_tx_id) = self
-                .process_proof_da_reference(proof_da)
-                .await
-                .map_err(|err| {
-                    no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err)
-                })?;
-
-            let batch_msgs = self.indexer.parse_transaction(&batch_tx_id).await?;
-            let batch_da = match batch_msgs.as_slice() {
-                [FullInscriptionMessage::L1BatchDAReference(a)] => a,
-                other => {
-                    return Err(unexpected_msgs(
-                        l1_batch_number,
-                        "L1BatchDAReference",
-                        other,
-                    ))
-                }
-            };
-
-            tracing::info!(
-                "Fetch l1 batch pubdata for blob id  {}",
-                batch_da.input.blob_id
-            );
-
-            let (batch_blob, _) =
-                self.process_batch_da_reference(batch_da)
-                    .await
-                    .map_err(|err| {
-                        no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err)
-                    })?;
-            let mut pubdata =
-                Pubdata::decode_pubdata(batch_blob.data.clone().to_vec()).map_err(|err| {
-                    no_verdict(NoVerdictReason::MalformedPackage, l1_batch_number, err)
-                })?;
-
-            let upgrade_tx_hash_opt = self.verify_upgrade_tx_hash(storage, &pubdata).await?;
-
-            let mut protocol_version = storage
-                .via_protocol_versions_dal()
-                .latest_protocol_semantic_version()
-                .await
-                .context("Failed to load the latest protocol semantic version")?
-                .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
-
-            if upgrade_tx_hash_opt.is_some() {
-                // Discard the first log since it related to protocol upgrade.
-                pubdata.user_logs.remove(0);
-
-                protocol_version = storage
-                    .via_protocol_versions_dal()
-                    .latest_semantic_version()
-                    .await
-                    .context("Failed to load the latest protocol semantic version")?
-                    .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
-
-                // Check if the new protocol version is supported by the verifier node.
-                check_if_supported_sequencer_version(protocol_version)?;
-            }
-
-            let allowed_versions = storage
-                .via_protocol_versions_dal()
-                .semantic_versions_of_minor(protocol_version.minor)
-                .await?;
-            let approval = verify_batch_proof(
-                &*self.blob_store,
-                self.config.proof_verification_dev_mode,
-                &batch_da.input,
-                &allowed_versions,
-                protocol_version.minor,
-                &proof_blob.data,
-            )
-            .await?;
-            tracing::info!("Proof check for l1 batch {l1_batch_number}: {approval:?}");
-
-            // The proof may finish after another scan or a replacement of the same height.
-            let mut owner = BTC_WATCH_OWNER.begin(storage).await?;
-            let checked = self.state.synchronized_checkpoint(&mut owner).await;
+            // Bitcoin may replace blocks at unchanged heights during proof verification.
+            let checked = self.state.synchronized_checkpoint_until(&mut owner, &mut stop).await;
             if !matches!(&checked, Ok(Some(current)) if *current == checkpoint) {
-                // No verdict was written. Preserve any recovery marker from the check.
+                // Discarding this verdict must preserve any recovery marker from this check.
                 owner.commit().await?;
                 checked?;
                 tracing::info!(
@@ -234,7 +176,7 @@ impl ViaVerifier {
                 );
                 return Ok(());
             }
-            let committed = record_approval(
+            let write = record_approval(
                 &mut owner,
                 l1_batch_number,
                 db_raw_tx_id,
@@ -242,8 +184,12 @@ impl ViaVerifier {
                 &pubdata,
                 upgrade_tx_hash_opt,
                 wallets.verifiers.len(),
-            )
-            .await?;
+            );
+            let committed = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(()),
+                result = write => result?,
+            };
             owner.commit().await?;
             if committed {
                 if approval == Approval::DevAccepted {
@@ -255,6 +201,82 @@ impl ViaVerifier {
         }
 
         Ok(())
+    }
+
+    async fn check_proof(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        l1_batch_number: i64,
+        raw_tx_id: &mut [u8],
+    ) -> anyhow::Result<(Approval, Pubdata, Option<H256>)> {
+        raw_tx_id.reverse();
+        let proof_txid = bytes_to_txid(raw_tx_id).with_context(|| "Failed to parse tx_id")?;
+        tracing::info!("trying to get proof_txid: {}", proof_txid);
+        let proof_msgs = self.indexer.parse_transaction(&proof_txid).await?;
+        let proof_da = match proof_msgs.as_slice() {
+            [FullInscriptionMessage::ProofDAReference(a)] => a,
+            other => return Err(unexpected_msgs(l1_batch_number, "ProofDAReference", other)),
+        };
+
+        let (proof_blob, batch_tx_id) = self
+            .process_proof_da_reference(proof_da)
+            .await
+            .map_err(|err| no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err))?;
+
+        let batch_msgs = self.indexer.parse_transaction(&batch_tx_id).await?;
+        let batch_da = match batch_msgs.as_slice() {
+            [FullInscriptionMessage::L1BatchDAReference(a)] => a,
+            other => return Err(unexpected_msgs(l1_batch_number, "L1BatchDAReference", other)),
+        };
+
+        tracing::info!("Fetch l1 batch pubdata for blob id  {}", batch_da.input.blob_id);
+
+        let (batch_blob, _) = self
+            .process_batch_da_reference(batch_da)
+            .await
+            .map_err(|err| no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err))?;
+        let mut pubdata = Pubdata::decode_pubdata(batch_blob.data.clone().to_vec())
+            .map_err(|err| no_verdict(NoVerdictReason::MalformedPackage, l1_batch_number, err))?;
+
+        let upgrade_tx_hash_opt = self.verify_upgrade_tx_hash(storage, &pubdata).await?;
+
+        let mut protocol_version = storage
+            .via_protocol_versions_dal()
+            .latest_protocol_semantic_version()
+            .await
+            .context("Failed to load the latest protocol semantic version")?
+            .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
+
+        if upgrade_tx_hash_opt.is_some() {
+            // Exclude first log from deposit counts because it records protocol upgrade.
+            pubdata.user_logs.remove(0);
+
+            protocol_version = storage
+                .via_protocol_versions_dal()
+                .latest_semantic_version()
+                .await
+                .context("Failed to load the latest protocol semantic version")?
+                .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
+
+            // Check verifier support before recording this protocol upgrade as executed.
+            check_if_supported_sequencer_version(protocol_version)?;
+        }
+
+        let allowed_versions = storage
+            .via_protocol_versions_dal()
+            .semantic_versions_of_minor(protocol_version.minor)
+            .await?;
+        let approval = verify_batch_proof(
+            &*self.blob_store,
+            self.config.proof_verification_dev_mode,
+            &batch_da.input,
+            &allowed_versions,
+            protocol_version.minor,
+            &proof_blob.data,
+        )
+        .await?;
+        tracing::info!("Proof check for l1 batch {l1_batch_number}: {approval:?}");
+        Ok((approval, pubdata, upgrade_tx_hash_opt))
     }
 
     /// Check whether the first user_log corresponds to an upgrade transaction.

@@ -16,13 +16,11 @@
 
 use std::str::FromStr;
 
-/// Result of comparing local `via_l1_blocks` rows against canonical Bitcoin blocks by height.
+/// Compare local `via_l1_blocks` rows with canonical Bitcoin blocks by height.
 ///
-/// [`Self::SparseAt`] is different from [`Self::ReorgAt`]:
-///
-/// This is not a reorg. It simply means the comparison could not be completed
-/// because canonical data was missing. Do not demote or move the `via_btc_watch`
-/// cursor, and do not trigger any reorg handling.
+/// Missing canonical data or unreadable hashes yield [`Self::SparseAt`].
+/// Only [`Self::ReorgAt`] proves divergence.
+/// Incomplete comparisons must never rewind `via_btc_watch` or trigger recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReorgScan {
     /// All stored heights matched.
@@ -31,7 +29,7 @@ pub enum ReorgScan {
     /// First (lowest) height where the DB hash diverges from the canonical hash.
     ReorgAt(i64),
 
-    /// Canonical data is missing for a DB-known height.
+    /// Canonical data missing for DB-known height or stored hash unreadable.
     SparseAt(i64),
 }
 
@@ -43,7 +41,10 @@ pub fn scan_for_reorg<H: FromStr + Eq>(stored: &[(i64, String)], active: &[(i64,
     for (height, hash) in stored {
         match blocks.find(|(h, _)| h >= height) {
             Some((h, expected)) if h == height => {
-                if hash.parse::<H>().ok().as_ref() != Some(expected) {
+                let Ok(stored) = hash.parse::<H>() else {
+                    return ReorgScan::SparseAt(*height);
+                };
+                if &stored != expected {
                     return ReorgScan::ReorgAt(*height);
                 }
             }

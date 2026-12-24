@@ -184,7 +184,9 @@ impl VerifierBtcWatch {
         }
 
         let end = start.end_height(self.config.block_confirmations, L1_BLOCKS_CHUNK);
-        let Some((limit, rows)) = tx.via_l1_block_dal().scan_headers(height, end).await? else {
+        let hint_end = if end < saved.through().height { height } else { end };
+        let Some((limit, rows)) = tx.via_l1_block_dal().scan_headers(height, hint_end).await?
+        else {
             return tx.commit().await.map_err(Into::into);
         };
         let tip = limit.min(start.tip);
@@ -208,14 +210,14 @@ impl VerifierBtcWatch {
             let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
             if end <= height {
                 if confirmed > 0 {
-                    self.indexer.client().confirm_progress(Some(saved), saved).await?;
+                    self.indexer.client().confirm_progress(Some(saved), saved, tip.into()).await?;
                 }
                 tx.commit().await?;
                 return Ok((None, confirmed));
             }
 
             self.indexer.update_system_wallets(wallets);
-            let scan = self.indexer.scan(start, end).await?;
+            let mut scan = self.indexer.scan(start, end).await?;
             message_processors::process_upgrades(&mut tx, &scan.messages, self.indexer.client())
                 .await?;
             let deposits = message_processors::store_deposits(&mut tx, &scan.messages).await?;
@@ -227,10 +229,8 @@ impl VerifierBtcWatch {
             .await
             {
                 Ok(()) => {
-                    message_processors::observe_withdrawals(&mut tx, &scan.messages).await?;
-                    tx.via_indexer_dal()
-                        .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
-                        .await?;
+                    let messages = std::mem::take(&mut scan.messages);
+                    message_processors::observe_withdrawals(&mut tx, messages).await?;
                     None
                 }
                 Err(MessageProcessorError::ProofContinuityGap(gap)) => Some(gap),
@@ -238,13 +238,25 @@ impl VerifierBtcWatch {
             };
 
             // A proof on a discarded fork must not pause the verifier until restart.
-            self.indexer.client().confirm_progress(Some(saved), scan.checkpoint).await?;
+            tx.via_indexer_dal()
+                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
+                .await?;
+            let mut minimum_tip =
+                u64::from(scan.checkpoint.block.height) + self.config.block_confirmations;
+            // Fulfillment records its accepted tip independently of scan depth.
+            if confirmed > 0 {
+                minimum_tip = minimum_tip.max(tip.into());
+            }
+            self.indexer
+                .client()
+                .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
+                .await?;
             if let Some(gap) = gap {
-                METRICS.proof_continuity_blocked.set(1);
-                self.proof_gap = Some(gap.clone());
                 tx.rollback()
                     .await
                     .with_context(|| format!("Rolling back scan blocked by {gap}"))?;
+                METRICS.proof_continuity_blocked.set(1);
+                self.proof_gap = Some(gap.clone());
                 return Err(MessageProcessorError::ProofContinuityGap(gap));
             }
             tx.commit().await?;

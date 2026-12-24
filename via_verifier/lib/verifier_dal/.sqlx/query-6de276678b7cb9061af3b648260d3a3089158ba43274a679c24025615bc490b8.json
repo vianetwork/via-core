@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (\n                SELECT 1\n                FROM via_votable_transactions child\n                JOIN via_votable_transactions parent\n                  ON parent.l1_batch_hash = child.prev_l1_batch_hash\n                 AND parent.l1_batch_number = child.l1_batch_number - 1\n                WHERE child.l1_batch_number = $1\n                  AND child.prev_l1_batch_hash = $2\n                  AND parent.l1_batch_status IS NOT FALSE\n                  AND parent.is_finalized IS NOT FALSE\n            )\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6de276678b7cb9061af3b648260d3a3089158ba43274a679c24025615bc490b8"
+}

@@ -92,9 +92,10 @@ impl BtcWatch {
         if end <= height {
             return tx.commit().await.map_err(Into::into);
         }
+        let hint_end = if end < saved.through().height { height } else { end };
         let Some((limit, rows)) = tx
             .via_l1_block_dal()
-            .scan_headers(height, end)
+            .scan_headers(height, hint_end)
             .await?
             .filter(|(limit, _)| *limit > height)
         else {
@@ -121,7 +122,12 @@ impl BtcWatch {
             tx.via_indexer_dal()
                 .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
                 .await?;
-            self.indexer.client().confirm_progress(Some(saved), scan.checkpoint).await?;
+            let minimum_tip =
+                u64::from(scan.checkpoint.block.height) + self.btc_watch_config.block_confirmations;
+            self.indexer
+                .client()
+                .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
+                .await?;
             tx.commit().await?;
             Ok((scan, deposits))
         }

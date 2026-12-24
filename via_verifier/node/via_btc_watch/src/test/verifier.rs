@@ -118,19 +118,33 @@ async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Resu
 #[tokio::test]
 async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sibling(
 ) -> anyhow::Result<()> {
-    let (fixture, mut storage) = proof_store().await?;
-    proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1), (3, 3, 2)], false).await?;
-    verify_chain(&mut storage, 3).await?;
-    for accepted in [true, true, false] {
-        vote(&mut storage, accepted).await?;
+    let original = [(1, 1, 0), (2, 2, 1), (3, 3, 2), (4, 4, 3)];
+    for count in [3, 4] {
+        let (fixture, mut storage) = proof_store().await?;
+        proofs(&fixture, &mut storage, &original[..count], false).await?;
+        verify_chain(&mut storage, count as u32).await?;
+        for accepted in [true, true, false] {
+            vote(&mut storage, accepted).await?;
+        }
+        let error = proofs(&fixture, &mut storage, &[(4, 24, 3)], false).await.unwrap_err();
+        let MessageProcessorError::ProofContinuityGap(gap) = error else {
+            panic!("Expected a missing canonical parent, got {error}");
+        };
+        assert_eq!((gap.expected_batch, gap.observed_batch), (3, 4));
+        assert_eq!(gap.observed_parent, H256::repeat_byte(3));
+        verify_chain(&mut storage, 2).await?;
+        proofs(&fixture, &mut storage, &[(3, 13, 2), (4, 14, 13), (5, 15, 14)], false).await?;
+        verify_chain(&mut storage, 5).await?;
+
+        let result = proofs(&fixture, &mut storage, &[(4, 24, 3)], false).await;
+        assert!(matches!(
+            result,
+            Err(MessageProcessorError::ProofContinuityGap(gap))
+                if (gap.expected_batch, gap.observed_batch) == (6, 4)
+        ));
+        verify_chain(&mut storage, 5).await?;
+        proofs(&fixture, &mut storage, &[(4, 24, 13)], false).await?;
+        verify_chain(&mut storage, 4).await?;
     }
-    let error = proofs(&fixture, &mut storage, &[(4, 4, 3)], false).await.unwrap_err();
-    let MessageProcessorError::ProofContinuityGap(gap) = error else {
-        panic!("Expected a missing canonical parent, got {error}");
-    };
-    assert_eq!((gap.expected_batch, gap.observed_batch), (3, 4));
-    assert_eq!(gap.observed_parent, H256::repeat_byte(3));
-    verify_chain(&mut storage, 2).await?;
-    proofs(&fixture, &mut storage, &[(3, 13, 2), (4, 14, 13)], false).await?;
-    verify_chain(&mut storage, 4).await
+    Ok(())
 }

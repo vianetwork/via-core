@@ -96,6 +96,43 @@ async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_r
 }
 
 #[tokio::test]
+async fn later_detector_rows_must_match_an_existing_proposal_path() -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::new()?;
+    let wallets = &fixture.wallets;
+    let (proposal, approval) = fixture.chain.lock().unwrap().bridge_update(
+        &wallets.governance,
+        &via_test_utils::utils::test_wallets().bridge,
+        &wallets.verifiers,
+    );
+    fixture.chain.lock().unwrap().block(2, 0, vec![approval]);
+    let (pool, mut storage) = fixture.seeded_store(1).await?;
+    let (approved, stale) = {
+        let mut chain = fixture.chain.lock().unwrap();
+        let (nearer, again) =
+            chain.bridge_update(&wallets.governance, &wallets.bridge, &wallets.verifiers);
+        let approved = chain.block(3, 0, vec![again]);
+        let stale = chain.block(4, 1, vec![]);
+        chain.block(4, 0, vec![nearer]);
+        chain.block(5, 0, vec![proposal]);
+        (approved, stale)
+    };
+    let mut watcher = fixture.watcher(pool.clone())?;
+    watcher.loop_iteration(&mut storage).await?;
+    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+    assert_eq!((saved.block.height, saved.through().height), (2, 5));
+    storage.via_l1_block_dal().insert_l1_block(3, approved.to_string()).await?;
+    storage.via_l1_block_dal().insert_l1_block(4, stale.to_string()).await?;
+    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.to_string().contains("disagree at block 4"), "{error:#}");
+    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?, saved);
+    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    storage.via_l1_block_dal().delete_l1_blocks(3).await?;
+    fixture.sync_headers(&mut storage).await?;
+    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
+    assert_progress(&mut storage, 3, None).await
+}
+
+#[tokio::test]
 async fn stale_headers_below_a_missing_proposal_row_roll_back_the_verifier_wallets(
 ) -> anyhow::Result<()> {
     let fixture = BitcoinFixture::new()?;
@@ -333,6 +370,22 @@ async fn recovery_above_lagging_cursor_imports_the_previously_skipped_proof() ->
         Some((266, H256::from_low_u64_be(266).as_bytes().to_vec()))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_proof_gap_on_a_branch_the_detector_rejected_does_not_pause_retries() -> anyhow::Result<()>
+{
+    let fixture = BitcoinFixture::new()?;
+    let original = fixture.add_block(2, Some((1, H256::repeat_byte(1), H256::zero())));
+    let (pool, mut storage) = fixture.seeded_store(1).await?;
+    let mut watcher = fixture.watcher(pool)?;
+    fixture.add_block(2, Some((3, H256::repeat_byte(3), H256::repeat_byte(2))));
+    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(watcher.proof_gap.is_none(), "{error:#}");
+    assert_progress(&mut storage, 1, None).await?;
+    fixture.chain.lock().unwrap().canonical.insert(2, original);
+    watcher.loop_iteration(&mut storage).await?;
+    assert_progress(&mut storage, 2, Some((1, 1))).await
 }
 
 #[tokio::test]

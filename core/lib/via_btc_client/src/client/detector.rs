@@ -141,7 +141,10 @@ impl DetectorWindow {
                 let fork = match scan_for_reorg(stored, &current) {
                     ReorgScan::ReorgAt(h) => Some(h),
                     ReorgScan::SparseAt(h) => {
-                        anyhow::bail!("Incomplete Bitcoin comparison at {h} in {first}..={last}")
+                        if let Some(block) = check.displaced() {
+                            return Err(block.replaced());
+                        }
+                        anyhow::bail!("Incomplete Bitcoin comparison at {h} in {first}..={last}. Check stored hash.")
                     }
                     ReorgScan::NoReorg => None,
                 };

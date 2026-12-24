@@ -144,7 +144,7 @@ impl ViaMainNodeReorgDetector {
             .await?
             .context("Bitcoin recovery stopped. Missing reader checkpoint.")?;
         saved.ensure_unaffected(first_removed_height)?;
-        if let Err(err) = self.btc_client.confirm_progress(Some(saved), saved).await {
+        if let Err(err) = self.btc_client.confirm_progress(Some(saved), saved, 0).await {
             return Self::fail_iteration(transaction, err).await;
         }
         let canonical_boundary = first_removed_height - 1;

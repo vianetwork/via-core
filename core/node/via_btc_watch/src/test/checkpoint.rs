@@ -564,6 +564,45 @@ async fn reapproval_restores_both_wallet_roles_under_the_new_approval() -> anyho
     Ok(())
 }
 
+async fn assert_uncredited_retry(
+    db: &mut Connection<'_, Core>,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    assert!(!error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
+    assert_eq!(db.via_indexer_dal().watch_checkpoint().await?.block.height, 1);
+    assert!(db.via_l1_block_dal().has_reorg_in_progress().await?.is_none());
+    let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transactions WHERE is_priority")
+        .fetch_one(db.conn())
+        .await?;
+    assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_confirmation_depth_rolls_back_the_payment_until_catch_up() -> anyhow::Result<()> {
+    for main in [true, false] {
+        let fixture = BitcoinFixture::empty_blocks(1)?;
+        let payment = fixture.deposit();
+        let paid = fixture.block(2, 0, vec![payment.clone()]);
+        let tip = fixture.block(3, 0, vec![]);
+        let (_, mut db, mut reader) = fixture.seeded_reader(main).await?;
+        reader.btc_watch_config.block_confirmations = 1;
+        let mut pause = fixture.pause(paid);
+        let (scan, shortened) = tokio::join!(reader.loop_iteration(&mut db), async {
+            (&mut pause.entered).await?;
+            fixture.chain.lock().unwrap().base.canonical.remove(&3);
+            drop(pause);
+            Ok::<_, anyhow::Error>(())
+        });
+        shortened?;
+        assert_uncredited_retry(&mut db, scan.unwrap_err()).await?;
+        fixture.chain.lock().unwrap().base.canonical.insert(3, tip);
+        reader.loop_iteration(&mut db).await?;
+        assert_deposit(&mut db, payment.compute_txid(), 2).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn stale_detector_rows_cannot_become_a_saved_proposal_dependency() -> anyhow::Result<()> {
     for (late, sparse, stale) in
@@ -593,15 +632,7 @@ async fn stale_detector_rows_cannot_become_a_saved_proposal_dependency() -> anyh
         }
         let result = reader.loop_iteration(&mut db).await;
         if stale {
-            let error = result.unwrap_err();
-            assert!(!error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
-            assert_eq!(db.via_indexer_dal().watch_checkpoint().await?.block.height, 1);
-            assert!(db.via_l1_block_dal().has_reorg_in_progress().await?.is_none());
-            let count =
-                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transactions WHERE is_priority")
-                    .fetch_one(db.conn())
-                    .await?;
-            assert_eq!(count, 0);
+            assert_uncredited_retry(&mut db, result.unwrap_err()).await?;
             // Only unread headers belong to the old branch. Recovery can discard them and retry.
             fixture
                 .detect_until(

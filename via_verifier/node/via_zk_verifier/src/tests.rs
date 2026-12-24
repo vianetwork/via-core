@@ -3,7 +3,7 @@
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -420,6 +420,16 @@ struct LifecycleFixture {
     endpoint: String,
 }
 
+impl LifecycleFixture {
+    fn replace_saved_block(&self, during_verification: bool) {
+        if during_verification {
+            self.replace_on_lookup.store(true, Ordering::SeqCst);
+        } else {
+            self.chain.lock().unwrap().block(1, 1, vec![]);
+        }
+    }
+}
+
 async fn lifecycle_fixture(dev_mode: bool, mismatch: bool) -> LifecycleFixture {
     lifecycle_fixture_with_genesis(dev_mode, mismatch, bitcoin::Network::Regtest).await
 }
@@ -608,11 +618,7 @@ async fn the_same_height_on_a_different_branch_cannot_authorize_a_vote() {
         let mut fixture = lifecycle_fixture(true, false).await;
         let mut db = fixture.verifier.pool.connection().await.unwrap();
         let saved = db.via_indexer_dal().watch_checkpoint().await.unwrap().block;
-        if during_verification {
-            fixture.replace_on_lookup.store(true, Ordering::SeqCst);
-        } else {
-            fixture.chain.lock().unwrap().block(1, 1, vec![]);
-        }
+        fixture.replace_saved_block(during_verification);
         let before = durable_effects(&mut db).await;
         let error = fixture.verifier.loop_iteration(&mut db).await.unwrap_err();
         assert!(error.to_string().contains("replaced"), "{error:#}");
@@ -814,6 +820,58 @@ fn start_verifier(
     (stop, verifier.run(receiver))
 }
 
+async fn run_until_waiting(
+    run: impl Future<Output = anyhow::Result<()>>,
+    entered: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        result = run => panic!("verifier exited before reaching test barrier: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified()) => {
+            result.expect("verifier failed to reach test barrier");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_releases_reader_ownership_while_bitcoin_is_still_checking() {
+    for delayed in [1, 2] {
+        let mut fixture = lifecycle_fixture(true, false).await;
+        let mut observer = fixture.verifier.pool.connection().await.unwrap();
+        let before = durable_effects(&mut observer).await;
+        let chain = fixture.chain.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let waiting = entered.clone();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let calls = AtomicUsize::new(0);
+        let server = BitcoinRpcServer::new(None, true, move |_, request| {
+            if request["method"] == "getblockheader"
+                && calls.fetch_add(1, Ordering::SeqCst) + 1 == delayed
+            {
+                waiting.notify_one();
+                let _ = blocked.lock().unwrap().recv_timeout(std::time::Duration::from_secs(8));
+            }
+            chain.lock().unwrap().answer(&request)
+        })
+        .unwrap();
+        fixture.verifier.state =
+            ViaState::new(regtest_client(&server.url("")), ViaBtcWatchConfig::for_tests());
+        let (stop, run) = start_verifier(fixture.verifier);
+        tokio::pin!(run);
+        run_until_waiting(&mut run, &entered).await;
+        stop.send(true).unwrap();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            run.await.unwrap();
+            BTC_WATCH_OWNER.begin(&mut observer).await.unwrap().commit().await.unwrap();
+        })
+        .await;
+        drop(release);
+        assert!(done.is_ok(), "shutdown waited for header {delayed}");
+        assert_eq!(durable_effects(&mut observer).await, before);
+        assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), None);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_interrupts_a_yielding_proof_fetch_without_a_verdict() {
     let mut fixture = lifecycle_fixture(false, false).await;
@@ -823,14 +881,7 @@ async fn stop_interrupts_a_yielding_proof_fetch_without_a_verdict() {
     fixture.verifier.blob_store = Arc::new(TestProofStore::Waiting(entered.clone()));
     let (stop, run) = start_verifier(fixture.verifier);
     tokio::pin!(run);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::select! {
-            result = &mut run => panic!("verifier exited before proof fetch: {result:?}"),
-            _ = entered.notified() => {}
-        }
-    })
-    .await
-    .unwrap();
+    run_until_waiting(&mut run, &entered).await;
     assert_eq!(report_watermarks(&mut observer).await.unwrap(), (10, 8));
     stop.send(true).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), &mut run).await.unwrap().unwrap();
@@ -868,37 +919,82 @@ async fn stop_interrupts_connection_acquisition() {
     drop(fixture.rpc);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_during_a_post_marker_database_wait_rolls_back_all_effects() {
-    let fixture = lifecycle_fixture(true, false).await;
-    let pool = fixture.verifier.pool.clone();
-    let mut observer = pool.connection().await.unwrap();
-    let mut blocker = pool.connection().await.unwrap();
+async fn stop_on_blocked_query(
+    verifier: ViaVerifier,
+    observer: &mut Connection<'_, Verifier>,
+    blocker: &mut Connection<'_, Verifier>,
+    pattern: &str,
+) -> impl Future<Output = anyhow::Result<()>> {
     let blocker_pid: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(blocker.conn()).await.unwrap();
-    let before = durable_effects(&mut observer).await;
-    let mut lock = blocker.start_transaction().await.unwrap();
-    sqlx::query("SELECT canonical_tx_hash FROM via_transactions FOR UPDATE")
-        .fetch_all(lock.conn())
-        .await
-        .unwrap();
-    let (stop, run) = start_verifier(fixture.verifier);
-    tokio::pin!(run);
+    let (stop, run) = start_verifier(verifier);
+    let mut run = Box::pin(run);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             tokio::select! {
-                result = &mut run => panic!("verifier exited before its deposit write: {result:?}"),
+                result = &mut run => panic!("verifier exited before {pattern}: {result:?}"),
                 waiting = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
-                     AND $1 = ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE%via_transactions%')"
-                ).bind(blocker_pid).fetch_one(observer.conn()) => {
+                     AND $1 = ANY(pg_blocking_pids(pid)) AND query ILIKE $2)"
+                ).bind(blocker_pid).bind(pattern).fetch_one(observer.conn()) => {
                     if waiting.unwrap() { break; }
                 }
             }
         }
     }).await.unwrap();
     stop.send(true).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), &mut run).await.unwrap().unwrap();
+    run
+}
+
+#[tokio::test]
+async fn shutdown_preserves_a_replacement_seen_before_or_after_proof_verification() {
+    for during_verification in [false, true] {
+        let fixture = lifecycle_fixture(true, false).await;
+        let mut observer = fixture.verifier.pool.connection().await.unwrap();
+        let mut blocker = fixture.verifier.pool.connection().await.unwrap();
+        let before = durable_effects(&mut observer).await;
+        let saved = observer.via_indexer_dal().watch_checkpoint().await.unwrap().block;
+        fixture.replace_saved_block(during_verification);
+        let mut lock = blocker.start_transaction().await.unwrap();
+        lock.via_indexer_dal().lock_withdrawal_invalidation().await.unwrap();
+        let run = stop_on_blocked_query(
+            fixture.verifier,
+            &mut observer,
+            &mut lock,
+            "%pg_advisory_xact_lock%",
+        )
+        .await;
+        fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
+        lock.commit().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), run).await.unwrap().unwrap();
+        let marker = observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap();
+        assert_eq!(marker, Some((1, 0)), "during verification: {during_verification}");
+        let restarted = ViaState::new(fixture.client, ViaBtcWatchConfig::for_tests());
+        assert!(restarted.synchronized_checkpoint(&mut observer).await.unwrap().is_none());
+        assert_eq!(durable_effects(&mut observer).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_a_post_marker_database_wait_rolls_back_all_effects() {
+    let fixture = lifecycle_fixture(true, false).await;
+    let pool = fixture.verifier.pool.clone();
+    let mut observer = pool.connection().await.unwrap();
+    let mut blocker = pool.connection().await.unwrap();
+    let before = durable_effects(&mut observer).await;
+    let mut lock = blocker.start_transaction().await.unwrap();
+    sqlx::query("SELECT canonical_tx_hash FROM via_transactions FOR UPDATE")
+        .fetch_all(lock.conn())
+        .await
+        .unwrap();
+    let run = stop_on_blocked_query(
+        fixture.verifier,
+        &mut observer,
+        &mut lock,
+        "%UPDATE%via_transactions%",
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), run).await.unwrap().unwrap();
     lock.commit().await.unwrap();
     // Wait for cancelled write and queued rollback to release their row lock.
     tokio::time::timeout(

@@ -180,6 +180,10 @@ impl BitcoinClient {
         } else if saved.required.is_some() {
             branch.path = Some(Arc::new(SavedPath { end, descending: Vec::new() }));
             self.walk(&mut branch, end, block.height).await?;
+            // Ancestors more than one height below cannot confirm which branch grew.
+            if end.height.saturating_sub(block.height) > 2 {
+                self.header(&mut branch, end.hash, Some(end.height)).await?;
+            }
             // Retain at most 32 KiB of hashes per client. Longer paths remain valid for this scan.
             if let Some(path) = &branch.path {
                 if path.descending.capacity() <= 1024 {
@@ -198,7 +202,20 @@ impl BitcoinClient {
         hash: BlockHash,
         expected: Option<u32>,
     ) -> anyhow::Result<ActiveHeader> {
-        let raw = self.rpc.get_block_header_info(&hash).await?;
+        let raw = match self.rpc.get_block_header_info(&hash).await {
+            Ok(raw) => raw,
+            Err(err) => {
+                // Nodes may lack orphaned headers after switching branches.
+                if let Some(height) =
+                    expected.filter(|h| branch.saved.is_some_and(|s| *h <= s.through().height))
+                {
+                    if let Ok(active) = self.block_at(height).await {
+                        branch.observe(active)?;
+                    }
+                }
+                return Err(err.into());
+            }
+        };
         if raw.confirmations == -1
             && raw.hash == hash
             && expected.map_or(true, |h| raw.height == h as usize)
@@ -338,7 +355,7 @@ impl BitcoinClient {
 
     /// Check the end of the proved path after staging effects, immediately before commit.
     pub async fn confirm_checkpoint(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<()> {
-        self.confirm_progress(None, checkpoint).await
+        self.confirm_progress(None, checkpoint, 0).await
     }
 
     /// Losing a staged block only aborts this scan. Losing saved evidence also prevents a restart.
@@ -346,8 +363,16 @@ impl BitcoinClient {
         &self,
         saved: Option<ScanCheckpoint>,
         next: ScanCheckpoint,
+        minimum_tip: u64,
     ) -> anyhow::Result<()> {
         let last = next.through();
+        // Separate tip and hash reads could describe different chains.
+        if minimum_tip > u64::from(last.height) {
+            let mut check = Branch { saved, tip: minimum_tip.try_into()?, ..Branch::default() };
+            check.observe(last)?;
+            self.header(&mut check, last.hash, Some(last.height)).await?;
+            return Ok(());
+        }
         let active = self.rpc.get_block_hash(last.height.into()).await?;
         if active != last.hash {
             if Some(last) == saved.map(ScanCheckpoint::through) {
@@ -428,8 +453,8 @@ impl BitcoinClient {
         }
         let scanned = branch.verified.len();
         self.walk(branch, last, end.height).await?;
-        // Recheck the overlap only when a new proposal extends protection beyond the saved path.
-        if let Some(tip) = branch.detector_tip.take().filter(|_| last.height > end.height) {
+        // Detector rows may arrive between scans of one saved path.
+        if let Some(tip) = branch.detector_tip.take() {
             for height in (block.height..end.height.min(tip)).rev() {
                 let height = height + 1;
                 let hash = branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;

@@ -58,14 +58,23 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             saved: zksync_types::btc_block::ScanCheckpoint,
             wallets: &zksync_types::via_wallet::SystemWallets,
-        ) -> anyhow::Result<()> {
+            verified_tip: impl std::future::Future<Output = anyhow::Result<u64>>,
+        ) -> anyhow::Result<u64> {
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
             let mut dal = tx.via_indexer_dal();
             let current = dal.ready_watch_checkpoint().await? == Some(saved)
                 && dal.wallets_at(saved.block.height).await? == *wallets;
-            tx.commit().await?;
             anyhow::ensure!(current, "Bitcoin recovery state, checkpoint or wallet changed before broadcast");
-            Ok(())
+            // Poll only after acquiring reader ownership.
+            // Bitcoin may change while waiting.
+            let result = verified_tip.await;
+            if let Some(zksync_types::btc_block::ReplacedBlock(block)) =
+                result.as_ref().err().and_then(|err| err.downcast_ref())
+            {
+                dal.$stop(*block).await?;
+            }
+            tx.commit().await?;
+            result
         }
 
         // A deeper fork can displace the checkpoint while a marker for unread headers is pending.
@@ -96,7 +105,7 @@ macro_rules! bitcoin_checkpoint_queries {
             mut rows: Vec<(i64, String)>,
             wallets: &zksync_types::via_wallet::SystemWalletsDetails,
         ) -> anyhow::Result<()> {
-            // The first page may be sparse. Read only the uncovered part of a new proposal path.
+            // Sparse first pages require reading only uncovered proposal heights.
             let through = rows.last().map_or(0, |row| row.0);
             let extra = &verified[verified.partition_point(|b| i64::from(b.height) <= through)..];
             if let Some(first) = extra.first() {

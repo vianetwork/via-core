@@ -228,12 +228,13 @@ async fn rotation_applies_from_next_block_and_new_governance_authorizes_next_rot
 #[tokio::test]
 async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> anyhow::Result<()> {
     let governance = p2wpkh(2);
-    let payment = deposit(&fixture_wallets().bridge, 1);
-    let fixture = Fixture::new(|chain, old| {
-        let rotate = chain.governance_update(&old.governance, &governance);
-        chain.block(2, 0, vec![rotate, payment.clone()]);
-    })
-    .await?;
+    let old = fixture_wallets();
+    let payment = deposit(&old.bridge, 1);
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&old);
+    let rotate = chain.governance_update(&old.governance, &governance);
+    chain.block(2, 0, vec![rotate, payment.clone()]);
+    let (fixture, active) = Fixture::switchable(chain, genesis).await?;
     let mut reader = reader(&fixture.pool, &fixture.server.url("reader"));
     let mut storage = fixture.pool.connection().await?;
     // Fail at commit so the test observes rollback after every payment and wallet write.
@@ -248,6 +249,13 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
     assert_eq!(fixture.checkpoint().await?, 1);
     assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
     assert!(fixture.deposits().await?.is_empty());
+
+    let original = active.lock().unwrap().canonical.clone();
+    active.lock().unwrap().block(1, 1, vec![]);
+    let error = reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(error.is::<ReplacedBlock>(), "{error:#}");
+    assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+    active.lock().unwrap().canonical = original;
 
     sqlx::raw_sql("DROP TRIGGER reject_commit ON indexer_metadata; DROP FUNCTION reject_commit();")
         .execute(storage.conn())
@@ -543,6 +551,35 @@ async fn restart_waits_for_a_bitcoin_node_behind_the_checkpoint_or_proposal() ->
 }
 
 #[tokio::test]
+async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() -> anyhow::Result<()>
+{
+    use via_btc_client::traits::BitcoinOps;
+
+    let (fixture, source) = Fixture::late_proposal(5).await?;
+    let saved = fixture
+        .pool
+        .connection()
+        .await?
+        .via_indexer_dal()
+        .history_checkpoint(L1Indexer::module_name())
+        .await?
+        .unwrap();
+    let common = serde_json::json!(source.lock().unwrap().canonical[&3]);
+    let server = BitcoinRpcServer::new(None, false, move |_, req| {
+        let mut chain = source.lock().unwrap();
+        if req["method"] == "getblockheader" && req["params"][0] == common {
+            chain.block(5, 1, vec![]);
+            chain.block(6, 1, vec![]);
+        }
+        chain.answer(&req)
+    })?;
+    let client = bitcoin_chain::regtest_client(&server.url("admission"));
+    let error = client.verified_tip(saved).await.unwrap_err();
+    assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.through());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> anyhow::Result<()> {
     use via_btc_client::traits::BitcoinOps;
 
@@ -580,6 +617,28 @@ async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> a
     fixture.scan(&[4]).await?;
     assert_eq!(fixture.deposits().await?.len(), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_header_stops_history_only_if_the_saved_height_changed() -> anyhow::Result<()> {
+    let (fixture, source) = Fixture::late_proposal(4).await?;
+    let original = source.lock().unwrap().canonical[&4];
+    let rpc = source.clone();
+    let server = BitcoinRpcServer::new(None, false, move |_, req| {
+        if req["method"] == "getblockheader" && req["params"][0] == original.to_string() {
+            return serde_json::Value::Null;
+        }
+        rpc.lock().unwrap().answer(&req)
+    })?;
+    let mut scanner = reader(&fixture.pool, &server.url("missing-header"));
+    let retry = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(!retry.is::<ReplacedBlock>(), "{retry:#}");
+    fixture.initializer(false).indexer_wallets().await?;
+    source.lock().unwrap().block(4, 10, vec![]);
+    let lost = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(lost.is::<ReplacedBlock>(), "{lost:#}");
+    source.lock().unwrap().canonical.insert(4, original);
+    fixture.assert_stopped_at(2).await
 }
 
 #[tokio::test]

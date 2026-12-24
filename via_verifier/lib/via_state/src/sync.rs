@@ -21,12 +21,28 @@ impl ViaState {
         &self,
         storage: &mut Connection<'_, Verifier>,
     ) -> anyhow::Result<Option<ScanCheckpoint>> {
-        let Some(saved) = storage.via_indexer_dal().ready_watch_checkpoint().await? else {
-            return Ok(None);
+        self.synchronized_checkpoint_until(storage, std::future::pending::<()>()).await
+    }
+
+    /// Shutdown may interrupt reads, but confirmed displacement must survive restart.
+    pub async fn synchronized_checkpoint_until(
+        &self,
+        storage: &mut Connection<'_, Verifier>,
+        stop: impl std::future::Future,
+    ) -> anyhow::Result<Option<ScanCheckpoint>> {
+        let check = async {
+            let Some(saved) = storage.via_indexer_dal().ready_watch_checkpoint().await? else {
+                return Ok(None);
+            };
+            let tip = self.btc_client.verified_tip(saved).await?;
+            Ok((tip.checked_sub(self.confirmations) == Some(u64::from(saved.block.height)))
+                .then_some(saved))
         };
-        let tip = self.btc_client.verified_tip(saved).await;
-        let tip = storage.via_indexer_dal().retain_displacement(tip).await?;
-        Ok((tip.checked_sub(self.confirmations) == Some(u64::from(saved.block.height)))
-            .then_some(saved))
+        let result = tokio::select! {
+            biased;
+            result = check => result,
+            _ = stop => return Ok(None),
+        };
+        storage.via_indexer_dal().retain_displacement(result).await
     }
 }

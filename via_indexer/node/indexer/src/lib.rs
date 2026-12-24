@@ -18,7 +18,7 @@ use via_btc_client::{
 };
 use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Connection, ConnectionPool, Indexer, IndexerDal};
 use zksync_config::ViaBtcWatchConfig;
-use zksync_types::btc_block::ReplacedBlock;
+use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock};
 
 /// Total L1 blocks to process at a time.
 pub const L1_BLOCKS_CHUNK: u32 = 100;
@@ -78,8 +78,7 @@ impl L1Indexer {
         let start = match self.indexer.client().check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
-                transaction.via_indexer_dal().stop_history(module).await?;
-                transaction.commit().await?;
+                Self::stop(transaction, block).await?;
                 return Err(block.replaced());
             }
         };
@@ -101,19 +100,34 @@ impl L1Indexer {
                 .via_indexer_dal()
                 .advance_checkpoint(module, scan.checkpoint, &scan.wallets)
                 .await?;
-            self.indexer.client().confirm_progress(Some(saved), scan.checkpoint).await?;
+            self.indexer.client().confirm_progress(Some(saved), scan.checkpoint, 0).await?;
             effects.commit().await?;
             Ok(scan.checkpoint.block.height)
         }
         .await;
-        if matches!(&staged, Err(err) if err.is::<ReplacedBlock>()) {
-            transaction.via_indexer_dal().stop_history(module).await?;
+        if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
+        {
+            Self::stop(transaction, *block).await?;
+        } else {
+            transaction.commit().await?;
         }
-        transaction.commit().await?;
         let last = staged?;
         METRICS.last_indexed_block_number.set(last as usize);
         tracing::info!("Indexed Bitcoin blocks {} to {last}", height + 1);
         Ok(())
+    }
+
+    // Failed stop writes must end indexing before Bitcoin switches back.
+    async fn stop(
+        mut transaction: Connection<'_, Indexer>,
+        block: BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        transaction
+            .via_indexer_dal()
+            .stop_history(Self::module_name())
+            .await
+            .context(ReplacedBlock(block))?;
+        transaction.commit().await.context(ReplacedBlock(block))
     }
 
     pub fn module_name() -> &'static str {

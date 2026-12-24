@@ -4,7 +4,7 @@ use via_verifier_types::withdrawal_observation::{ObservedWithdrawal, WithdrawalI
 
 pub(crate) async fn observe_withdrawals(
     storage: &mut Connection<'_, Verifier>,
-    msgs: &[FullInscriptionMessage],
+    msgs: Vec<FullInscriptionMessage>,
 ) -> anyhow::Result<()> {
     for msg in msgs {
         let FullInscriptionMessage::BridgeWithdrawal(message) = msg else {
@@ -20,15 +20,15 @@ pub(crate) async fn observe_withdrawals(
             .block_hash
             .ok_or_else(|| anyhow::anyhow!("Missing withdrawal block inclusion"))?;
         let observation = WithdrawalObservation {
-            transaction: message.input.transaction.clone(),
-            prevouts: message.input.prevouts.clone(),
+            transaction: message.input.transaction,
+            prevouts: message.input.prevouts,
             withdrawals: message
                 .input
                 .withdrawals
-                .iter()
+                .into_iter()
                 .map(|payment| ObservedWithdrawal {
                     vout: payment.vout,
-                    reference: payment.l2_meta.l2_id.clone(),
+                    reference: payment.l2_meta.l2_id,
                     script_pubkey: payment.receiver.script_pubkey(),
                     amount: payment.value,
                 })

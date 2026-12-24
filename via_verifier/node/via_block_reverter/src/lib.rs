@@ -101,7 +101,7 @@ impl ViaVerifierBlockReverter {
             l1_batch_number == 0,
             "Bitcoin recovery stopped. Batch {l1_batch_number} is affected beyond the verifier checkpoint."
         );
-        if let Err(err) = self.client.confirm_progress(Some(saved), saved).await {
+        if let Err(err) = self.client.confirm_progress(Some(saved), saved, 0).await {
             let replaced = err.downcast::<ReplacedBlock>()?;
             transaction.via_indexer_dal().record_displaced_checkpoint(replaced.0).await?;
             transaction.commit().await?;

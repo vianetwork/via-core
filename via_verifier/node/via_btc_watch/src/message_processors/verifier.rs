@@ -146,13 +146,14 @@ async fn process_proof(
             }
         } else {
             // A replacement may reuse an earlier parent. Only that known fork can reset the affected batches.
-            if !storage
-                .via_votes_dal()
-                .get_parent_batch_exists_for_l1_batch(
-                    i64::from(number),
-                    batch.prev_l1_batch_hash.as_bytes(),
-                )
-                .await?
+            if number > expected
+                || !storage
+                    .via_votes_dal()
+                    .get_parent_batch_exists_for_l1_batch(
+                        i64::from(number),
+                        batch.prev_l1_batch_hash.as_bytes(),
+                    )
+                    .await?
             {
                 let parent: [u8; 32] =
                     hash.try_into().map_err(|_| anyhow::anyhow!("Invalid canonical batch hash"))?;

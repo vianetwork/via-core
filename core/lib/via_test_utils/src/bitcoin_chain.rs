@@ -437,7 +437,7 @@ async fn catch_up_checks_local_headers_and_abandons_a_stale_branch() -> anyhow::
         };
         let mut reader = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets));
         let scan = reader.scan(start.with_headers(&rows, 51), 51).await?;
-        client.confirm_progress(Some(saved), scan.checkpoint).await?;
+        client.confirm_progress(Some(saved), scan.checkpoint, 0).await?;
         assert_eq!(scan.checkpoint, expected);
         assert!(
             matches!(scan.messages.as_slice(), [FullInscriptionMessage::L1ToL2Message(m)] if m.common.tx_id == id)
@@ -495,6 +495,39 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
         let lost = error.downcast::<ReplacedBlock>()?.0;
         assert_eq!(lost, if fork == 2 { saved.block } else { late });
         state.lock().unwrap().0.canonical = canonical.clone();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_detector_row_cannot_establish_or_hide_a_replacement() -> anyhow::Result<()> {
+    use std::sync::Mutex;
+
+    use via_btc_client::client::DetectorWindow;
+    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
+    use zksync_types::btc_block::ReplacedBlock;
+
+    use crate::bitcoin_rpc::BitcoinRpcServer;
+
+    let mut chain = Chain::default();
+    chain.block(1, 0, vec![]);
+    let saved = chain.checkpoint(1);
+    let state = Arc::new(Mutex::new(chain));
+    let source = state.clone();
+    let server =
+        BitcoinRpcServer::new(None, false, move |_, req| source.lock().unwrap().answer(&req))?;
+    let client = regtest_client(&server.url("detector"));
+    let mut window = DetectorWindow::default();
+    let config = ViaReorgDetectorConfig::for_tests();
+    let rows = [(1, "invalid".to_owned())];
+    for changed in [false, true] {
+        if changed {
+            state.lock().unwrap().block(1, 7, vec![]);
+        }
+        let Err(error) = window.check(&client, &config, 1..=1, &rows, Some(saved)).await else {
+            anyhow::bail!("Malformed detector data authorized a header update");
+        };
+        assert_eq!(error.is::<ReplacedBlock>(), changed, "{error:#}");
     }
     Ok(())
 }

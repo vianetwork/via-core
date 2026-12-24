@@ -51,12 +51,18 @@ impl ViaBtcInscriptionManager {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> Result<(), anyhow::Error> {
+    async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+    ) -> Result<(), anyhow::Error> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
 
         self.update_inscription_status(storage).await?;
+        let balance = self.inscriber.get_balance().await?;
+        METRICS.btc_sender_account_balance[&self.config.wallet_address.clone()]
+            .set(balance as usize);
         self.send_new_inscription_txs(storage).await?;
         Ok(())
     }
@@ -70,6 +76,10 @@ impl ViaBtcInscriptionManager {
         let inflight_inscriptions_ids = storage.btc_sender_dal().list_inflight_inscription_ids().await?;
 
         METRICS.inflight_inscriptions.set(inflight_inscriptions_ids.len());
+        METRICS.track_block_numbers(storage).await;
+        if inflight_inscriptions_ids.is_empty() {
+            return Ok(());
+        }
 
         let mut report_blocked_l1_batch_inscription: Option<u32> = None;
 
@@ -77,8 +87,6 @@ impl ViaBtcInscriptionManager {
         wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
         let tip = self.inscriber.get_client().await.verified_tip(saved).await;
         let current_block = storage.via_indexer_dal().retain_displacement(tip).await?;
-        METRICS.track_block_numbers(storage).await;
-
         for inscription_id in inflight_inscriptions_ids {
             if let Some(last_inscription_history) =
                 storage.btc_sender_dal().get_last_inscription_request_history(inscription_id).await?
@@ -139,9 +147,6 @@ impl ViaBtcInscriptionManager {
             }
         }
 
-        let balance = self.inscriber.get_balance().await?;
-        METRICS.btc_sender_account_balance[&self.config.wallet_address.clone()].set(balance as usize);
-
         Ok(())
     }
 
@@ -181,14 +186,15 @@ impl ViaBtcInscriptionManager {
         wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
 
         let latency = METRICS.broadcast_time.start();
-        let result = self
+        let (inscribe_info, sent_at_block) = self
             .inscriber
-            .inscribe_at_checkpoint(tx, saved, indexer.admit_inscription(saved, &wallets))
+            .inscribe_at_checkpoint(tx, |client| async move {
+                indexer.admit_inscription(saved, &wallets, client.verified_tip(saved)).await
+            })
             .await
             .inspect_err(|_| {
                 METRICS.l1_transient_errors.inc();
-            });
-        let (inscribe_info, sent_at_block) = indexer.retain_displacement(result).await?;
+            })?;
         latency.observe();
 
         let commit = inscribe_info.final_commit_tx;
