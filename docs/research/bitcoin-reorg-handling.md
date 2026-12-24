@@ -383,6 +383,55 @@ its identity and gets a new inclusion, so identity and inclusion are separate ke
 | Clementine kickoff deduplication | Conflicting payload under one identity is an error. | GPL-3.0 | Idea only |
 | ZKsync OS `execute_block_in_vm.rs` | Replay compares a stored [expected block output hash][os-output]. It covers the VM output only. | MIT or Apache-2.0 | Adapt only after a complete Via effect definition exists |
 
+### When can payment history repair itself?
+
+This follow-up compares the [history reader](../../via_indexer/node/indexer/src/lib.rs) with other indexers. The
+[current startup checks](../../via_indexer/README.md#upgrading-the-history-indexer) preserve suspect data. Automatic
+repair is a proposal. It applies only to payment history. It cannot reverse a credit, a signature or a payout.
+
+A Bitcoin fork and a partial database restore need different evidence.
+
+- **A fork changes the source.**
+  [Bitcoin Core](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/src/index/base.cpp#L127-L141)
+  finds the last common block and
+  [rewinds its index](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/src/index/base.cpp#L246-L267).
+  [Arbitrum Nitro](https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/arbnode/inbox_reader.go#L389-L446)
+  compares local message counts and accumulated hashes with the parent chain. Its
+  [tracker](https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/arbnode/inbox_tracker.go#L821-L870)
+  rolls back related records together. The OP Stack
+  [refuses a conflicting finalized block or an excessively deep rewind](https://github.com/ethereum-optimism/optimism/blob/107f14f685e73365880828d383bc8918b7d004ce/op-node/rollup/sync/start.go#L242-L257).
+  These limits depend on what each reader can prove and undo.
+- **A partial restore changes the local records.** Suppose a wallet from block 43 remains above a scan position of 41.
+  Removing it and replaying 42 and 43 would still miss a deposit absent from block 39. A matching block hash cannot
+  prove that the local tables contain every payment.
+  [PostgreSQL](https://www.postgresql.org/docs/current/backup-dump.html) takes a consistent snapshot of a database.
+  Restoring selected tables from different snapshots loses that guarantee.
+  [Flink](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/) restores
+  operator state together with its input position. The equivalent for Via includes wallets, deposits, withdrawal outputs
+  and the scan position.
+
+For a routine fork, find a verified common ancestor and retain the original evidence. Recompute affected wallet
+decisions and payments before publishing the replacement view. An approval at 43 can rely on a later proposal in 44. If
+only 44 changes, a replay starting at 44 misses the decision in 43. The new view must agree with a fresh reader under
+[ADR 0023](../adr/0023-check-bridge-proposals-at-the-approval-block.md). A missing lookup calls for a retry. A fork
+beyond retained evidence or an incomplete undo must keep recovery paused under
+[ADR 0014](../adr/0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
+
+For an uncertain restore, rebuild from a trusted starting point in a separate empty database. Compare the full payment
+records, wallet changes and the hashes of the scan position and any later dependency. A rebuild costs extra disk space
+and Bitcoin reads. It also needs a rule for handling differences and an atomic way to switch readers. The
+[ord savepoint tests](https://github.com/ordinals/ord/blob/54cb52c8dd088f995cc81569c673808d37e58e08/src/index.rs#L4930-L5019)
+illustrate recovery with retained snapshots. A whole-store rewind would also roll back unrelated work on a node that
+stores sender history.
+
+People can see a transfer before settlement.
+[Arbitrum's bridge](https://github.com/OffchainLabs/arbitrum-token-bridge/blob/a59ba9f47a9bf916809d199c82a6797934bf19d2/packages/arb-token-bridge-ui/src/components/TransferPanel/TransferPanel.tsx#L1208-L1241)
+adds a pending deposit to its local history before waiting for the source transaction.
+[sBTC](https://docs.stacks.co/learn/sbtc/emily-api) distinguishes pending, accepted and confirmed transfers. A Via
+client can distinguish a submitted request, a Bitcoin observation and a credit or payout. A stopped history reader can
+leave visible records stale. Moving the history reader behind a confirmation threshold delays observations and still
+leaves deeper forks to handle.
+
 ### Observe at the tip, act at maturity
 
 Bitcoin layer 2 systems separate what the node has seen from what it may act on irreversibly.

@@ -19,35 +19,39 @@ pub struct ViaIndexerDal<'a, 'c> {
 }
 
 impl ViaIndexerDal<'_, '_> {
-    /// A missing checkpoint alone cannot distinguish a fresh database from a partial restore.
-    async fn is_empty(&mut self) -> DalResult<bool> {
-        sqlx::query_scalar!(
-            r#"
-            SELECT NOT (
-                EXISTS (SELECT 1 FROM indexer_metadata)
-                OR EXISTS (SELECT 1 FROM via_wallets)
-                OR EXISTS (SELECT 1 FROM deposits)
-                OR EXISTS (SELECT 1 FROM withdrawals)
-            ) AS "empty!"
-            "#
-        )
-        .instrument("is_empty")
-        .fetch_one(self.storage)
-        .await
-    }
-
     zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
-    /// Only a new installation may start from bootstrap without an explicit reset.
+    /// Check the history tables once at startup under the history lock.
+    /// A missing scan position permits bootstrap only when all four tables are empty.
     pub async fn history_checkpoint(
         &mut self,
         module: &str,
     ) -> DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
         let checkpoint = self.read_checkpoint(module).await?;
-        if checkpoint.is_none() && !self.is_empty().await? {
-            return Err(Instrumented::new("history_checkpoint").constraint_error(anyhow::anyhow!(
-                "Missing or zero history checkpoint. History preserved."
-            )));
+        let height = checkpoint.map(|saved| i64::from(saved.block.height));
+        let uncovered = sqlx::query_scalar!(
+            r#"
+            SELECT (
+                ($1::BIGINT IS NULL AND EXISTS (SELECT 1 FROM indexer_metadata))
+                OR EXISTS (SELECT 1 FROM via_wallets WHERE $1 IS NULL OR l1_block_number > $1)
+                OR EXISTS (SELECT 1 FROM deposits WHERE $1 IS NULL OR block_number > $1)
+                OR EXISTS (SELECT 1 FROM withdrawals WHERE $1 IS NULL OR block_number > $1)
+            ) AS "uncovered!"
+            "#,
+            height
+        )
+        .instrument("history_checkpoint")
+        .report_latency()
+        .fetch_one(self.storage)
+        .await?;
+        if uncovered {
+            let reason = match height {
+                Some(height) => anyhow::anyhow!(
+                    "Payment or wallet rows above saved Bitcoin block {height}. Preserve history and reconcile."
+                ),
+                None => anyhow::anyhow!("Missing or zero history checkpoint. History preserved."),
+            };
+            return Err(Instrumented::new("history_checkpoint").constraint_error(reason));
         }
         Ok(checkpoint)
     }

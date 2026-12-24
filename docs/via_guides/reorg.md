@@ -37,6 +37,11 @@ confirmations.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy
   row. Stop all previous writers before migration and arrange a separately reviewed upgrade.
 
+The [default external-node entrypoint](../../docker/via-external-node/entrypoint.sh) runs database migrations before
+starting the reader. Starting the new image against an older store can therefore change the schema and then fail on the
+missing scan hash. The updated schema rejects height-only writes. Switching back to an old image cannot restore the old
+database. Rehearse the upgrade and a full restore on a copy before starting that image on an existing store.
+
 The main and external node migration builds two indexes on `transactions`. Allow time for two table scans while writes
 are blocked. The indexes speed up deposit replay and checks for executed deposits near a fork. A check covering the
 whole history can still read the entire table.

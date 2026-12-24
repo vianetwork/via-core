@@ -72,7 +72,7 @@ impl L1Indexer {
         let module = Self::module_name();
         let saved = transaction
             .via_indexer_dal()
-            .history_checkpoint(module)
+            .read_checkpoint(module)
             .await?
             .context("Missing history checkpoint during scan")?;
         let start = match self.indexer.client().check_checkpoint(saved).await? {

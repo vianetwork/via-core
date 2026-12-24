@@ -333,6 +333,42 @@ async fn failed_reset_keeps_history_when_bootstrap_has_no_verifiers() -> anyhow:
 }
 
 #[tokio::test]
+async fn startup_preserves_each_kind_of_history_ahead_of_the_saved_block() -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    for kind in ["deposit", "withdrawal", "wallet"] {
+        let fixture = Fixture::new(|chain, wallets| {
+            let tx = match kind {
+                "deposit" => deposit(&wallets.bridge, 1),
+                "withdrawal" => crate::withdrawal_restart::payment(chain, &wallets.bridge, &[1, 2]),
+                _ => chain.governance_update(&wallets.governance, &p2wpkh(2)),
+            };
+            chain.block(2, 0, vec![tx]);
+        })
+        .await?;
+        let mut storage = fixture.pool.connection().await?;
+        let module = L1Indexer::module_name();
+        let first = storage.via_indexer_dal().read_checkpoint(module).await?.unwrap();
+        fixture.scan(&[2]).await?;
+        let wallets = fixture.initializer(false).indexer_wallets().await?;
+        assert_eq!(wallets != old, kind == "wallet");
+
+        // Even when Bitcoin has not changed, a partially restored database needs reconciliation.
+        storage.via_indexer_dal().advance_checkpoint(module, first, &Default::default()).await?;
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("above saved Bitcoin block 1"), "{kind}: {error:#}");
+        assert_eq!(storage.via_indexer_dal().read_checkpoint(module).await?, Some(first));
+        assert_eq!(fixture.wallets_after(2).await?, wallets);
+        assert_eq!(fixture.deposits().await?.len(), usize::from(kind == "deposit"));
+        let outputs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM withdrawals WHERE block_number = 2")
+                .fetch_one(storage.conn())
+                .await?;
+        assert_eq!(outputs, if kind == "withdrawal" { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> {
     for (damage, expected) in [
         ("UPDATE indexer_metadata SET last_indexer_l1_block = 0", (1, 4, 1, 2)),

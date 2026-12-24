@@ -8,13 +8,18 @@ use bitcoin::{
     Transaction, TxOut, Witness,
 };
 use serde_json::{json, Value};
-use via_btc_client::types::{BitcoinError, IndexerError};
+use via_btc_client::{
+    indexer::BitcoinInscriptionIndexer,
+    types::{BitcoinError, IndexerError},
+};
 use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
+use via_indexer_storage_init::ViaIndexerStorageInitializer;
 use via_test_utils::{
-    bitcoin_chain::{fixture_wallets, push, transaction, Chain},
+    bitcoin_chain::{fixture_wallets, push, regtest_client, transaction, Chain},
     bitcoin_rpc::BitcoinRpcServer,
     utils::test_wallets,
 };
+use zksync_config::ViaBtcWatchConfig;
 use zksync_types::{
     btc_block::ScanCheckpoint,
     via_wallet::{SystemWallets, SystemWalletsDetails},
@@ -62,7 +67,20 @@ async fn history_at(
 }
 
 async fn restart(pool: &ConnectionPool<Indexer>, url: &str) -> anyhow::Result<()> {
-    crate::tests::reader(pool, url).loop_iteration(pool.connection().await?).await
+    let client = regtest_client(url);
+    let wallets = ViaIndexerStorageInitializer::new(
+        pool.clone(),
+        client.clone(),
+        Default::default(),
+        L1Indexer::module_name(),
+        false,
+    )
+    .indexer_wallets()
+    .await?;
+    let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
+    L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, pool.clone())
+        .loop_iteration(pool.connection().await?)
+        .await
 }
 
 type OutputRow = (i64, Vec<u8>, i64, String, i64, String, i64, i64);
@@ -72,7 +90,7 @@ async fn assert_history(
     height: u32,
     expected: &[OutputRow],
 ) -> anyhow::Result<()> {
-    let saved = storage.via_indexer_dal().history_checkpoint(L1Indexer::module_name()).await?;
+    let saved = storage.via_indexer_dal().read_checkpoint(L1Indexer::module_name()).await?;
     assert_eq!(saved.map(|position| position.block.height), Some(height));
     let rows: Vec<OutputRow> = sqlx::query_as(
         "SELECT block_number, tx_id, vout, id, l2_tx_log_index, receiver, value, timestamp
@@ -136,15 +154,13 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
         let error = restart(&pool, &rpc.url(path)).await.unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert_history(&mut observer, 42, &[]).await?;
-        let saved = observer.via_indexer_dal().get_system_wallets_raw(43).await?.unwrap();
-        assert_eq!(SystemWallets::try_from(saved)?, old);
+        assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, old);
     }
     restart(&pool, &rpc.url("after")).await?;
     assert_history(&mut observer, 43, &[]).await?;
     restart(&pool, &rpc.url("after")).await?;
     assert_history(&mut observer, 44, &expected).await?;
-    let saved = observer.via_indexer_dal().get_system_wallets_raw(44).await?.unwrap();
-    assert_eq!(SystemWallets::try_from(saved)?, old);
+    assert_eq!(observer.via_indexer_dal().wallets_at(44).await?, old);
     Ok(())
 }
 
@@ -153,6 +169,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let mut chain = Chain::default();
     let old = fixture_wallets();
     let new_bridge = test_wallets().bridge;
+    let rotated = SystemWallets { bridge: new_bridge.clone(), ..old.clone() };
     // Event 1 appears twice. All outputs have the same script and amount.
     let first = payment(&mut chain, &old.bridge, &[2, 1]);
     let second = payment(&mut chain, &old.bridge, &[4, 3, 6, 5, 1, 7, 8]);
@@ -233,6 +250,8 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
             i64::from(time),
         )
     });
+    // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
+    let old_outputs = &expected[..9];
 
     let result = restart(&pool, &rpc.url("missing-parent")).await;
     assert_history(&mut observer, 41, &[]).await?;
@@ -256,27 +275,28 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         assert_history(&mut observer, 41, &[]).await?;
     }
 
-    let saved = observer.via_indexer_dal().get_system_wallets_raw(43).await?.unwrap();
-    assert_eq!(SystemWallets::try_from(saved)?, old);
+    assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, old);
 
-    // Block 44 is visible, but the first successful scan must stop at the approval.
-    restart(&pool, &rpc.url("healthy")).await?;
-    assert_history(&mut observer, 43, &expected[..9]).await?;
-    let saved = observer.via_indexer_dal().get_system_wallets_raw(43).await?.unwrap();
-    assert_eq!(SystemWallets::try_from(saved)?.bridge, new_bridge);
+    for (node, height, outputs) in [
+        // Block 44 is visible, but the first successful scan must stop at the approval.
+        ("healthy", 43, old_outputs),
+        ("healthy", 44, &expected[..]),
+        // A restart at the saved tip must no longer need the unavailable parent.
+        ("missing-parent", 44, &expected[..]),
+    ] {
+        restart(&pool, &rpc.url(node)).await?;
+        assert_history(&mut observer, height, outputs).await?;
+        assert_eq!(observer.via_indexer_dal().wallets_at(42).await?, old);
+        assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
+    }
 
-    // Older readers could commit payments before saving the checkpoint.
+    // Restoring only the scan position cannot prove which branch supplied the ten outputs.
     observer
         .via_indexer_dal()
         .advance_checkpoint(L1Indexer::module_name(), start, &Default::default())
         .await?;
-    assert_history(&mut observer, 41, &expected[..9]).await?;
-    restart(&pool, &rpc.url("healthy")).await?;
-    assert_history(&mut observer, 43, &expected[..9]).await?;
-    restart(&pool, &rpc.url("healthy")).await?;
-    assert_history(&mut observer, 44, &expected).await?;
-
-    // A restart at the saved tip must no longer need the unavailable parent.
-    restart(&pool, &rpc.url("missing-parent")).await?;
-    assert_history(&mut observer, 44, &expected).await
+    let error = restart(&pool, &rpc.url("healthy")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("above saved Bitcoin block 41"), "{error:#}");
+    assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
+    assert_history(&mut observer, 41, &expected).await
 }

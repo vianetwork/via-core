@@ -4,6 +4,9 @@ The indexer records deposits and withdrawal outputs from Bitcoin. It computes th
 each deposit. For withdrawals, the Bitcoin transaction ID and output number identify each payment. Several outputs can
 carry the same withdrawal reference.
 
+History follows the Bitcoin tip. A deposit can appear before Via credits the account. A withdrawal output can appear as
+soon as the reader sees its Bitcoin block. Neither observation guarantees the block will stay on the active chain.
+
 ## Checkpoints and wallet changes
 
 The scan position records the height and hash of the last Bitcoin block the indexer finished. A scan starts with the
@@ -36,6 +39,29 @@ hash. Even a healthy installation with either kind of row needs separate reconci
 
 A hash read from Bitcoin today cannot prove which branch produced old payments. Preserve the four tables together. Do
 not fill in missing values or enable `restart_indexing` to clear an error.
+
+### Startup stops with `Payment or wallet rows above saved Bitcoin block`
+
+If the saved position is 41 and a wallet or payment is dated 43, ordinary startup stops before making any changes. An
+older reader or a partial restore can leave rows from a branch Bitcoin has since replaced. Even if block 41 is still
+active, replaying the next two blocks could keep a wallet or payment from the wrong branch.
+
+The check runs once at startup and can read both payment tables in full. To find the affected tables, run this read-only
+query on the history database.
+
+```sql
+SELECT m.last_indexer_l1_block,
+       (SELECT count(*) FROM via_wallets WHERE l1_block_number > m.last_indexer_l1_block) AS wallets_above,
+       (SELECT count(*) FROM deposits WHERE block_number > m.last_indexer_l1_block) AS deposits_above,
+       (SELECT count(*) FROM withdrawals WHERE block_number > m.last_indexer_l1_block) AS withdrawals_above
+FROM indexer_metadata m
+WHERE m.module = 'l1_indexer';
+```
+
+Preserve all four tables and contact the indexer maintainer if any count is positive. Do not delete the rows or raise
+the saved height. Three zero counts cannot detect a missing deposit below the saved height. Before using a restored
+database, verify that all four tables came from the same complete snapshot. If that cannot be established, compare with
+an independent rebuild before resuming.
 
 ## If payment history stops updating
 
