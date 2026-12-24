@@ -44,6 +44,17 @@ whole history can still read the entire table.
 Each database uses a transaction lock to coordinate the reader with initialization and recovery. A slow Bitcoin RPC can
 delay other work under that lock. The lock cannot prevent the Bitcoin chain from changing.
 
+## A vote is waiting for Bitcoin
+
+The main and external nodes check whether the sender confirmed the proof. The verifier checks whether it recorded the
+proof for voting. If a reader knows the proof and Bitcoin cannot return it or its batch, the reader leaves the whole
+scan uncommitted and tries again on the next poll. Later deposits can wait behind that vote. Check the transaction ID in
+the error, Bitcoin RPC availability and the transaction index on the reader's Bitcoin node.
+
+An unknown proof or a transaction of the wrong kind still gets skipped. The main and external nodes also skip a vote if
+the proof names a different batch from the one recorded locally. Retrying a failed read cannot recover a vote the reader
+passed before the proof became eligible.
+
 ## Read-only checks
 
 On each main, external or verifier database, inspect the scan position and any recovery marker. The reader records a

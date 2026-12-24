@@ -6,9 +6,12 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{absolute, hashes::Hash, BlockHash, Transaction};
+use bitcoin::BlockHash;
 use via_btc_client::{client::BitcoinClient, indexer::BitcoinInscriptionIndexer};
-use via_test_utils::{bitcoin_chain, bitcoin_rpc::BitcoinRpcServer};
+use via_test_utils::{
+    bitcoin_chain::{self, batch_proof},
+    bitcoin_rpc::BitcoinRpcServer,
+};
 use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
 use zksync_config::ViaBtcWatchConfig;
 use zksync_types::{
@@ -43,40 +46,6 @@ struct BitcoinFixture {
     fetch_barrier: Arc<Mutex<Option<FetchBarrier>>>,
     _server: BitcoinRpcServer,
     wallets: SystemWallets,
-}
-
-fn batch_proof(
-    chain: &mut bitcoin_chain::Chain,
-    number: u32,
-    hash: H256,
-    parent: H256,
-    nonce: u32,
-) -> Transaction {
-    use via_btc_client::types::{L1_BATCH_DA_REFERENCE_MSG, PROOF_DA_REFERENCE_MSG};
-
-    let mut batch = bitcoin_chain::inscription(
-        L1_BATCH_DA_REFERENCE_MSG.as_bytes(),
-        vec![
-            hash.as_bytes().to_vec(),
-            number.to_be_bytes().to_vec(),
-            b"fixture".to_vec(),
-            format!("batch-{number}-{hash}").into_bytes(),
-            parent.as_bytes().to_vec(),
-        ],
-    );
-    batch.lock_time = absolute::LockTime::from_consensus(chain.transactions.len() as u32 + 1);
-    let txid = batch.compute_txid();
-    chain.transactions.insert(txid.to_string(), batch);
-    let mut proof = bitcoin_chain::inscription(
-        PROOF_DA_REFERENCE_MSG.as_bytes(),
-        vec![
-            txid.to_byte_array().to_vec(),
-            b"fixture".to_vec(),
-            format!("proof-{number}-{hash}").into_bytes(),
-        ],
-    );
-    proof.lock_time = absolute::LockTime::from_consensus(nonce);
-    proof
 }
 
 impl BitcoinFixture {

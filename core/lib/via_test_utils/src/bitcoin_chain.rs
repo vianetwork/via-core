@@ -16,7 +16,7 @@ use via_btc_client::{client::BitcoinClient, types::NodeAuth};
 use zksync_config::configs::{via_btc_client::ViaBtcClientConfig, via_consensus::ViaGenesisConfig};
 use zksync_types::{
     btc_block::ScanCheckpoint, protocol_version::ProtocolSemanticVersion,
-    via_wallet::SystemWallets, ProtocolVersionId,
+    via_wallet::SystemWallets, ProtocolVersionId, H256,
 };
 
 use crate::inscription::inscription_script;
@@ -56,6 +56,47 @@ pub fn inscription(kind: &[u8], fields: Vec<Vec<u8>>) -> Transaction {
         ..TxIn::default()
     });
     tx
+}
+
+pub fn batch_proof(
+    chain: &mut Chain,
+    number: u32,
+    hash: H256,
+    parent: H256,
+    nonce: u32,
+) -> Transaction {
+    use via_btc_client::types::{L1_BATCH_DA_REFERENCE_MSG, PROOF_DA_REFERENCE_MSG};
+
+    let mut batch = inscription(
+        L1_BATCH_DA_REFERENCE_MSG.as_bytes(),
+        vec![
+            hash.as_bytes().to_vec(),
+            number.to_be_bytes().to_vec(),
+            b"fixture".to_vec(),
+            format!("batch-{number}-{hash}").into_bytes(),
+            parent.as_bytes().to_vec(),
+        ],
+    );
+    batch.lock_time = absolute::LockTime::from_consensus(chain.transactions.len() as u32 + 1);
+    let txid = batch.compute_txid();
+    chain.transactions.insert(txid.to_string(), batch);
+    let mut proof = inscription(
+        PROOF_DA_REFERENCE_MSG.as_bytes(),
+        vec![
+            txid.to_byte_array().to_vec(),
+            b"fixture".to_vec(),
+            format!("proof-{number}-{hash}").into_bytes(),
+        ],
+    );
+    proof.lock_time = absolute::LockTime::from_consensus(nonce);
+    proof
+}
+
+pub fn vote_for(proof: bitcoin::Txid) -> Transaction {
+    inscription(
+        via_btc_client::types::VALIDATOR_ATTESTATION_MSG.as_bytes(),
+        vec![proof.to_byte_array().to_vec(), b"OP_1".to_vec()],
+    )
 }
 
 pub fn packed_version(minor: ProtocolVersionId) -> Vec<u8> {
@@ -148,10 +189,13 @@ impl Chain {
                     "bits": "207fffff", "chainwork": "00", "difficulty": 1.0,
                 })
             }
-            "getrawtransaction" if request["params"][1] == true => {
+            "getrawtransaction" => {
                 let Some(tx) = self.transactions.get(request["params"][0].as_str().unwrap()) else {
                     return Value::Null;
                 };
+                if request["params"][1] != true {
+                    return json!(serialize_hex(tx));
+                }
                 let hash = self
                     .canonical
                     .values()
@@ -162,9 +206,6 @@ impl Chain {
                     "locktime": tx.lock_time.to_consensus_u32(), "vin": [], "vout": [],
                     "blockhash": hash,
                 })
-            }
-            "getrawtransaction" => {
-                json!(serialize_hex(&self.transactions[request["params"][0].as_str().unwrap()]))
             }
             method => panic!("unexpected Bitcoin RPC {method}"),
         }

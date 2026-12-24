@@ -305,40 +305,31 @@ impl ViaBlocksDal<'_, '_> {
         Ok(None)
     }
 
-    /// Checks if a proof transaction exists for a given L1 batch number.
-    pub async fn l1_batch_proof_tx_exists(
+    pub async fn confirmed_batch_for_proof(
         &mut self,
-        l1_batch_number: i64,
         proof_reveal_tx_id: &[u8],
-    ) -> DalResult<bool> {
-        let row = sqlx::query!(
+    ) -> DalResult<Option<i64>> {
+        sqlx::query_scalar!(
             r#"
             SELECT
-                EXISTS(
-                    SELECT
-                        1
-                    FROM
-                        via_l1_batch_inscription_request ir
-                    LEFT JOIN
-                        via_btc_inscriptions_request a
-                        ON ir.commit_proof_inscription_id = a.id
-                    LEFT JOIN
-                        via_btc_inscriptions_request_history irh
-                        ON irh.id = a.confirmed_inscriptions_request_history_id
-                    WHERE
-                        ir.l1_batch_number = $1
-                        AND irh.reveal_tx_id = $2
-                )
+                batch.l1_batch_number
+            FROM
+                via_l1_batch_inscription_request batch
+            JOIN
+                via_btc_inscriptions_request proof
+                ON batch.commit_proof_inscription_id = proof.id
+            JOIN
+                via_btc_inscriptions_request_history history
+                ON history.id = proof.confirmed_inscriptions_request_history_id
+            WHERE
+                history.reveal_tx_id = $1
             "#,
-            l1_batch_number,
             proof_reveal_tx_id
         )
-        .instrument("l1_batch_proof_tx_exists")
+        .instrument("confirmed_batch_for_proof")
         .report_latency()
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(row.exists.unwrap())
+        .fetch_optional(self.storage)
+        .await
     }
 
     pub async fn prev_used_protocol_version_id_to_commit_l1_batch(

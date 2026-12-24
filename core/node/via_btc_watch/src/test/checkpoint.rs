@@ -507,6 +507,88 @@ async fn restart_retains_the_earliest_block_when_a_pending_fork_grows() -> anyho
     Ok(())
 }
 
+async fn confirm_proof(storage: &mut Connection<'_, Core>, proof: Txid) -> anyhow::Result<()> {
+    use zksync_types::{
+        block::L1BatchHeader, btc_inscription_operations::ViaBtcInscriptionRequestType as Request,
+        L1BatchNumber,
+    };
+
+    let batch = L1BatchNumber(1);
+    let header = L1BatchHeader::new(batch, 100, Default::default(), ProtocolVersionId::Version27);
+    storage.blocks_dal().insert_mock_l1_batch(&header).await?;
+    for kind in [Request::CommitL1BatchOnchain, Request::CommitProofOnchain] {
+        let id = storage
+            .btc_sender_dal()
+            .via_save_btc_inscriptions_request(batch, kind.as_str().into(), vec![], 0)
+            .await?;
+        if matches!(kind, Request::CommitProofOnchain) {
+            let history = storage
+                .btc_sender_dal()
+                .insert_inscription_request_history(&[1; 32], &proof[..], id, &[], &[], 0, 1)
+                .await?;
+            storage.btc_sender_dal().confirm_inscription(id, history).await?;
+        }
+        storage.via_blocks_dal().insert_l1_batch_inscription_request_id(batch, id, kind).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_vote_proof_retries_only_for_a_confirmed_reference() -> anyhow::Result<()> {
+    use zksync_types::H256;
+
+    let fixture = BitcoinFixture::empty_blocks(1)?;
+    let proof = bitcoin_chain::batch_proof(
+        &mut fixture.chain.lock().unwrap().base,
+        1,
+        H256::repeat_byte(1),
+        H256::zero(),
+        2,
+    );
+    let txid = proof.compute_txid();
+    fixture.block(2, 0, vec![bitcoin_chain::vote_for(txid)]);
+    let (_, mut storage, mut reader) = fixture.seeded_reader(true).await?;
+    confirm_proof(&mut storage, txid).await?;
+    let error = reader.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.to_string().contains(&format!("Reading proof {txid}")), "{error:#}");
+    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 1);
+    assert_eq!(storage.via_votes_dal().get_vote_count(1).await?, (0, 0, 0));
+
+    fixture.chain.lock().unwrap().base.transactions.insert(txid.to_string(), proof);
+    reader.loop_iteration(&mut storage).await?;
+    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 2);
+    assert_eq!(storage.via_votes_dal().get_vote_count(1).await?, (0, 1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_or_invalid_vote_references_do_not_block_progress() -> anyhow::Result<()> {
+    use zksync_types::H256;
+
+    let mut chain = bitcoin_chain::Chain::default();
+    let proof =
+        bitcoin_chain::batch_proof(&mut chain, 2, H256::repeat_byte(2), H256::repeat_byte(1), 2);
+    let batch = chain.transactions.values().next().unwrap();
+    // Neither a batch in place of a proof nor a proof for batch 2 can authorize a vote for batch 1.
+    for reference in [None, Some(batch), Some(&proof)] {
+        let fixture = BitcoinFixture::empty_blocks(1)?;
+        let txid = reference.map_or_else(Txid::all_zeros, Transaction::compute_txid);
+        fixture.block(2, 0, vec![bitcoin_chain::vote_for(txid)]);
+        let (_, mut storage, mut reader) = fixture.seeded_reader(true).await?;
+        if let Some(transaction) = reference {
+            confirm_proof(&mut storage, txid).await?;
+            let mut store = fixture.chain.lock().unwrap();
+            store.base.transactions.clone_from(&chain.transactions);
+            store.base.transactions.insert(txid.to_string(), transaction.clone());
+        }
+        reader.loop_iteration(&mut storage).await?;
+        assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 2);
+        assert_eq!(storage.via_votes_dal().get_vote_count(1).await?, (0, 0, 0));
+        assert_eq!(storage.via_votes_dal().get_vote_count(2).await?, (0, 0, 0));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn replay_skips_the_saved_deposit_and_queues_the_new_one() -> anyhow::Result<()> {
     let fixture = BitcoinFixture::empty_blocks(1)?;

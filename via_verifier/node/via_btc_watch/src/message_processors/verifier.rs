@@ -27,12 +27,13 @@ pub(crate) async fn process_verifier_messages(
                     .common
                     .block_hash
                     .context("ValidatorAttestation is missing its scanned Bitcoin block hash")?;
-                let Some(batch) = indexer.get_l1_batch_number(msg).await else {
-                    continue;
-                };
                 let proof = convert_txid_to_h256(vote.input.reference_txid);
                 let Some(id) =
                     storage.via_votes_dal().get_votable_transaction_id(proof.as_bytes()).await?
+                else {
+                    continue;
+                };
+                let Some(batch) = indexer.vote_batch_number(&vote.input.reference_txid).await?
                 else {
                     continue;
                 };

@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
-use bitcoin::{transaction, TxIn};
+use bitcoin::{absolute, hashes::Hash, transaction, Transaction, TxIn};
 use via_verifier_block_reverter::ViaVerifierBlockReverter;
 use via_verifier_dal::BTC_WATCH_OWNER_LOCK_KEY;
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
@@ -36,6 +36,54 @@ async fn assert_progress(
     let last = storage.via_votes_dal().get_last_batch_in_canonical_chain().await?;
     assert_eq!(last, batch.map(|(number, hash)| (number, vec![hash; 32])));
     Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_vote_batch_retries_without_losing_the_proof() -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::new()?;
+    let proof =
+        batch_proof(&mut fixture.chain.lock().unwrap(), 1, H256::repeat_byte(1), H256::zero(), 2);
+    let txid = proof.compute_txid();
+    fixture.chain.lock().unwrap().block(2, 0, vec![proof.clone()]);
+    let (pool, mut storage) = fixture.seeded_store(1).await?;
+    let mut watcher = fixture.watcher(pool)?;
+    watcher.loop_iteration(&mut storage).await?;
+    assert_progress(&mut storage, 2, Some((1, 1))).await?;
+    let id = storage
+        .via_votes_dal()
+        .get_votable_transaction_id(
+            via_verifier_types::utils::convert_txid_to_h256(txid).as_bytes(),
+        )
+        .await?
+        .unwrap();
+    let batch = {
+        let mut chain = fixture.chain.lock().unwrap();
+        let batch = std::mem::take(&mut chain.transactions);
+        chain.transactions.insert(txid.to_string(), proof);
+        chain.block(3, 0, vec![bitcoin_chain::vote_for(txid)]);
+        batch
+    };
+    fixture.sync_headers(&mut storage).await?;
+    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.to_string().contains("Reading batch"), "{error:#}");
+    assert_progress(&mut storage, 2, Some((1, 1))).await?;
+    assert_eq!(storage.via_votes_dal().get_vote_count(id).await?, (0, 0, 0));
+
+    fixture.chain.lock().unwrap().transactions.extend(batch);
+    watcher.loop_iteration(&mut storage).await?;
+    assert_progress(&mut storage, 3, Some((1, 1))).await?;
+    assert_eq!(storage.via_votes_dal().get_vote_count(id).await?, (0, 1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_vote_does_not_block_the_verifier() -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::new()?;
+    let vote = bitcoin_chain::vote_for(bitcoin::Txid::all_zeros());
+    fixture.chain.lock().unwrap().block(2, 0, vec![vote]);
+    let (pool, mut storage) = fixture.seeded_store(1).await?;
+    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
+    assert_progress(&mut storage, 2, None).await
 }
 
 #[tokio::test]

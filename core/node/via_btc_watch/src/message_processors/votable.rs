@@ -18,26 +18,23 @@ pub(crate) async fn process_votes(
         let FullInscriptionMessage::ValidatorAttestation(attestation_msg) = msg else {
             continue;
         };
-        let Some(l1_batch_number) = indexer.get_l1_batch_number(msg).await else {
+        let proof = &attestation_msg.input.reference_txid;
+        // The sender can confirm a proof during the Bitcoin lookups.
+        // Check local confirmation afterwards before retrying or counting the vote.
+        let batch = indexer.vote_batch_number(proof).await;
+        let Some(expected) = storage.via_blocks_dal().confirmed_batch_for_proof(&proof[..]).await?
+        else {
             continue;
         };
-        let proof_reveal_txid = &attestation_msg.input.reference_txid[..];
-
-        let is_ok = matches!(attestation_msg.input.attestation, Vote::Ok);
-
-        if !storage
-            .via_blocks_dal()
-            .l1_batch_proof_tx_exists(i64::from(l1_batch_number.0), proof_reveal_txid)
-            .await?
-        {
-            tracing::warn!(
-                "Invalid verifier attestation, reveal txid not found for the l1 batch number: {:?} proof_reveal_txid: {:?}",
-                l1_batch_number,
-                proof_reveal_txid,
-            );
+        let Some(l1_batch_number) = batch? else {
+            continue;
+        };
+        if i64::from(l1_batch_number.0) != expected {
+            tracing::warn!(%proof, ?l1_batch_number, expected, "Vote references a different batch");
             continue;
         }
 
+        let is_ok = matches!(attestation_msg.input.attestation, Vote::Ok);
         let p2wpkh_address = attestation_msg
             .common
             .p2wpkh_address
@@ -46,7 +43,7 @@ pub(crate) async fn process_votes(
 
         storage
             .via_votes_dal()
-            .insert_vote(l1_batch_number.0, proof_reveal_txid, &p2wpkh_address.to_string(), is_ok)
+            .insert_vote(l1_batch_number.0, &proof[..], &p2wpkh_address.to_string(), is_ok)
             .await?;
 
         tracing::info!("New vote found for L1 batch {:?}", l1_batch_number);

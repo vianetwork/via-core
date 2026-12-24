@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
+use anyhow::Context as _;
 use bitcoin::{Amount, Block, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
 use tracing::{debug, instrument};
 
@@ -177,26 +178,27 @@ impl<C: BitcoinOps> BitcoinInscriptionIndexer<C> {
         self.wallets.clone()
     }
 
-    pub async fn get_l1_batch_number(
+    /// Only a successful read can rule out a vote for a locally known proof.
+    pub async fn vote_batch_number(
         &mut self,
-        msg: &FullInscriptionMessage,
-    ) -> Option<L1BatchNumber> {
-        let batch_txid = match msg {
-            FullInscriptionMessage::ProofDAReference(proof) => proof.input.l1_batch_reveal_txid,
-            FullInscriptionMessage::ValidatorAttestation(vote) => {
-                let proof = self.parse_transaction(&vote.input.reference_txid).await.ok()?;
-                let FullInscriptionMessage::ProofDAReference(proof) = proof.first()? else {
-                    return None;
-                };
-                proof.input.l1_batch_reveal_txid
-            }
-            _ => return None,
+        proof_txid: &Txid,
+    ) -> anyhow::Result<Option<L1BatchNumber>> {
+        let proof = self
+            .parse_transaction(proof_txid)
+            .await
+            .with_context(|| format!("Reading proof {proof_txid} for a Bitcoin vote"))?;
+        let Some(FullInscriptionMessage::ProofDAReference(proof)) = proof.first() else {
+            return Ok(None);
         };
-        let batch = self.parse_transaction(&batch_txid).await.ok()?;
-        match batch.first()? {
-            FullInscriptionMessage::L1BatchDAReference(batch) => Some(batch.input.l1_batch_index),
+        let batch_txid = proof.input.l1_batch_reveal_txid;
+        let batch = self
+            .parse_transaction(&batch_txid)
+            .await
+            .with_context(|| format!("Reading batch {batch_txid} for proof {proof_txid}"))?;
+        Ok(match batch.first() {
+            Some(FullInscriptionMessage::L1BatchDAReference(batch)) => Some(batch.input.l1_batch_index),
             _ => None,
-        }
+        })
     }
 
     pub fn get_number_of_verifiers(&self) -> usize {
