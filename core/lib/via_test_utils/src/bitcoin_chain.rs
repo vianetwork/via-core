@@ -393,6 +393,15 @@ async fn one_opening_governance_wallet_can_rotate_all_roles_in_either_order() ->
         }
         if count == 4 {
             updates.reverse();
+        } else {
+            // Neither a proposal for another network nor a deposit competes with the valid approval.
+            let other =
+                Address::p2wpkh(&CompressedPublicKey(keypair(7).public_key()), Network::Bitcoin);
+            let (wrong_network, approve_wrong) =
+                chain.bridge_update(&opening.governance, &other, &verifiers);
+            let payment = deposit(&opening.bridge);
+            let approve_payment = chain.approve_bridge(&opening.governance, &payment);
+            updates.extend([wrong_network, approve_wrong, payment, approve_payment]);
         }
         chain.block(2, 0, updates);
         chain.block(3, 0, later);

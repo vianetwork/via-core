@@ -65,18 +65,12 @@ impl BitcoinInscriptionIndexer {
             self.parse_block(height, &body, &mut messages)
                 .await
                 .with_context(|| format!("Failed to scan Bitcoin block {height}"))?;
-            let boundary = messages[first..].iter().any(|message| {
-                matches!(
-                    message,
-                    FullInscriptionMessage::UpdateGovernance(_)
-                        | FullInscriptionMessage::UpdateSequencer(_)
-                        | FullInscriptionMessage::UpdateBridge(_)
-                )
-            });
             last = block;
             times.push(body.header.time);
-            if boundary {
-                wallets = self.wallet_changes(&messages[first..], &mut start.branch, &body).await?;
+            if let Some(changes) =
+                self.wallet_changes(height, &messages[first..], &mut start.branch, &body).await?
+            {
+                wallets = changes;
                 break;
             }
         }

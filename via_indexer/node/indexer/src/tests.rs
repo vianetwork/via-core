@@ -551,6 +551,68 @@ async fn restart_waits_for_a_bitcoin_node_behind_the_checkpoint_or_proposal() ->
 }
 
 #[tokio::test]
+async fn a_confirmed_proposal_can_prove_displacement_even_after_switchback() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    for in_child in [false, true] {
+        let old = fixture_wallets();
+        let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
+        let saved = BitcoinBlock { height: 2, hash: chain.block(2, 0, vec![]) };
+        let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+        fixture.scan(&[2]).await?;
+
+        let proposal_id = json!(proposal.compute_txid());
+        let (replacement, unread) = {
+            let mut chain = source.lock().unwrap();
+            let replacement = if in_child {
+                chain.block(2, 1, vec![]);
+                chain.block(3, 1, vec![proposal.clone()])
+            } else {
+                chain.block(2, 1, vec![proposal.clone()])
+            };
+            chain.canonical.insert(2, saved.hash);
+            let unread = chain.block(3, 2, vec![proposal.clone()]);
+            chain.block(3, 0, vec![approval, proposal]);
+            (replacement, unread)
+        };
+        // Only the transaction lookup saw the other branch. Its header is now inactive.
+        let server = BitcoinRpcServer::new(None, false, move |path, req| {
+            let mut reply = source.lock().unwrap().answer(&req);
+            if req["method"] == "getrawtransaction" && req["params"][0] == proposal_id {
+                reply["blockhash"] = json!(if path == "/unread" { unread } else { replacement });
+                if path != "/unknown" {
+                    reply["confirmations"] = json!(u32::from(path != "/stale"));
+                }
+            }
+            if path == "/corrupt"
+                && req["method"] == "getblockheader"
+                && req["params"][0] == json!(replacement)
+            {
+                reply["nonce"] = json!(0);
+            }
+            reply
+        })?;
+        for path in ["unknown", "stale", "corrupt", "unread", "confirmed"] {
+            let mut scanner = reader(&fixture.pool, &server.url(path));
+            let result = scanner.loop_iteration(fixture.pool.connection().await?).await;
+            let error = result.unwrap_err();
+            if path == "confirmed" {
+                assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved);
+                fixture.assert_stopped_at(2).await?;
+            } else {
+                assert!(!error.is::<ReplacedBlock>(), "{path}: {error:#}");
+                if path == "corrupt" {
+                    assert!(format!("{error:#}").contains("Invalid Bitcoin header"), "{error:#}");
+                }
+                assert_eq!(fixture.checkpoint().await?, 2);
+                assert_eq!(fixture.initializer(false).indexer_wallets().await?, old);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() -> anyhow::Result<()>
 {
     use via_btc_client::traits::BitcoinOps;
@@ -787,7 +849,8 @@ async fn competing_late_branches_cannot_justify_a_wallet_change() -> anyhow::Res
     let (valid, approve) = chain.bridge_update(&old.governance, &next, &old.verifiers);
     let (first, early) = chain.bridge_update(&old.governance, &taproot(4), &old.verifiers);
     let (last, later) = chain.bridge_update(&old.governance, &taproot(5), &old.verifiers);
-    let approval = chain.block(2, 0, vec![valid, approve, early, later]);
+    // The highest dependency must survive even when a lower one is resolved last.
+    let approval = chain.block(2, 0, vec![valid, approve, later, early]);
     let payment = deposit(&next, 1);
     chain.block(3, 0, vec![first, payment.clone()]);
     let middle = chain.block(4, 0, vec![]);

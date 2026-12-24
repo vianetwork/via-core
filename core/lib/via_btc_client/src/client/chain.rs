@@ -75,9 +75,15 @@ pub(crate) struct Branch {
     tip: u32,
     path: Option<Arc<SavedPath>>,
     anchors: BTreeMap<u32, BlockHash>,
-    inclusions: Vec<BitcoinBlock>,
+    // The path and anchors already record the hash at each inclusion height.
+    inclusion_heights: Option<(u32, u32)>,
     detector_tip: Option<u32>,
     pub(crate) verified: Vec<BitcoinBlock>,
+}
+
+enum HeaderSource {
+    Block(BitcoinBlock),
+    Transaction { hash: BlockHash, confirmed: bool },
 }
 
 pub(super) struct ActiveHeader {
@@ -85,6 +91,19 @@ pub(super) struct ActiveHeader {
     pub parent: BlockHash,
     pub next: Option<BlockHash>,
     pub tip: u32,
+}
+
+fn checked_parent(raw: &GetBlockHeaderResult) -> anyhow::Result<BlockHash> {
+    let header = Header {
+        version: raw.version,
+        prev_blockhash: raw.previous_block_hash.context("Missing Bitcoin parent")?,
+        merkle_root: raw.merkle_root,
+        time: raw.time.try_into()?,
+        bits: CompactTarget::from_unprefixed_hex(&raw.bits)?,
+        nonce: raw.nonce,
+    };
+    ensure!(header.block_hash() == raw.hash, "Invalid Bitcoin header for {}", raw.hash);
+    Ok(header.prev_blockhash)
 }
 
 impl ActiveHeader {
@@ -98,23 +117,10 @@ impl ActiveHeader {
             raw.hash == hash && expected.unwrap_or(height) == height && raw.confirmations > 0,
             "Inconsistent Bitcoin header for {hash} at {height}"
         );
-        let header = Header {
-            version: raw.version,
-            prev_blockhash: raw.previous_block_hash.context("Missing Bitcoin parent")?,
-            merkle_root: raw.merkle_root,
-            time: raw.time.try_into()?,
-            bits: CompactTarget::from_unprefixed_hex(&raw.bits)?,
-            nonce: raw.nonce,
-        };
-        ensure!(header.block_hash() == raw.hash, "Invalid Bitcoin header for {}", raw.hash);
+        let parent = checked_parent(raw)?;
         let tip =
             height.checked_add(raw.confirmations as u32 - 1).context("Bitcoin tip overflow")?;
-        Ok(Self {
-            block: BitcoinBlock { height, hash },
-            parent: header.prev_blockhash,
-            next: raw.next_block_hash,
-            tip,
-        })
+        Ok(Self { block: BitcoinBlock { height, hash }, parent, next: raw.next_block_hash, tip })
     }
 }
 
@@ -188,15 +194,15 @@ impl BitcoinClient {
                     .cloned();
             }
         }
-        self.header(&mut branch, block.hash, Some(block.height)).await?;
+        self.header(&mut branch, HeaderSource::Block(block)).await?;
         if branch.path.is_some() {
-            self.header(&mut branch, end.hash, Some(end.height)).await?;
+            self.header(&mut branch, HeaderSource::Block(end)).await?;
         } else if saved.required.is_some() {
             branch.path = Some(Arc::new(SavedPath { end, descending: Vec::new() }));
             self.walk(&mut branch, end, block.height).await?;
             // Ancestors more than one height below cannot confirm which branch grew.
             if end.height.saturating_sub(block.height) > 2 {
-                self.header(&mut branch, end.hash, Some(end.height)).await?;
+                self.header(&mut branch, HeaderSource::Block(end)).await?;
             }
             // Retain at most 32 KiB of hashes per client. Longer paths remain valid for this scan.
             if let Some(path) = &branch.path {
@@ -213,9 +219,12 @@ impl BitcoinClient {
     async fn header(
         &self,
         branch: &mut Branch,
-        hash: BlockHash,
-        expected: Option<u32>,
+        source: HeaderSource,
     ) -> anyhow::Result<ActiveHeader> {
+        let (hash, expected) = match source {
+            HeaderSource::Block(block) => (block.hash, Some(block.height)),
+            HeaderSource::Transaction { hash, .. } => (hash, None),
+        };
         let raw = match self.rpc.get_block_header_info(&hash).await {
             Ok(raw) => raw,
             Err(err) => {
@@ -235,6 +244,11 @@ impl BitcoinClient {
             && expected.map_or(true, |h| raw.height == h as usize)
         {
             let height = u32::try_from(raw.height)?;
+            // A confirmed transaction proves this block was active before the header read.
+            // Its parent is permanent, but an inactive header cannot prove an active successor.
+            if matches!(source, HeaderSource::Transaction { confirmed: true, .. }) {
+                branch.observe_link(BitcoinBlock { height, hash }, checked_parent(&raw)?)?;
+            }
             // Core can know a header above its active tip. Only a different active hash proves replacement.
             let active = self.block_at(height).await.with_context(|| {
                 format!("Cannot verify Bitcoin block {hash} at height {height}. Check node synchronization.")
@@ -251,14 +265,17 @@ impl BitcoinClient {
 }
 
 impl Branch {
-    fn observe_header(&mut self, header: &ActiveHeader) -> anyhow::Result<()> {
-        let height = header.block.height;
+    fn observe_link(&mut self, block: BitcoinBlock, parent: BlockHash) -> anyhow::Result<()> {
         // Check the lowest height first so a conflict in new work cannot mask a saved replacement.
-        if let Some(height) = height.checked_sub(1) {
-            self.observe(BitcoinBlock { height, hash: header.parent })?;
+        if let Some(height) = block.height.checked_sub(1) {
+            self.observe(BitcoinBlock { height, hash: parent })?;
         }
-        self.observe(header.block)?;
-        if let Some((height, hash)) = height.checked_add(1).zip(header.next) {
+        self.observe(block)
+    }
+
+    fn observe_header(&mut self, header: &ActiveHeader) -> anyhow::Result<()> {
+        self.observe_link(header.block, header.parent)?;
+        if let Some((height, hash)) = header.block.height.checked_add(1).zip(header.next) {
             self.observe(BitcoinBlock { height, hash })?;
         }
         // A shorter tip can invalidate admission even when every hash in this reply matches.
@@ -280,7 +297,7 @@ impl BitcoinClient {
     ) -> anyhow::Result<()> {
         let opening = branch.saved.and_then(|s| s.required) == Some(last);
         while last.height > first {
-            let header = self.header(branch, last.hash, Some(last.height)).await?;
+            let header = self.header(branch, HeaderSource::Block(last)).await?;
             if opening {
                 let path = Arc::make_mut(branch.path.as_mut().expect("opening a saved path"));
                 path.descending.push(last.hash);
@@ -384,7 +401,7 @@ impl BitcoinClient {
         if minimum_tip > u64::from(last.height) {
             let mut check = Branch { saved, tip: minimum_tip.try_into()?, ..Branch::default() };
             check.observe(last)?;
-            self.header(&mut check, last.hash, Some(last.height)).await?;
+            self.header(&mut check, HeaderSource::Block(last)).await?;
             return Ok(());
         }
         let active = self.rpc.get_block_hash(last.height.into()).await?;
@@ -425,10 +442,16 @@ impl BitcoinClient {
         txid: Txid,
         approval: Option<&Block>,
     ) -> anyhow::Result<(BitcoinBlock, Option<FullInscriptionMessage>)> {
-        let info = self.rpc.get_raw_transaction_info(&txid).await?;
-        ensure!(info.txid == txid, "Bitcoin returned a different transaction for {txid}");
-        let hash = info.blockhash.context("Transaction has no block inclusion")?;
-        let inclusion = self.header(branch, hash, None).await?.block;
+        // Release the verbose transaction before fetching its block.
+        let (source, wtxid) = {
+            let info = self.rpc.get_raw_transaction_info(&txid).await?;
+            ensure!(info.txid == txid, "Bitcoin returned a different transaction for {txid}");
+            let hash = info.blockhash.context("Transaction has no block inclusion")?;
+            let confirmed = info.confirmations.is_some_and(|count| count > 0);
+            (HeaderSource::Transaction { hash, confirmed }, info.hash)
+        };
+        let inclusion = self.header(branch, source).await?.block;
+        let hash = inclusion.hash;
         let fetched;
         let block = match approval {
             Some(body) if body.block_hash() == hash => body,
@@ -442,12 +465,14 @@ impl BitcoinClient {
             .iter()
             .find(|tx| tx.compute_txid() == txid)
             .context("Transaction missing from the reported block")?;
-        ensure!(tx.compute_wtxid() == info.hash, "Transaction witness differs from block {hash}");
+        ensure!(tx.compute_wtxid() == wtxid, "Transaction witness differs from block {hash}");
+        let height = inclusion.height;
         let message = MessageParser::new(self.get_network())
-            .parse_system_transaction(tx, inclusion.height, None)
+            .parse_system_transaction(tx, height, None)
             .into_iter()
             .next();
-        branch.inclusions.push(inclusion);
+        let (first, last) = branch.inclusion_heights.unwrap_or((height, height));
+        branch.inclusion_heights = Some((first.min(height), last.max(height)));
         Ok((inclusion, message))
     }
 
@@ -461,14 +486,14 @@ impl BitcoinClient {
         branch.observe(block)?;
         let saved = branch.saved.unwrap_or(ScanCheckpoint::at(block.height, block.hash));
         let end = saved.required.filter(|p| p.height > block.height).unwrap_or(block);
-        let mut first = saved.block.height;
-        let mut last = end;
-        for proposal in &branch.inclusions {
-            first = first.min(proposal.height);
-            if proposal.height > last.height {
-                last = *proposal;
-            }
-        }
+        let (first, height) = branch.inclusion_heights.unwrap_or((saved.block.height, end.height));
+        let last = if height > end.height {
+            let hash =
+                *branch.anchors.get(&height).context("Missing verified Bitcoin inclusion")?;
+            BitcoinBlock { height, hash }
+        } else {
+            end
+        };
         let scanned = branch.verified.len();
         self.walk(branch, last, end.height).await?;
         // Detector rows may arrive between scans of one saved path.
