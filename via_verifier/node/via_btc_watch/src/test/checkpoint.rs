@@ -204,6 +204,105 @@ async fn withdrawal_scan_advances_and_records_once() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fulfillment_without_a_scan_checks_new_rows_inside_the_saved_proposal_path(
+) -> anyhow::Result<()> {
+    use via_musig2::types::TransactionBuilderConfig;
+    use via_verifier_types::withdrawal::{CompleteWithdrawalBatch, WithdrawalRequest};
+
+    let (fixture, pool, mut watcher) = BitcoinFixture::with_withdrawal().await?;
+    let mut storage = pool.connection().await?;
+    watcher.loop_iteration(&mut storage).await?;
+    let (source, saved, stale, active) = {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.block(3, 0, vec![]);
+        let stale = chain.block(4, 1, vec![]);
+        let active = chain.block(4, 0, vec![]);
+        chain.block(5, 0, vec![]);
+        let mut saved = chain.checkpoint(2);
+        saved.required = Some(chain.checkpoint(5).block);
+        (chain.canonical[&1], saved, stale, active)
+    };
+    storage
+        .via_indexer_dal()
+        .advance_checkpoint("via_btc_watch", saved, &Default::default())
+        .await?;
+    storage.via_l1_block_dal().insert_l1_block(4, stale.to_string()).await?;
+    let bridge = &fixture.wallets.bridge;
+    let proof = H256::repeat_byte(1);
+    let batch = CompleteWithdrawalBatch {
+        batch_number: 1,
+        chain_id: 270,
+        network: bitcoin::Network::Regtest,
+        protocol_version: 1,
+        blob_id: "batch".into(),
+        pubdata_hash: H256::repeat_byte(9),
+        start_block: 1,
+        end_block: 1,
+        pubdata: vec![1],
+        receipts: vec![],
+        withdrawals: vec![WithdrawalRequest {
+            id: "02".repeat(10),
+            receiver: bridge.clone(),
+            amount: bitcoin::Amount::from_sat(10_000),
+            l2_sender: zksync_types::Address::repeat_byte(3),
+            l2_tx_hash: H256::repeat_byte(4),
+            l2_tx_log_index: 0,
+        }],
+        nonpayable: vec![],
+    };
+    storage
+        .via_votes_dal()
+        .insert_votable_transaction(
+            1,
+            proof,
+            H256::zero(),
+            "fixture".into(),
+            proof,
+            "proof".into(),
+            "data".into(),
+            batch.blob_id.clone(),
+            Some((1, source)),
+        )
+        .await?;
+    sqlx::query("UPDATE via_votable_transactions SET is_finalized = TRUE, l1_batch_status = TRUE")
+        .execute(storage.conn())
+        .await?;
+    let wallet = bridge.script_pubkey();
+    storage
+        .via_withdrawal_dal()
+        .import_complete_batch(wallet.as_bytes(), proof.as_bytes(), &batch)
+        .await?;
+    let restart = || -> anyhow::Result<_> {
+        let mut reader = fixture.watcher(pool.clone())?;
+        reader.config.block_confirmations = 3;
+        reader.with_withdrawal_fulfillment(TransactionBuilderConfig::withdrawal(bridge.clone()), 3)
+    };
+    let accepted = "SELECT accepted_tip FROM via_withdrawal_fulfillments WHERE active";
+    for detector_tip in [4, 5] {
+        if detector_tip == 5 {
+            storage.via_l1_block_dal().insert_l1_block(5, saved.through().hash.to_string()).await?;
+        }
+        let error = restart()?.loop_iteration(&mut storage).await.unwrap_err();
+        assert!(error.to_string().contains("disagree at block 4"), "{error:#}");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(accepted).fetch_optional(storage.conn()).await?,
+            None
+        );
+        assert_eq!(storage.via_indexer_dal().ready_watch_checkpoint().await?, Some(saved));
+        fixture.assert_withdrawal_state(&mut storage, 2, Some(2)).await?;
+    }
+    storage.via_l1_block_dal().delete_l1_blocks(2).await?;
+    storage.via_l1_block_dal().insert_l1_block(4, active.to_string()).await?;
+    storage.via_l1_block_dal().insert_l1_block(5, saved.through().hash.to_string()).await?;
+    let before = fixture.requests.load(Ordering::SeqCst);
+    restart()?.loop_iteration(&mut storage).await?;
+    assert_eq!(fixture.requests.load(Ordering::SeqCst) - before, 3);
+    assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_all(storage.conn()).await?, [5]);
+    assert_eq!(storage.via_indexer_dal().ready_watch_checkpoint().await?, Some(saved));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_withdrawal_block_preserves_observations_and_holds_across_restart(
 ) -> anyhow::Result<()> {
     let (fixture, pool, mut watcher) = BitcoinFixture::with_withdrawal().await?;

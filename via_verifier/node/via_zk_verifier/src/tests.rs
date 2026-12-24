@@ -919,16 +919,14 @@ async fn stop_interrupts_connection_acquisition() {
     drop(fixture.rpc);
 }
 
-async fn stop_on_blocked_query(
-    verifier: ViaVerifier,
+async fn wait_for_blocked_query(
+    mut run: impl Future<Output = anyhow::Result<()>> + Unpin,
     observer: &mut Connection<'_, Verifier>,
     blocker: &mut Connection<'_, Verifier>,
     pattern: &str,
-) -> impl Future<Output = anyhow::Result<()>> {
+) {
     let blocker_pid: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(blocker.conn()).await.unwrap();
-    let (stop, run) = start_verifier(verifier);
-    let mut run = Box::pin(run);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             tokio::select! {
@@ -942,8 +940,32 @@ async fn stop_on_blocked_query(
             }
         }
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_blocked_checkpoint_read_after_proof_work() {
+    let fixture = lifecycle_fixture(true, false).await;
+    let mut blocker = fixture.verifier.pool.connection().await.unwrap();
+    let mut owner = BTC_WATCH_OWNER.begin(&mut blocker).await.unwrap();
+    let mut observer = fixture.verifier.pool.connection().await.unwrap();
+    let before = durable_effects(&mut observer).await;
+    let (stop, run) = start_verifier(fixture.verifier);
+    tokio::pin!(run);
+    wait_for_blocked_query(&mut run, &mut observer, &mut owner, "%pg_advisory_xact_lock%").await;
+    let mut lock = observer.start_transaction().await.unwrap();
+    sqlx::query("LOCK TABLE via_indexer_metadata IN ACCESS EXCLUSIVE MODE")
+        .execute(lock.conn())
+        .await
+        .unwrap();
+    owner.commit().await.unwrap();
+    wait_for_blocked_query(&mut run, &mut blocker, &mut lock, "%FROM via_indexer_metadata%").await;
     stop.send(true).unwrap();
-    run
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), run).await;
+    lock.commit().await.unwrap();
+    stopped.expect("shutdown waited for the checkpoint read").unwrap();
+    BTC_WATCH_OWNER.begin(&mut observer).await.unwrap().commit().await.unwrap();
+    assert_eq!(durable_effects(&mut observer).await, before);
+    assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -957,13 +979,10 @@ async fn shutdown_preserves_a_replacement_seen_before_or_after_proof_verificatio
         fixture.replace_saved_block(during_verification);
         let mut lock = blocker.start_transaction().await.unwrap();
         lock.via_indexer_dal().lock_withdrawal_invalidation().await.unwrap();
-        let run = stop_on_blocked_query(
-            fixture.verifier,
-            &mut observer,
-            &mut lock,
-            "%pg_advisory_xact_lock%",
-        )
-        .await;
+        let (stop, run) = start_verifier(fixture.verifier);
+        tokio::pin!(run);
+        wait_for_blocked_query(&mut run, &mut observer, &mut lock, "%pg_advisory_xact_lock%").await;
+        stop.send(true).unwrap();
         fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
         lock.commit().await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), run).await.unwrap().unwrap();
@@ -987,13 +1006,10 @@ async fn stop_during_a_post_marker_database_wait_rolls_back_all_effects() {
         .fetch_all(lock.conn())
         .await
         .unwrap();
-    let run = stop_on_blocked_query(
-        fixture.verifier,
-        &mut observer,
-        &mut lock,
-        "%UPDATE%via_transactions%",
-    )
-    .await;
+    let (stop, run) = start_verifier(fixture.verifier);
+    tokio::pin!(run);
+    wait_for_blocked_query(&mut run, &mut observer, &mut lock, "%UPDATE%via_transactions%").await;
+    stop.send(true).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), run).await.unwrap().unwrap();
     lock.commit().await.unwrap();
     // Wait for cancelled write and queued rollback to release their row lock.

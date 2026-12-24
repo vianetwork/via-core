@@ -116,6 +116,32 @@ async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn either_parent_rejection_blocks_an_earlier_replacement() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1), (3, 3, 2)], false).await?;
+    for (local, finalized) in [(false, None), (true, Some(false)), (true, Some(true))] {
+        sqlx::query("UPDATE via_votable_transactions SET l1_batch_status = $1, is_finalized = $2 WHERE l1_batch_number = 1")
+            .bind(local)
+            .bind(finalized)
+            .execute(storage.conn())
+            .await?;
+        let result = proofs(&fixture, &mut storage, &[(2, 12, 1)], false).await;
+        if finalized == Some(true) {
+            result?;
+            assert!(!storage.via_votes_dal().batch_exists(3).await?);
+            return verify_chain(&mut storage, 2).await;
+        }
+        assert!(matches!(
+            result,
+            Err(MessageProcessorError::ProofContinuityGap(gap))
+                if (gap.expected_batch, gap.observed_batch) == (4, 2)
+        ));
+        assert!(storage.via_votes_dal().batch_exists(3).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sibling(
 ) -> anyhow::Result<()> {
     let original = [(1, 1, 0), (2, 2, 1), (3, 3, 2), (4, 4, 3)];

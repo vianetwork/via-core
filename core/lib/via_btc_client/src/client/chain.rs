@@ -38,6 +38,20 @@ impl ActiveCheckpoint {
             .saturating_sub(u32::try_from(confirmations).unwrap_or(u32::MAX))
             .min(self.block.height.saturating_add(chunk))
     }
+
+    /// Sparse detector pages can include rows beyond the saved proposal.
+    pub fn check_saved_headers(&self, rows: Vec<(i64, String)>) -> anyhow::Result<()> {
+        let path = self.branch.path.as_ref().context("Missing saved Bitcoin path")?;
+        for (number, recorded) in rows {
+            if number > i64::from(path.end.height) {
+                break;
+            }
+            let height = u32::try_from(number)?;
+            let hash = path.at(height).context("Missing verified Bitcoin ancestor")?;
+            BitcoinBlock { height, hash }.check_detector(Some(recorded))?;
+        }
+        Ok(())
+    }
 }
 
 /// A block's parents cannot change. Its membership in the active chain can.

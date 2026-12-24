@@ -50,5 +50,5 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    zksync_db_connection::bitcoin_checkpoint_queries!(watch, stop_at_replaced_block);
+    zksync_db_connection::bitcoin_checkpoint_queries!(watch, Verifier, stop_at_replaced_block);
 }

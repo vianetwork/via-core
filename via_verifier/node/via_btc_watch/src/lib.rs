@@ -210,6 +210,15 @@ impl VerifierBtcWatch {
             let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
             if end <= height {
                 if confirmed > 0 {
+                    // Detector rows may arrive between scans while fulfillment continues.
+                    let through = tip.min(saved.through().height);
+                    if through > height {
+                        let rows = tx
+                            .via_l1_block_dal()
+                            .list_l1_blocks(i64::from(height) + 1, i64::from(through - height))
+                            .await?;
+                        start.check_saved_headers(rows)?;
+                    }
                     self.indexer.client().confirm_progress(Some(saved), saved, tip.into()).await?;
                 }
                 tx.commit().await?;

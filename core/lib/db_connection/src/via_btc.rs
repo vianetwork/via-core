@@ -1,10 +1,32 @@
 mod headers;
 
+use std::{future::Future, time::Duration};
+
+// Shutdown interrupts retries only.
+// Initial writes must finish once Bitcoin confirms displacement.
+pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
+    period: Duration,
+    stop: impl Future,
+    mut save: impl FnMut() -> F,
+) -> bool {
+    let saving = async {
+        while let Err(cause) = save().await {
+            tracing::error!("Failed to persist the Bitcoin sender stop: {cause:#}");
+            tokio::time::sleep(period).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = saving => true,
+        _ = stop => false,
+    }
+}
+
 /// Each database compiles these queries against its own SQLx schema and connection marker.
 /// The history reader owns its stop flag. The other readers use their existing reorg marker.
 #[macro_export]
 macro_rules! bitcoin_checkpoint_queries {
-    (watch, $stop:ident) => {
+    (watch, $db:ident, $stop:ident) => {
         $crate::bitcoin_checkpoint_queries!("via_indexer_metadata", "FALSE");
 
         pub async fn get_or_seed_detector_tip(
@@ -33,17 +55,46 @@ macro_rules! bitcoin_checkpoint_queries {
         // A sender or verifier can see a replacement before the next scan.
         // Persist only confirmed displacement, under the same locks as the reader.
         pub async fn retain_displacement<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
-            let Err(error) = &result else { return result };
-            let Some(replaced) = error.downcast_ref::<zksync_types::btc_block::ReplacedBlock>() else {
-                return result;
+            use anyhow::Context as _;
+            use zksync_types::btc_block::ReplacedBlock;
+
+            if let Some(ReplacedBlock(block)) = result.as_ref().err().and_then(|err| err.downcast_ref()) {
+                self.persist_displacement(*block).await.context(ReplacedBlock(*block))?;
+            }
+            result
+        }
+
+        // ReplacedBlock alone means persistence succeeded.
+        // Nested DAL errors indicate failed writes or commits.
+        // Rechecking Bitcoin risks missing displacement after branch restoration.
+        pub async fn retry_inscription_stop(
+            pool: &$crate::connection_pool::ConnectionPool<$db>,
+            error: anyhow::Error,
+            period: std::time::Duration,
+            stop: impl std::future::Future,
+        ) -> anyhow::Result<()> {
+            use zksync_types::btc_block::ReplacedBlock;
+
+            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
+            let Some(&ReplacedBlock(block)) = unsaved else { return Ok(()) };
+            let save = || async {
+                let mut storage = pool.connection_tagged("via_btc_sender").await?;
+                storage.via_indexer_dal().persist_displacement(block).await
             };
+            if $crate::via_btc::retry_marker(period, stop, save).await { Ok(()) } else { Err(error) }
+        }
+
+        async fn persist_displacement(
+            &mut self,
+            block: zksync_types::btc_block::BitcoinBlock,
+        ) -> anyhow::Result<()> {
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
             let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
-            if !matches!(pending, Some((height, _)) if height <= i64::from(replaced.0.height)) {
-                tx.via_indexer_dal().$stop(replaced.0).await?;
+            if !matches!(pending, Some((height, _)) if height <= i64::from(block.height)) {
+                tx.via_indexer_dal().$stop(block).await?;
             }
             tx.commit().await?;
-            result
+            Ok(())
         }
 
         pub async fn inscription_source(
@@ -60,6 +111,9 @@ macro_rules! bitcoin_checkpoint_queries {
             wallets: &zksync_types::via_wallet::SystemWallets,
             verified_tip: impl std::future::Future<Output = anyhow::Result<u64>>,
         ) -> anyhow::Result<u64> {
+            use anyhow::Context as _;
+            use zksync_types::btc_block::ReplacedBlock;
+
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
             let mut dal = tx.via_indexer_dal();
             let current = dal.ready_watch_checkpoint().await? == Some(saved)
@@ -68,12 +122,12 @@ macro_rules! bitcoin_checkpoint_queries {
             // Poll only after acquiring reader ownership.
             // Bitcoin may change while waiting.
             let result = verified_tip.await;
-            if let Some(zksync_types::btc_block::ReplacedBlock(block)) =
-                result.as_ref().err().and_then(|err| err.downcast_ref())
-            {
-                dal.$stop(*block).await?;
+            if let Some(ReplacedBlock(block)) = result.as_ref().err().and_then(|err| err.downcast_ref()) {
+                dal.$stop(*block).await.context(ReplacedBlock(*block))?;
+                tx.commit().await.context(ReplacedBlock(*block))?;
+            } else {
+                tx.commit().await?;
             }
-            tx.commit().await?;
             result
         }
 

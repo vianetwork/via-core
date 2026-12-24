@@ -42,7 +42,13 @@ impl ViaBtcInscriptionManager {
                 Ok(()) => {}
                 Err(err) => {
                     METRICS.manager_errors.inc();
-                    tracing::error!("Failed to process btc_sender_inscription_manager: {err}");
+                    tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
+                    drop(storage);
+                    zksync_dal::via_indexer_dal::ViaIndexerDal::retry_inscription_stop(
+                        &pool, err, timer.period(), stop_receiver.changed(),
+                    )
+                    .await
+                    .context("Main Bitcoin sender stopped before confirming the recovery marker")?;
                 }
             }
         }

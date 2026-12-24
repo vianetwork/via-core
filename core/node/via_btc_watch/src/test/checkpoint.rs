@@ -811,6 +811,39 @@ async fn retired_governance_cannot_hold_progress_with_an_unmined_proposal() -> a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inflight_sender_stop_blocks_the_reader_even_after_bitcoin_switches_back(
+) -> anyhow::Result<()> {
+    use via_btc_client::traits::BitcoinOps;
+    use zksync_dal::via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER};
+
+    let fixture = BitcoinFixture::empty_blocks(1)?;
+    let (pool, mut storage, mut reader) = fixture.seeded_reader(true).await?;
+    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+    fixture.block(1, 1, vec![]);
+    let result = fixture.client("sender").verified_tip(saved).await;
+    let mut read_only = storage.start_transaction().await?;
+    sqlx::query("SET TRANSACTION READ ONLY").execute(read_only.conn()).await?;
+    let failure = read_only.via_indexer_dal().retain_displacement(result).await.unwrap_err();
+    assert!(failure.is::<zksync_dal::DalError>());
+    read_only.rollback().await?;
+    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    fixture.block(1, 0, vec![]);
+    let requests = fixture.chain.lock().unwrap().requests.len();
+    let owner = BTC_WATCH_OWNER.begin(&mut storage).await?;
+    let period = Duration::from_millis(10);
+    let blocked =
+        ViaIndexerDal::retry_inscription_stop(&pool, failure, period, std::future::ready(()));
+    let pending = timeout(Duration::from_secs(2), blocked).await?.unwrap_err();
+    owner.commit().await?;
+    let retry =
+        ViaIndexerDal::retry_inscription_stop(&pool, pending, period, std::future::pending::<()>());
+    timeout(Duration::from_secs(5), retry).await??;
+    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
+    assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
+    fixture.assert_scan_blocked(&mut reader, &mut storage).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_commit_rolls_back_deposit_wallet_and_upgrade_then_same_reader_retries(
 ) -> anyhow::Result<()> {
     let fixture = BitcoinFixture::new()?;

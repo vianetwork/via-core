@@ -166,15 +166,19 @@ impl ViaVerifier {
             };
 
             // Bitcoin may replace blocks at unchanged heights during proof verification.
-            let checked = self.state.synchronized_checkpoint_until(&mut owner, &mut stop).await;
-            if !matches!(&checked, Ok(Some(current)) if *current == checkpoint) {
-                // Discarding this verdict must preserve any recovery marker from this check.
-                owner.commit().await?;
-                checked?;
-                tracing::info!(
-                    "Skipped proof verdict for batch {l1_batch_number}. The Bitcoin checkpoint changed or the reader is paused."
-                );
-                return Ok(());
+            match self.state.synchronized_checkpoint_until(&mut owner, &mut stop).await {
+                Ok(Some(current)) if current == checkpoint => {}
+                Ok(_) => {
+                    tracing::info!(
+                        "Skipped proof verdict for batch {l1_batch_number}. The Bitcoin checkpoint changed or the reader is paused."
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    // Confirmed replacements leave recovery markers pending until commit.
+                    owner.commit().await?;
+                    return Err(error);
+                }
             }
             let write = record_approval(
                 &mut owner,

@@ -40,5 +40,5 @@ impl ViaIndexerDal<'_, '_> {
             .map_err(Into::into)
     }
 
-    zksync_db_connection::bitcoin_checkpoint_queries!(watch, record_displaced_checkpoint);
+    zksync_db_connection::bitcoin_checkpoint_queries!(watch, Core, record_displaced_checkpoint);
 }
