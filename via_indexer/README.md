@@ -37,6 +37,10 @@ Stop all previous writers before migrating. Preserve a consistent backup of the 
 recording blocks or repairs, the migration refuses a downgrade. Starting an older image can lose the evidence needed to
 recover.
 
+When rehearsing a restore, compare the schema as well as the rows. On PostgreSQL 18, a copied `NOT NULL` constraint can
+take the original name during restore. The history migrations give colliding copies distinct names so the restored
+catalog matches the backup. Apply both migrations before taking the new backup.
+
 - **New store.** An empty history starts at the configured bootstrap block.
 - **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
   rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
