@@ -19,11 +19,8 @@ use via_test_utils::{
     bitcoin_rpc::BitcoinRpcServer,
     utils::test_wallets,
 };
-use zksync_config::ViaBtcWatchConfig;
-use zksync_types::{
-    btc_block::ScanCheckpoint,
-    via_wallet::{SystemWallets, SystemWalletsDetails},
-};
+use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
+use zksync_types::via_wallet::SystemWallets;
 
 use crate::L1Indexer;
 
@@ -54,24 +51,16 @@ pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Tr
     tx
 }
 
-async fn history_at(
-    wallets: &SystemWallets,
-    start: ScanCheckpoint,
-) -> anyhow::Result<(ConnectionPool<Indexer>, Connection<'static, Indexer>)> {
-    let pool = ConnectionPool::<Indexer>::test_pool().await;
-    let mut storage = pool.connection().await?;
-    let details = SystemWalletsDetails::try_from(wallets.clone())?;
-    storage.via_indexer_dal().insert_wallets(&details, start.block.height.into()).await?;
-    storage.via_indexer_dal().init_checkpoint(L1Indexer::module_name(), start).await?;
-    Ok((pool, storage))
-}
-
-async fn restart(pool: &ConnectionPool<Indexer>, url: &str) -> anyhow::Result<()> {
+async fn restart(
+    pool: &ConnectionPool<Indexer>,
+    genesis: &ViaGenesisConfig,
+    url: &str,
+) -> anyhow::Result<()> {
     let client = regtest_client(url);
     let wallets = ViaIndexerStorageInitializer::new(
         pool.clone(),
         client.clone(),
-        Default::default(),
+        genesis.clone(),
         L1Indexer::module_name(),
         false,
     )
@@ -108,8 +97,12 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
     let mut chain = Chain::default();
     let old = fixture_wallets();
     let new_bridge = test_wallets().bridge;
+    let active = chain.block(41, 0, vec![]);
+    let genesis = chain.bootstrap_at(42, &old);
+    let start = chain.checkpoint(42);
     let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
     let id = json!(proposal.compute_txid());
+    assert_ne!(id, genesis.bootstrap_txids[0]);
     let old_payment = payment(&mut chain, &old.bridge, &[1]);
     let new_payment = payment(&mut chain, &new_bridge, &[2]);
     let expected = [(
@@ -124,8 +117,7 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
     )];
     // Only the competing branch includes the proposal before the approval.
     let fork = chain.block(41, 1, vec![proposal.clone()]);
-    chain.block(41, 0, vec![]);
-    let start = ScanCheckpoint::at(42, chain.block(42, 0, vec![]));
+    chain.canonical.insert(41, active);
     chain.block(43, 0, vec![approval]);
     chain.block(44, 0, vec![proposal, old_payment, new_payment]);
     let rpc = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |path, req| {
@@ -147,18 +139,19 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
             _ => chain.answer(&req),
         }
     })?;
-    let (pool, mut observer) = history_at(&old, start).await?;
+    let pool = ConnectionPool::<Indexer>::test_pool().await;
+    let mut observer = pool.connection().await?;
     for (path, reason) in
         [("at-approval", "no block inclusion"), ("stale-proposal", "not on the active chain")]
     {
-        let error = restart(&pool, &rpc.url(path)).await.unwrap_err();
+        let error = restart(&pool, &genesis, &rpc.url(path)).await.unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert_history(&mut observer, 42, &[]).await?;
         assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, old);
     }
-    restart(&pool, &rpc.url("after")).await?;
+    restart(&pool, &genesis, &rpc.url("after")).await?;
     assert_history(&mut observer, 43, &[]).await?;
-    restart(&pool, &rpc.url("after")).await?;
+    restart(&pool, &genesis, &rpc.url("after")).await?;
     assert_history(&mut observer, 44, &expected).await?;
     assert_eq!(observer.via_indexer_dal().wallets_at(44).await?, old);
     Ok(())
@@ -180,7 +173,8 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let third_payment = (44, third.compute_txid(), 1_600_001_200);
     let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
     let proposal_id = json!(proposal.compute_txid());
-    let start = ScanCheckpoint::at(41, chain.block(41, 0, vec![]));
+    let genesis = chain.bootstrap_at(41, &old);
+    let start = chain.checkpoint(41);
     let stale = chain.block(42, 1, vec![proposal.clone()]);
     let mined = chain.block(42, 0, vec![first, proposal]);
     let replacement = chain.block(43, 1, vec![]);
@@ -224,7 +218,8 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         }
     })?;
 
-    let (pool, mut observer) = history_at(&old, start).await?;
+    let pool = ConnectionPool::<Indexer>::test_pool().await;
+    let mut observer = pool.connection().await?;
     let receiver = old.sequencer.to_string();
     let expected = [
         (first_payment, 0, 2),
@@ -253,14 +248,14 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
     let old_outputs = &expected[..9];
 
-    let result = restart(&pool, &rpc.url("missing-parent")).await;
+    let result = restart(&pool, &genesis, &rpc.url("missing-parent")).await;
     assert_history(&mut observer, 41, &[]).await?;
     assert!(matches!(
         result.unwrap_err().downcast_ref(),
         Some(IndexerError::BitcoinClientError(BitcoinError::Rpc(_)))
     ));
 
-    let error = restart(&pool, &rpc.url("missing-proposal")).await.unwrap_err();
+    let error = restart(&pool, &genesis, &rpc.url("missing-proposal")).await.unwrap_err();
     assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))), "{error:#}");
     assert_history(&mut observer, 41, &[]).await?;
     for (fault, reason) in [
@@ -269,7 +264,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         ("stale-proposal", "not on the active chain"),
         ("reorg", "replaced by"),
     ] {
-        let error = restart(&pool, &rpc.url(fault)).await.unwrap_err();
+        let error = restart(&pool, &genesis, &rpc.url(fault)).await.unwrap_err();
         assert!(!error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
         assert!(format!("{error:#}").contains(reason), "{fault} failed with {error:#}");
         assert_history(&mut observer, 41, &[]).await?;
@@ -284,7 +279,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         // A restart at the saved tip must no longer need the unavailable parent.
         ("missing-parent", 44, &expected[..]),
     ] {
-        restart(&pool, &rpc.url(node)).await?;
+        restart(&pool, &genesis, &rpc.url(node)).await?;
         assert_history(&mut observer, height, outputs).await?;
         assert_eq!(observer.via_indexer_dal().wallets_at(42).await?, old);
         assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
@@ -295,8 +290,15 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         .via_indexer_dal()
         .advance_checkpoint(L1Indexer::module_name(), start, &Default::default())
         .await?;
-    let error = restart(&pool, &rpc.url("healthy")).await.unwrap_err();
-    assert!(format!("{error:#}").contains("above saved Bitcoin block 41"), "{error:#}");
+    restart(&pool, &genesis, &rpc.url("healthy")).await?;
+    let stopped: bool = sqlx::query_scalar("SELECT stopped FROM indexer_metadata")
+        .fetch_one(observer.conn())
+        .await?;
+    assert!(stopped);
     assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
-    assert_history(&mut observer, 41, &expected).await
+    for _ in 0..2 {
+        restart(&pool, &genesis, &rpc.url("healthy")).await?;
+    }
+    assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
+    assert_history(&mut observer, 44, &expected).await
 }

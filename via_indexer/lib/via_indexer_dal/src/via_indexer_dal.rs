@@ -2,10 +2,16 @@ use zksync_db_connection::{
     advisory_lock::{AdvisoryLockKey, TransactionAdvisoryLock},
     connection::Connection,
     error::DalResult,
-    instrument::{InstrumentExt, Instrumented},
+    instrument::InstrumentExt,
 };
 
 use crate::Indexer;
+
+mod ancestry;
+mod publication;
+mod repair;
+pub use ancestry::PaymentCounts;
+pub use repair::{History, IncompleteHistory, Repair};
 
 /// A reset can replace the checkpoint while a scan still holds its old height.
 /// Serialize both before the first read, even when there is no checkpoint row yet.
@@ -21,44 +27,14 @@ pub struct ViaIndexerDal<'a, 'c> {
 impl ViaIndexerDal<'_, '_> {
     zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
-    /// Check the history tables once at startup under the history lock.
-    /// A missing scan position permits bootstrap only when all four tables are empty.
-    pub async fn history_checkpoint(
-        &mut self,
-        module: &str,
-    ) -> DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
-        let checkpoint = self.read_checkpoint(module).await?;
-        let height = checkpoint.map(|saved| i64::from(saved.block.height));
-        let uncovered = sqlx::query_scalar!(
-            r#"
-            SELECT (
-                ($1::BIGINT IS NULL AND EXISTS (SELECT 1 FROM indexer_metadata))
-                OR EXISTS (SELECT 1 FROM via_wallets WHERE $1 IS NULL OR l1_block_number > $1)
-                OR EXISTS (SELECT 1 FROM deposits WHERE $1 IS NULL OR block_number > $1)
-                OR EXISTS (SELECT 1 FROM withdrawals WHERE $1 IS NULL OR block_number > $1)
-            ) AS "uncovered!"
-            "#,
-            height
-        )
-        .instrument("history_checkpoint")
-        .report_latency()
-        .fetch_one(self.storage)
-        .await?;
-        if uncovered {
-            let reason = match height {
-                Some(height) => anyhow::anyhow!(
-                    "Payment or wallet rows above saved Bitcoin block {height}. Preserve history and reconcile."
-                ),
-                None => anyhow::anyhow!("Missing or zero history checkpoint. History preserved."),
-            };
-            return Err(Instrumented::new("history_checkpoint").constraint_error(reason));
-        }
-        Ok(checkpoint)
-    }
-
-    pub async fn stop_history(&mut self, module: &str) -> DalResult<()> {
-        sqlx::query!("UPDATE indexer_metadata SET stopped = TRUE WHERE module = $1", module)
-            .instrument("stop_history")
+    pub async fn reset_blocks(&mut self) -> anyhow::Result<()> {
+        let result = sqlx::query!("SELECT id FROM history_repairs WHERE published_at IS NULL")
+            .instrument("check_pending_repair")
+            .fetch_optional(self.storage)
+            .await?;
+        anyhow::ensure!(result.is_none(), "History repair is pending. Preserve both copies.");
+        sqlx::query!("DELETE FROM history_blocks")
+            .instrument("reset_history_blocks")
             .execute(self.storage)
             .await?;
         Ok(())

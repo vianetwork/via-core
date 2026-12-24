@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM history_blocks",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "30521b3e4358b2f8ffd27245f43bc4e17c0ff85c9ea400b326821a33e2a2ac45"
+}

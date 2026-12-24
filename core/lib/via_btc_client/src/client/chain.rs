@@ -8,6 +8,9 @@ use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
 use super::BitcoinClient;
 use crate::{indexer::MessageParser, traits::BitcoinOps, types::FullInscriptionMessage};
 
+// Keep up to 32 KiB of immutable links per client. Longer paths remain valid for one scan.
+const CACHED_HASHES: usize = 1024;
+
 #[derive(Debug)]
 pub enum CheckpointStatus {
     Active(ActiveCheckpoint),
@@ -23,13 +26,35 @@ pub struct ActiveCheckpoint {
 }
 
 impl ActiveCheckpoint {
+    /// Include the bootstrap block's parent so the first stored link has a checked source.
+    pub fn opening_path(&self) -> anyhow::Result<Vec<BitcoinBlock>> {
+        let parent = self.block.height.checked_sub(1).context("Missing bootstrap parent")?;
+        let end = self.branch.path.as_ref().map_or(self.block, |path| path.end);
+        (parent..=end.height)
+            .map(|height| {
+                let hash = self
+                    .branch
+                    .path_hash(height)
+                    .or_else(|| self.branch.anchors.get(&height).copied())
+                    .context("Incomplete Bitcoin bootstrap path")?;
+                Ok(BitcoinBlock { height, hash })
+            })
+            .collect()
+    }
+
     /// Detector rows can locate headers. Only Bitcoin can establish active membership.
     pub fn with_headers(mut self, rows: &[(i64, String)], tip: u32) -> Self {
-        self.branch.detector_tip = Some(tip);
+        self.branch.capture = Capture::Detector(tip);
         if rows.len() >= 3 {
             self.hints =
                 rows.iter().filter_map(|(h, hash)| Some((*h, hash.parse().ok()?))).collect();
         }
+        self
+    }
+
+    /// History already owns the opening path. Return only scanned blocks and new evidence.
+    pub fn for_history(mut self) -> Self {
+        self.branch.capture = Capture::History;
         self
     }
 
@@ -58,12 +83,22 @@ impl ActiveCheckpoint {
 #[derive(Debug, Clone)]
 pub(super) struct SavedPath {
     end: BitcoinBlock,
-    descending: Vec<BlockHash>,
+    parents: Vec<BlockHash>,
 }
 
 impl SavedPath {
     fn at(&self, height: u32) -> Option<BlockHash> {
-        self.descending.get(self.end.height.checked_sub(height)? as usize).copied()
+        match self.end.height.checked_sub(height)? {
+            0 => Some(self.end.hash),
+            n => self.parents.get(n as usize - 1).copied(),
+        }
+    }
+
+    fn earliest(&self) -> BitcoinBlock {
+        BitcoinBlock {
+            height: self.end.height - self.parents.len() as u32,
+            hash: self.parents.last().copied().unwrap_or(self.end.hash),
+        }
     }
 }
 
@@ -77,8 +112,16 @@ pub(crate) struct Branch {
     anchors: BTreeMap<u32, BlockHash>,
     // The path and anchors already record the hash at each inclusion height.
     inclusion_heights: Option<(u32, u32)>,
-    detector_tip: Option<u32>,
+    capture: Capture,
     pub(crate) verified: Vec<BitcoinBlock>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum Capture {
+    #[default]
+    None,
+    Detector(u32),
+    History,
 }
 
 enum HeaderSource {
@@ -150,6 +193,28 @@ impl Branch {
 }
 
 impl BitcoinClient {
+    /// A lookup by height skips newer blocks on the active side of the fork.
+    /// Each parent after that must come from the exact active child just verified.
+    pub async fn fork_point(
+        &self,
+        saved: BitcoinBlock,
+        stored: &[(u32, BlockHash, BlockHash)],
+    ) -> Result<BitcoinBlock, via_reorg::ForkError<anyhow::Error>> {
+        use via_reorg::{common_ancestor, ForkError};
+
+        if !stored.first().is_some_and(|&(h, hash, _)| (h, hash) == (saved.height, saved.hash)) {
+            return Err(ForkError::MissingHistory);
+        }
+        let active = self.block_at(saved.height).await.map_err(ForkError::Source)?;
+        let (height, hash) =
+            common_ancestor((active.height, active.hash), stored, |height, hash| async move {
+                let raw = self.rpc.get_block_header_info(&hash).await?;
+                Ok(ActiveHeader::check(&raw, hash, Some(height))?.parent)
+            })
+            .await?;
+        Ok(BitcoinBlock { height, hash })
+    }
+
     pub async fn check_restart(
         &self,
         saved: ScanCheckpoint,
@@ -190,30 +255,62 @@ impl BitcoinClient {
             } else {
                 branch.path = cached
                     .as_ref()
-                    .filter(|p| p.end == end && p.at(block.height) == Some(block.hash))
+                    .filter(|p| {
+                        p.end == end && p.at(block.height).map_or(true, |h| h == block.hash)
+                    })
                     .cloned();
             }
         }
         self.header(&mut branch, HeaderSource::Block(block)).await?;
-        if branch.path.is_some() {
-            self.header(&mut branch, HeaderSource::Block(end)).await?;
-        } else if saved.required.is_some() {
-            branch.path = Some(Arc::new(SavedPath { end, descending: Vec::new() }));
-            self.walk(&mut branch, end, block.height).await?;
-            // Ancestors more than one height below cannot confirm which branch grew.
-            if end.height.saturating_sub(block.height) > 2 {
-                self.header(&mut branch, HeaderSource::Block(end)).await?;
-            }
-            // Retain at most 32 KiB of hashes per client. Longer paths remain valid for this scan.
-            if let Some(path) = &branch.path {
-                if path.descending.capacity() <= 1024 {
-                    if let Ok(mut cached) = self.links.try_lock() {
-                        *cached = Some(path.clone());
-                    }
-                }
-            }
+        if saved.required.is_some() {
+            self.open_path(&mut branch, end, block.height).await?;
         }
         Ok(ActiveCheckpoint { block, tip: branch.tip, branch, hints: Vec::new() })
+    }
+
+    // A cached endpoint fixes its ancestors, even when the path is longer than the cache.
+    // Resume at the lowest verified link and prove every remaining parent down to the saved block.
+    async fn open_path(
+        &self,
+        branch: &mut Branch,
+        end: BitcoinBlock,
+        first: u32,
+    ) -> anyhow::Result<()> {
+        let mut last = if let Some(path) = &branch.path {
+            let lowest = path.earliest();
+            self.header(branch, HeaderSource::Block(end)).await?;
+            if lowest.height <= first {
+                return Ok(());
+            }
+            lowest
+        } else {
+            branch.path = Some(Arc::new(SavedPath { end, parents: Vec::new() }));
+            end
+        };
+        while last.height > first {
+            let header = self.header(branch, HeaderSource::Block(last)).await?;
+            Arc::make_mut(branch.path.as_mut().expect("opening a saved path"))
+                .parents
+                .push(header.parent);
+            branch.anchors.remove(&last.height);
+            last = BitcoinBlock { height: last.height - 1, hash: header.parent };
+        }
+        // Ancestors more than one height below cannot confirm which branch grew.
+        if end.height - first > 2 {
+            self.header(branch, HeaderSource::Block(end)).await?;
+        }
+        if let Some(path) = &branch.path {
+            if path.parents.capacity() <= CACHED_HASHES {
+                self.cache_path(path.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn cache_path(&self, path: Arc<SavedPath>) {
+        if let Ok(mut cached) = self.links.try_lock() {
+            *cached = Some(path);
+        }
     }
 
     async fn header(
@@ -295,22 +392,18 @@ impl BitcoinClient {
         mut last: BitcoinBlock,
         first: u32,
     ) -> anyhow::Result<()> {
-        let opening = branch.saved.and_then(|s| s.required) == Some(last);
         while last.height > first {
             let header = self.header(branch, HeaderSource::Block(last)).await?;
-            if opening {
-                let path = Arc::make_mut(branch.path.as_mut().expect("opening a saved path"));
-                path.descending.push(last.hash);
-                branch.anchors.remove(&last.height);
-                if last.height == first + 1 {
-                    path.descending.push(header.parent);
-                }
-            } else if let Some(child) = last.height.checked_add(1) {
-                // In the final walks the child has now been checked against its parent's active successor.
+            if let Some(child) = last.height.checked_add(1) {
+                // The child has been checked against its parent's active successor.
                 branch.anchors.remove(&child);
-                if branch.detector_tip.is_some_and(|tip| last.height <= tip) {
-                    branch.verified.push(last);
-                }
+            }
+            if match branch.capture {
+                Capture::None => false,
+                Capture::History => true,
+                Capture::Detector(tip) => last.height <= tip,
+            } {
+                branch.verified.push(last);
             }
             last = BitcoinBlock { height: last.height - 1, hash: header.parent };
         }
@@ -378,7 +471,7 @@ impl BitcoinClient {
         let parent = BitcoinBlock { height: last.height, hash: body.header.prev_blockhash };
         branch.observe(parent).with_context(|| format!("Bitcoin parent changed at {height}"))?;
         branch.observe(block)?;
-        if branch.detector_tip.is_some() {
+        if branch.capture != Capture::None {
             branch.verified.push(block);
         }
         Ok((block, body))
@@ -497,15 +590,32 @@ impl BitcoinClient {
         let scanned = branch.verified.len();
         self.walk(branch, last, end.height).await?;
         // Detector rows may arrive between scans of one saved path.
-        if let Some(tip) = branch.detector_tip.take() {
+        let capture = std::mem::take(&mut branch.capture);
+        if let Capture::Detector(tip) = capture {
             for height in (block.height..end.height.min(tip)).rev() {
                 let height = height + 1;
                 let hash = branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
                 branch.verified.push(BitcoinBlock { height, hash });
             }
-            branch.verified[scanned..].reverse();
         }
+        branch.verified[scanned..].reverse();
         self.walk(branch, saved.block, first).await?;
+        // A newly proved extension can seed the next opening walk.
+        if capture == Capture::History && last.height > end.height {
+            let count = CACHED_HASHES.min((last.height - block.height) as usize);
+            let mut parents = Vec::with_capacity(count);
+            parents.extend(
+                branch.verified[scanned..].iter().rev().skip(1).take(count).map(|b| b.hash),
+            );
+            for h in (block.height..=end.height).rev().take(count - parents.len()) {
+                parents.push(if h == block.height {
+                    block.hash
+                } else {
+                    branch.path_hash(h).context("Missing verified Bitcoin ancestor")?
+                });
+            }
+            self.cache_path(Arc::new(SavedPath { end: last, parents }));
+        }
         Ok(ScanCheckpoint { block, required: Some(last).filter(|p| p.height > block.height) })
     }
 }

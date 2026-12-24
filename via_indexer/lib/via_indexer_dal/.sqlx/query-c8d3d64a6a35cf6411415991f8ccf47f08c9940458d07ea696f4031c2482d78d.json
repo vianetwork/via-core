@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT height, hash, required_height, required_hash FROM history_blocks\n             WHERE height <= $1 AND deposits IS NOT NULL AND height < COALESCE(\n                (SELECT min(height) FROM history_blocks WHERE required_height > $1), $1 + 1\n             ) ORDER BY height DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "height",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "hash",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "required_height",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "required_hash",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c8d3d64a6a35cf6411415991f8ccf47f08c9940458d07ea696f4031c2482d78d"
+}

@@ -32,36 +32,46 @@ Upgrading cannot recover payments missed by an older reader.
 
 ## Upgrading the history indexer
 
-Stop all old writers before applying the migrations. Keep them stopped. Automatic bootstrap requires all four tables to
-be empty. These are `indexer_metadata`, `via_wallets`, `deposits` and `withdrawals`. An ordinary restart needs dated
-wallets and a scan position with a hash. Older wallets get height zero. Older stores retain the saved height without a
-hash. Even a healthy installation with either kind of row needs separate reconciliation before it can resume.
+Stop all previous writers before migrating. Preserve a consistent backup of the entire database, including the
+`via_history_rebuild` schema, sequences and archives. Test the restore on a separate copy. After history starts
+recording blocks or repairs, the migration refuses a downgrade. Starting an older image can lose the evidence needed to
+recover.
 
-A hash read from Bitcoin today cannot prove which branch produced old payments. Preserve the four tables together. Do
-not fill in missing values or enable `restart_indexing` to clear an error.
+- **New store.** An empty history starts at the configured bootstrap block.
+- **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
+  rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
+  for a second copy, indexes and transaction logs. Keep the same bootstrap configuration during a repair.
+- **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
+  hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
+  repair records also requires investigation.
 
-### Startup stops with `Payment or wallet rows above saved Bitcoin block`
+The migration owner needs permission to create a schema. Before startup, verify that the history writer can use both
+schemas and their sequences. It needs to read and insert history and archive rows, update checkpoints and repairs, and
+delete replaced and temporary rows. The reader moves the old rows into the archive in the same transaction that
+publishes the new ones. It does not need `TRUNCATE`. Rehearse this with the intended service role. Ordinary API queries
+continue to read the original tables.
 
-If the saved position is 41 and a wallet or payment is dated 43, ordinary startup stops before making any changes. An
-older reader or a partial restore can leave rows from a branch Bitcoin has since replaced. Even if block 41 is still
-active, replaying the next two blocks could keep a wallet or payment from the wrong branch.
+### What changes during a repair
 
-The check runs once at startup and can read both payment tables in full. To find the affected tables, run this read-only
-query on the history database.
+A payment can appear as soon as Bitcoin mines it. If Bitcoin replaces the block, the reader records a stop and looks for
+the last shared block. It can repair up to **100 replaced blocks**, counting from the last block it relied on. New
+blocks above that height do not count. This limit does not delay a payment by 100 confirmations.
 
-```sql
-SELECT m.last_indexer_l1_block,
-       (SELECT count(*) FROM via_wallets WHERE l1_block_number > m.last_indexer_l1_block) AS wallets_above,
-       (SELECT count(*) FROM deposits WHERE block_number > m.last_indexer_l1_block) AS deposits_above,
-       (SELECT count(*) FROM withdrawals WHERE block_number > m.last_indexer_l1_block) AS withdrawals_above
-FROM indexer_metadata m
-WHERE m.module = 'l1_indexer';
-```
+A wallet decision can make the replay longer. If an approval in 43 depended on a proposal mined in 44, replacing only 44
+requires rechecking 43. The reader replays the affected blocks in batches and verifies the new branch before publishing.
+A second fork can change where replay must start.
 
-Preserve all four tables and contact the indexer maintainer if any count is positive. Do not delete the rows or raise
-the saved height. Three zero counts cannot detect a missing deposit below the saved height. Before using a restored
-database, verify that all four tables came from the same complete snapshot. If that cannot be established, compare with
-an independent rebuild before resuming.
+If the saved position is 41 and the database contains a payment from 43, startup pauses ordinary scans and starts an
+independent rebuild. It also checks payment and wallet counts by block and can find a missing earlier payment. These
+checks can read every history row. They cannot detect all damage, such as a changed amount with the same number of
+payments at the same height. Always restore one complete snapshot.
+
+The rebuild must agree on every payment, wallet and block through 41, including evidence from later blocks that
+influenced a wallet decision. If it agrees, the reader archives the rows after 41 and publishes the replayed rows. If a
+deposit from 39 is missing, both copies stay available for comparison. An operator must resolve that difference.
+
+During replay, users can still see the previous history. Successful publication switches the affected rows, wallets and
+checkpoint together. It changes no balance, vote, signature or Bitcoin payout.
 
 ## If payment history stops updating
 
@@ -73,8 +83,9 @@ Verify that a person receives both a failed-start alert and a stalled-reader ale
 2. Run the read-only query below. Compare the saved height and hash with an independent Bitcoin node on the same
    network. History follows the tip. Investigate a scan position ahead of the tip, one that stays behind as new blocks
    arrive, or a different hash at the same height. A quiet period without payments is normal.
-3. For an RPC outage, check connectivity and transaction indexing. A running reader retries. For missing data or a
-   replaced block, preserve the four tables and escalate to the indexer maintainer.
+3. Check whether a replay is advancing using the second query below. Missing Bitcoin data can delay a repair. Check
+   connectivity, transaction indexing and the node's synchronization. If progress stops, a conflict is recorded or the
+   process exits, preserve both schemas and escalate to the indexer maintainer.
 4. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
 
 ```sql
@@ -83,19 +94,34 @@ FROM indexer_metadata
 WHERE module = 'l1_indexer';
 ```
 
+### Is a repair in progress?
+
+Run this read-only query on the history database after migrating. A pending repair keeps `stopped = true`. The visible
+scan position stays fixed while the replay height advances toward its target. A conflict requires a person. If there is
+a stop without a pending repair, preserve the database and logs for investigation.
+
+```sql
+SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_from,
+       r.last_indexer_l1_block AS replay_height, p.target, p.conflict, p.started_at
+FROM history_repairs p
+LEFT JOIN via_history_rebuild.indexer_metadata r USING (module)
+WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
+```
+
 ### A saved block was replaced
 
 A one-block reorganization can affect history. A later proposal can also disappear while the last scanned block remains
 active. Check both saved hashes when present. If Bitcoin Core reports `confirmations: -1`, check the active hash at that
-height. The node may still be catching up. A different active hash confirms a replacement. The reader then records
-`stopped = true` and exits. A restart preserves that stop. Keep the saved work and the logs for
-[read-only investigation](../docs/via_guides/reorg.md). Older stores with a missing block hash cannot start.
+height. The node may still be catching up. A different active hash confirms a replacement. A restart can resume a
+verified replay. The original branch returning alone cannot clear the stop. Gaps in the stored path, an unavailable
+common block or more than 100 displaced blocks prevent automatic publication. Keep the saved work and logs for
+[read-only investigation](../docs/via_guides/reorg.md). Never clear a stop by hand or guess a hash.
 
 ### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
 
 The indexer found existing rows without a usable scan position. Check `indexer_metadata.last_indexer_l1_block` and
-verify that the metadata, wallets, deposits and withdrawals came from the same backup. Preserve all four tables for
-recovery. Guessing a height can skip payments.
+verify that both schemas came from the same backup. Preserve the entire database for recovery. Guessing a height can
+skip payments.
 
 ### Startup stops with `Undated wallet in via_wallets`
 
@@ -117,9 +143,10 @@ from insertion order or enable `restart_indexing` just to clear the error.
 
 ## Reindexing
 
-**Setting `restart_indexing=true` deletes all indexed history and wallet rows on each start, including undated rows.**
-Leave the flag off during ordinary restarts. A reset restores the bootstrap wallets and scans from the block after
-bootstrap. It ignores `start_l1_block_number` because a partial replay could start with the wrong wallets.
+**Setting `restart_indexing=true` deletes the active history, block records and wallets, including undated rows.** Leave
+it off during ordinary restarts. A pending repair blocks this reset. A reset preserves earlier archives, restores the
+bootstrap wallets and scans from the next block. It ignores `start_l1_block_number` because a partial replay could start
+with the wrong wallets.
 
 Stop other history readers before a reset. Updated readers take the same database lock for scans and startup, but older
 readers can still overwrite the reset checkpoint. If any bootstrap role has no addresses, the reset fails and the

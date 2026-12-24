@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH payments AS (\n                INSERT INTO deposits SELECT * FROM via_history_rebuild.deposits WHERE block_number >= $1\n             ), payouts AS (\n                INSERT INTO withdrawals SELECT * FROM via_history_rebuild.withdrawals WHERE block_number >= $1\n             ), wallets AS (\n                INSERT INTO via_wallets (role, address, tx_hash, created_at, l1_block_number)\n                SELECT role, address, tx_hash, created_at, l1_block_number FROM via_history_rebuild.via_wallets\n                WHERE l1_block_number >= $1 ORDER BY l1_block_number, id\n             )\n             INSERT INTO history_blocks SELECT * FROM via_history_rebuild.history_blocks\n             WHERE height >= $1 OR NOT EXISTS (SELECT 1 FROM history_blocks)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ef2c04aa3900d8be01a691ca4de747d9deacbc44c49d2f86238f2e651740bed"
+}

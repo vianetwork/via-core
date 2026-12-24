@@ -16,6 +16,9 @@
 
 use std::str::FromStr;
 
+mod ancestry;
+pub use ancestry::{common_ancestor, ForkError, ROLLBACK_SEARCH_LIMIT};
+
 /// Compare local `via_l1_blocks` rows with canonical Bitcoin blocks by height.
 ///
 /// Missing canonical data or unreadable hashes yield [`Self::SparseAt`].

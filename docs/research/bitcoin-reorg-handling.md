@@ -385,9 +385,30 @@ its identity and gets a new inclusion, so identity and inclusion are separate ke
 
 ### When can payment history repair itself?
 
-This follow-up compares the [history reader](../../via_indexer/node/indexer/src/lib.rs) with other indexers. The
-[current startup checks](../../via_indexer/README.md#upgrading-the-history-indexer) preserve suspect data. Automatic
-repair is a proposal. It applies only to payment history. It cannot reverse a credit, a signature or a payout.
+The [history reader](../../via_indexer/node/indexer/src/lib.rs) can repair a proved change under
+[ADR 0024](../adr/0024-repair-only-verified-payment-history.md). Its
+[startup checks](../../via_indexer/README.md#upgrading-the-history-indexer) preserve suspect data. Recovery applies only
+to payment history. It cannot reverse a credit, a signature or a payout.
+
+**Which order matters?** Two blocks can occupy the same height. In
+[Neudecker and Hartenstein's observations](https://www.dsn.kastel.kit.edu/bitcoin/forks/blockprop.pdf#page=3), the first
+block announced sometimes lost. Arrival order cannot tell a reader which chain to follow. Even
+[Bitcoin Core notifications](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/doc/zmq.md#L162-L173)
+can skip intermediate blocks. Identify the active block by hash and follow its parents to a known block.
+[LDK](https://github.com/lightningdevkit/rust-lightning/blob/d7a980641c6325ddda5072a0f470ef8392676cf5/lightning-block-sync/src/lib.rs#L417-L445)
+walks back to find the common ancestor, then
+[connects blocks in forward order](https://github.com/lightningdevkit/rust-lightning/blob/d7a980641c6325ddda5072a0f470ef8392676cf5/lightning-block-sync/src/lib.rs#L466-L487).
+Via keeps the old links locally because a different Bitcoin node may know only the new branch.
+
+Within one block, a transaction can
+[spend an output created earlier in that block](https://developer.bitcoin.org/reference/block_chain.html#merkle-trees).
+Suppose one deposit pays the bridge and a second deposit spends the first transaction's change. Both deposits belong in
+history. The spent change has already left the
+[unspent transaction output set](https://discovery.ucl.ac.uk/id/eprint/10063357/). If only the first transaction returns
+in a later block, its ID stays the same and its inclusion changes. Looking up
+[currently unspent outputs](https://bitcoincore.org/en/doc/28.0.0/rpc/blockchain/gettxout/) cannot recover this history.
+Use the [ordinary scanner](../../core/lib/via_btc_client/src/indexer/scan.rs) for replay so the opening wallets
+authorize the same payments as a fresh scan.
 
 A Bitcoin fork and a partial database restore need different evidence.
 
@@ -407,8 +428,10 @@ A Bitcoin fork and a partial database restore need different evidence.
   [PostgreSQL](https://www.postgresql.org/docs/current/backup-dump.html) takes a consistent snapshot of a database.
   Restoring selected tables from different snapshots loses that guarantee.
   [Flink](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/) restores
-  operator state together with its input position. The equivalent for Via includes wallets, deposits, withdrawal outputs
-  and the scan position.
+  operator state together with its input position. Its
+  [recovery model](https://www.vldb.org/pvldb/vol10/p1718-carbone.pdf#page=5) assumes replayable inputs at that
+  position. Bitcoin can replace a block at the same height. Via needs the block hash and any later wallet dependency
+  alongside the wallets, deposits and withdrawal outputs.
 
 For a routine fork, find a verified common ancestor and retain the original evidence. Recompute affected wallet
 decisions and payments before publishing the replacement view. An approval at 43 can rely on a later proposal in 44. If
@@ -417,12 +440,40 @@ only 44 changes, a replay starting at 44 misses the decision in 43. The new view
 beyond retained evidence or an incomplete undo must keep recovery paused under
 [ADR 0014](../adr/0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
 
-For an uncertain restore, rebuild from a trusted starting point in a separate empty database. Compare the full payment
+For an uncertain restore, rebuild from a trusted starting point in separate empty tables. Compare the full payment
 records, wallet changes and the hashes of the scan position and any later dependency. A rebuild costs extra disk space
-and Bitcoin reads. It also needs a rule for handling differences and an atomic way to switch readers. The
+and Bitcoin reads. The
 [ord savepoint tests](https://github.com/ordinals/ord/blob/54cb52c8dd088f995cc81569c673808d37e58e08/src/index.rs#L4930-L5019)
 illustrate recovery with retained snapshots. A whole-store rewind would also roll back unrelated work on a node that
 stores sender history.
+
+**Why keep two copies during repair?** The old records must remain available until the entire replacement agrees. One
+long transaction would allow a crash to undo all replay progress. Even a single replaced proposal can force
+[more than one batch of replay](../../via_indexer/node/indexer/src/tests/dependencies.rs).
+[Reth](https://github.com/paradigmxyz/reth/blob/4630cc588430fcf3b2846e27100a5d10cff9f949/crates/stages/api/src/pipeline/mod.rs#L354-L390)
+saves intermediate progress while unwinding stages.
+[Chainlink](https://github.com/smartcontractkit/chainlink-evm/blob/f341394a2a0de4997682f556f30de9c8b20ab34e/pkg/logpoller/log_poller.go#L1241-L1262)
+can batch older finalized logs. Via has no finalized Bitcoin height for payment history, so a second fork can invalidate
+a partial replay. The [repair loop](../../via_indexer/node/indexer/src/recovery.rs) replans from the original or
+rechecks the affected portion of a rebuild. If replay starts more than 100 blocks back because of an earlier wallet
+decision, a second fork can leave that starting block intact and still replace 101 blocks. Before publication,
+[compare the hashes at the limit](../../via_indexer/node/indexer/src/tests/dependencies.rs) on the two paths.
+
+An alternative is to compare records in place and save the last verified height.
+[Spirit](https://github.com/block/spirit/blob/4d6b71260a2c676c39d010aef39e59debb874992/pkg/checksum/checksum.go#L528-L536)
+can resume a comparison because a change feed keeps the verified rows current. Via cannot tell from a saved height
+whether an operator later restored a single table. A checksum of earlier rows also cannot reveal an omission by the
+original reader. Keep both copies on disagreement. Compare counts per block at startup to detect missing or shifted
+payments. A changed value at the same height with the same count can still escape this check.
+
+**Why one database?** A [transaction-local setting](https://www.postgresql.org/docs/16/sql-set.html) lets the scan write
+to a separate schema with the same SQL. PostgreSQL
+[resolves prepared statements again when the search path changes](https://www.postgresql.org/docs/16/sql-prepare.html).
+[Publishing](../../via_indexer/lib/via_indexer_dal/src/via_indexer_dal/publication.rs) archives the affected old rows
+with [data-modifying statements](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-MODIFYING). The
+agreeing prefix stays in place. Readers can use their existing tables throughout the switch. The
+[commit and connection tests](../../via_indexer/node/indexer/src/tests/recovery.rs) exercise rollback and reuse of the
+same statement on both copies.
 
 People can see a transfer before settlement.
 [Arbitrum's bridge](https://github.com/OffchainLabs/arbitrum-token-bridge/blob/a59ba9f47a9bf916809d199c82a6797934bf19d2/packages/arb-token-bridge-ui/src/components/TransferPanel/TransferPanel.tsx#L1208-L1241)

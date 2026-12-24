@@ -56,11 +56,10 @@ Check the saved path on restart and before scanning, including when there is no 
 a height require reconciliation. Today's hash cannot prove which branch an earlier reader processed. Ordinary history
 startup preserves existing data when progress is missing. Only an empty history database can bootstrap automatically.
 
-Ordinary payment history startup also refuses a wallet, deposit or withdrawal above the saved scan height. Even a
-matching scan hash cannot identify the branch that supplied those rows. This can stop an otherwise harmless partial
-restore. Preserving the records permits comparison with a
-[separate rebuild](../research/bitcoin-reorg-handling.md#when-can-payment-history-repair-itself). The check cannot
-detect missing rows below the saved height.
+Ordinary payment history scans cannot resume with a wallet, deposit or withdrawal above the saved scan height. Even a
+matching scan hash cannot identify the branch that supplied those rows. For payment history alone,
+[ADR 0024](0024-repair-only-verified-payment-history.md) permits an independent comparison after a partial restore and a
+verified replay after a fork. Both preserve the old records.
 
 If Bitcoin Core knows a saved header above its active tip, wait for the node to catch up. If a different block is active
 at that height, preserve the old effects and stop. An active header can identify a changed parent or successor. Keep the

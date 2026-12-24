@@ -12,6 +12,7 @@ use zksync_types::btc_block::ScanCheckpoint;
 mod chain;
 mod detector;
 pub use detector::{reorg_window_start, DetectorWindow, HeaderUpdate};
+pub use via_reorg::{ForkError, ROLLBACK_SEARCH_LIMIT};
 pub(crate) use chain::Branch;
 pub use chain::{ActiveCheckpoint, CheckpointStatus};
 mod fee_limits;

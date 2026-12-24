@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE indexer_metadata m SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,\n                    required_l1_block = $4, required_l1_hash = $5, updated_at = now(), stopped = FALSE\n             FROM history_repairs p, via_history_rebuild.indexer_metadata c\n             WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped\n               AND m.module = p.module AND m.module = c.module AND NOT c.stopped\n               AND (m.last_indexer_l1_block, m.last_indexer_l1_hash, m.required_l1_block, m.required_l1_hash)\n                IS NOT DISTINCT FROM\n                   (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)\n               AND (c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash)\n                IS NOT DISTINCT FROM ($2, $3, $4, $5)\n             RETURNING m.module",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "module",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4dd54d5124c61a1699e509c366d227fdc0d83fdd7997757af7d08c69b8348631"
+}

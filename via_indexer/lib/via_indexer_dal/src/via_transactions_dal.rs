@@ -11,14 +11,8 @@ pub struct ViaTransactionsDal<'a, 'c> {
 }
 
 impl ViaTransactionsDal<'_, '_> {
-    pub async fn insert_deposit_many(&mut self, deposits: Vec<Deposit>) -> DalResult<()> {
-        if deposits.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self.storage.start_transaction().await?;
-
-        for deposit in deposits {
-            sqlx::query!(
+    pub async fn insert_deposit(&mut self, deposit: Deposit) -> DalResult<bool> {
+        let result = sqlx::query!(
                 r#"
                 INSERT INTO
                 deposits (
@@ -47,13 +41,9 @@ impl ViaTransactionsDal<'_, '_> {
                 deposit.block_timestamp as i64,
             )
             .instrument("insert_deposit")
-            .execute(&mut transaction)
+            .execute(self.storage)
             .await?;
-        }
-
-        transaction.commit().await?;
-
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     async fn delete_all_deposits(&mut self, block_number: i64) -> DalResult<()> {
@@ -70,8 +60,8 @@ impl ViaTransactionsDal<'_, '_> {
         Ok(())
     }
 
-    pub async fn insert_withdraw(&mut self, withdrawal: Withdrawal) -> DalResult<()> {
-        sqlx::query(
+    pub async fn insert_withdraw(&mut self, withdrawal: Withdrawal) -> DalResult<bool> {
+        let result = sqlx::query(
             r#"
             INSERT INTO withdrawals (
                 id, tx_id, vout, l2_tx_log_index, receiver, value, timestamp, block_number
@@ -91,8 +81,7 @@ impl ViaTransactionsDal<'_, '_> {
         .instrument("insert_withdrawal")
         .execute(self.storage)
         .await?;
-
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     async fn delete_all_withdrawals(&mut self, block_number: i64) -> DalResult<()> {

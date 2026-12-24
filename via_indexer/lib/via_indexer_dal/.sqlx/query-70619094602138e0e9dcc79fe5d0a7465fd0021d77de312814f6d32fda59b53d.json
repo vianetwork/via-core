@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id, p.rebuild, p.target, p.replay_from, p.conflict\n             FROM history_repairs p JOIN indexer_metadata m USING (module)\n             WHERE p.module = $1 AND p.published_at IS NULL AND m.stopped\n               AND (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)\n                IS NOT DISTINCT FROM\n                   (m.last_indexer_l1_block, m.last_indexer_l1_hash, m.required_l1_block, m.required_l1_hash)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "rebuild",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "target",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "replay_from",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "conflict",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "70619094602138e0e9dcc79fe5d0a7465fd0021d77de312814f6d32fda59b53d"
+}

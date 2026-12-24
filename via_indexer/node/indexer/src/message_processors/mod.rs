@@ -10,21 +10,30 @@ use via_btc_client::{
 };
 use via_indexer_dal::{
     models::{deposit::Deposit, withdraw::Withdrawal},
+    via_indexer_dal::PaymentCounts,
     Connection, Indexer, IndexerDal,
 };
-use zksync_types::l1::via_l1::ViaL1Deposit;
+use zksync_types::{btc_block::ScanCheckpoint, l1::via_l1::ViaL1Deposit};
 
 pub(super) async fn store_payments(
     storage: &mut Connection<'_, Indexer>,
+    opening: ScanCheckpoint,
     scan: &ScannedBlocks,
 ) -> anyhow::Result<()> {
-    let mut deposits = Vec::new();
+    let first = opening.block.height + 1;
+    let mut counts = vec![
+        PaymentCounts::default();
+        (scan.checkpoint.block.height - opening.block.height) as usize
+    ];
+    // Two messages can describe one deposit. Only an inserted payment belongs in the count.
+    let mut payments = storage.via_transactions_dal();
     for message in &scan.messages {
         match message {
             FullInscriptionMessage::L1ToL2Message(msg) => {
                 let time = scan.block_time(msg.common.block_height)?;
                 if let Some(deposit) = create_l1_tx_from_message(time, msg)? {
-                    deposits.push(deposit);
+                    let block = &mut counts[(deposit.block_number - first) as usize];
+                    block.deposits += i32::from(payments.insert_deposit(deposit).await?);
                 } else {
                     tracing::warn!(txid = %msg.common.tx_id, "Invalid deposit");
                 }
@@ -32,9 +41,9 @@ pub(super) async fn store_payments(
             FullInscriptionMessage::BridgeWithdrawal(msg) => {
                 let height = msg.common.block_height;
                 let timestamp = i64::try_from(scan.block_time(height)?)?;
+                let block = &mut counts[(height - first) as usize];
                 for output in &msg.input.withdrawals {
-                    storage
-                        .via_transactions_dal()
+                    let inserted = payments
                         .insert_withdraw(Withdrawal {
                             id: output.l2_meta.l2_id.clone(),
                             tx_id: msg.common.tx_id.as_byte_array().to_vec(),
@@ -46,12 +55,16 @@ pub(super) async fn store_payments(
                             timestamp,
                         })
                         .await?;
+                    block.withdrawals += i32::from(inserted);
                 }
             }
             _ => {}
         }
     }
-    storage.via_transactions_dal().insert_deposit_many(deposits).await?;
+    storage
+        .via_indexer_dal()
+        .record_path(opening, scan.checkpoint, &scan.verified, &counts)
+        .await?;
     Ok(())
 }
 

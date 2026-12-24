@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO history_blocks AS old\n                (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash)\n            SELECT h, hash, parent, deposits, withdrawals,\n                   CASE WHEN h = $6 THEN (SELECT count(*)::int FROM via_wallets WHERE l1_block_number = $6)\n                        WHEN h < $6 THEN 0 END,\n                   CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END,\n                   CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END\n            FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])\n                AS b(h, hash, parent, deposits, withdrawals)\n            ON CONFLICT (height) DO UPDATE SET\n                deposits = EXCLUDED.deposits, withdrawals = EXCLUDED.withdrawals, wallets = EXCLUDED.wallets,\n                required_height = EXCLUDED.required_height, required_hash = EXCLUDED.required_hash\n            WHERE old.hash = EXCLUDED.hash AND old.parent_hash = EXCLUDED.parent_hash\n              AND old.deposits IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "ByteaArray",
+        "ByteaArray",
+        "Int4Array",
+        "Int4Array",
+        "Int8",
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bc31c4908acec97c1616bb31d49953cf7c5d7cc194341ac825c55ddf18ef0fd"
+}
