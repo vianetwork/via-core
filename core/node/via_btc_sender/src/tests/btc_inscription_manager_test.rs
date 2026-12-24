@@ -114,8 +114,30 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .remove(0);
-        let manager =
-            get_inscription_manager_mock(pool, config, MockBitcoinOpsConfig::default()).await;
+        let mut lagging = get_inscription_manager_mock(
+            pool.clone(),
+            config.clone(),
+            MockBitcoinOpsConfig::default(),
+        )
+        .await;
+        let err = lagging.send_inscription_tx(&mut fixture.storage, &request).await.unwrap_err();
+        assert!(err.to_string().contains("Bitcoin tip below"), "{err:#}");
+        assert!(fixture
+            .storage
+            .via_l1_block_dal()
+            .has_reorg_in_progress()
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .storage
+            .btc_sender_dal()
+            .list_inflight_inscription_ids()
+            .await
+            .unwrap()
+            .is_empty());
+        let caught_up = MockBitcoinOpsConfig { block_height: 1, ..Default::default() };
+        let manager = get_inscription_manager_mock(pool, config, caught_up).await;
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(manager.run(receiver));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -14,41 +14,41 @@
 //! incomplete (transient RPC misses). Comparing by position in either case silently
 //! aligns the wrong heights and produces false reorgs.
 
-use std::collections::HashMap;
+use std::str::FromStr;
 
-/// Result of comparing local `via_l1_blocks` rows against canonical Bitcoin blocks by height.
+/// Compare local `via_l1_blocks` rows with canonical Bitcoin blocks by height.
 ///
-/// [`Self::SparseAt`] is different from [`Self::ReorgAt`]:
-///
-/// This is not a reorg. It simply means the comparison could not be completed
-/// because canonical data was missing. Do not demote or move the `via_btc_watch`
-/// cursor, and do not trigger any reorg handling.
+/// Missing canonical data or unreadable hashes yield [`Self::SparseAt`].
+/// Only [`Self::ReorgAt`] proves divergence.
+/// Incomplete comparisons must never rewind `via_btc_watch` or trigger recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReorgScan {
-    /// All DB heights present in the canonical map matched.
+    /// All stored heights matched.
     NoReorg,
 
     /// First (lowest) height where the DB hash diverges from the canonical hash.
     ReorgAt(i64),
 
-    /// Canonical data is missing for a DB-known height.
+    /// Canonical data missing for DB-known height or stored hash unreadable.
     SparseAt(i64),
 }
 
-/// Compares local DB rows against a height-keyed canonical map.
-///
-/// `db_blocks` is expected to be ordered ascending by height (as returned by
-/// `via_l1_block_dal::list_l1_blocks`), but matching is done by explicit height,
-/// not by position in the lists. This makes sparse `db_blocks` safe by construction.
-///
-/// Returns the lowest height at which a mismatch was found.
+/// Both inputs are ascending. Sparse local rows still have to match by height.
+/// Parse each stored hash once instead of allocating a second copy of every hash as text.
 #[must_use]
-pub fn scan_for_reorg(db_blocks: &[(i64, String)], canonical_by_height: &HashMap<i64, String>) -> ReorgScan {
-    for (db_height, db_hash) in db_blocks {
-        match canonical_by_height.get(db_height) {
-            Some(canonical_hash) if canonical_hash == db_hash => continue,
-            Some(_) => return ReorgScan::ReorgAt(*db_height),
-            None => return ReorgScan::SparseAt(*db_height),
+pub fn scan_for_reorg<H: FromStr + Eq>(stored: &[(i64, String)], active: &[(i64, H)]) -> ReorgScan {
+    let mut blocks = active.iter();
+    for (height, hash) in stored {
+        match blocks.find(|(h, _)| h >= height) {
+            Some((h, expected)) if h == height => {
+                let Ok(stored) = hash.parse::<H>() else {
+                    return ReorgScan::SparseAt(*height);
+                };
+                if &stored != expected {
+                    return ReorgScan::ReorgAt(*height);
+                }
+            }
+            _ => return ReorgScan::SparseAt(*height),
         }
     }
     ReorgScan::NoReorg
@@ -68,11 +68,9 @@ pub fn reorg_window_start(tip: i64, window: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::{reorg_window_start, scan_for_reorg, ReorgScan};
 
-    fn canon(entries: &[(i64, &str)]) -> HashMap<i64, String> {
+    fn canon(entries: &[(i64, &str)]) -> Vec<(i64, String)> {
         entries.iter().map(|(h, s)| (*h, (*s).to_string())).collect()
     }
 
@@ -94,8 +92,9 @@ mod tests {
     /// row against the canonical hash for the same height.
     #[test]
     fn sparse_db_with_only_wallet_bootstrap_row_does_not_falsely_reorg() {
-        let mut canonical: HashMap<i64, String> = (100_792..=100_891).map(|h| (h, format!("canonical_{h}"))).collect();
-        canonical.insert(100_891, "wallet_bootstrap_hash".to_string());
+        let mut canonical: Vec<(i64, String)> =
+            (100_792..=100_891).map(|h| (h, format!("canonical_{h}"))).collect();
+        canonical.last_mut().unwrap().1 = "wallet_bootstrap_hash".to_string();
 
         let db = vec![(100_891, "wallet_bootstrap_hash".to_string())];
 

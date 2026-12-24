@@ -1,49 +1,36 @@
 mod message_processors;
 mod metrics;
 
-use std::sync::Arc;
-
-use message_processors::GovernanceUpgradesEventProcessor;
+use anyhow::Context;
 use tokio::sync::watch;
-// re-export via_btc_client types
-pub use via_btc_client::types::BitcoinNetwork;
 use via_btc_client::{
-    client::BitcoinClient,
+    client::CheckpointStatus,
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
+use zksync_types::btc_block::ReplacedBlock;
 use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
-use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
-use zksync_types::via_wallet::SystemWallets;
+use zksync_dal::{via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Core, CoreDal};
 
 #[cfg(test)]
 mod test;
 
-use self::message_processors::{
-    L1ToL2MessageProcessor, MessageProcessor, MessageProcessorError, VotableMessageProcessor,
-};
-use crate::{message_processors::SystemWalletProcessor, metrics::METRICS};
+use crate::metrics::METRICS;
 
 #[derive(Debug)]
 pub struct BtcWatch {
     btc_watch_config: ViaBtcWatchConfig,
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Core>,
-    system_wallet_processor: Box<dyn MessageProcessor>,
-    message_processors: Vec<Box<dyn MessageProcessor>>,
+    is_main_node: bool,
 }
 
 impl BtcWatch {
-    #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        btc_watch_config: ViaBtcWatchConfig, indexer: BitcoinInscriptionIndexer, btc_client: Arc<BitcoinClient>,
-        pool: ConnectionPool<Core>, is_main_node: bool,
+        btc_watch_config: ViaBtcWatchConfig,
+        indexer: BitcoinInscriptionIndexer,
+        pool: ConnectionPool<Core>,
+        is_main_node: bool,
     ) -> anyhow::Result<Self> {
-        let system_wallet_processor = Box::new(SystemWalletProcessor::new(btc_client.clone()));
-
-        // Only build message processors that match the actor role:
-        let mut message_processors: Vec<Box<dyn MessageProcessor>> =
-            vec![Box::new(L1ToL2MessageProcessor::default()), Box::new(VotableMessageProcessor::default())];
-
         if is_main_node {
             let mut storage = pool.connection_tagged(BtcWatch::module_name()).await?;
 
@@ -51,18 +38,15 @@ impl BtcWatch {
                 .protocol_versions_dal()
                 .latest_semantic_version()
                 .await
-                .expect("Failed to load the latest protocol semantic version")
-                .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
-
-            message_processors.push(Box::new(GovernanceUpgradesEventProcessor::new(btc_client)));
+                .context("Failed to load the latest protocol semantic version")?
+                .context("Protocol version is missing")?;
         }
 
         Ok(Self {
             btc_watch_config,
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Ignore),
             pool,
-            message_processors,
-            system_wallet_processor,
+            is_main_node,
         })
     }
 
@@ -81,7 +65,7 @@ impl BtcWatch {
                 Ok(()) => { /* everything went fine */ }
                 Err(err) => {
                     METRICS.errors.inc();
-                    tracing::error!("Failed to process new blocks: {err}");
+                    tracing::error!("Failed to process new blocks: {err:#}");
                 }
             }
         }
@@ -90,111 +74,76 @@ impl BtcWatch {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> Result<(), MessageProcessorError> {
-        let mut transaction = storage.start_transaction().await?;
-        transaction.via_indexer_dal().lock_btc_watch().await?;
-        self.process_scan(&mut transaction).await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-
-    async fn process_scan(
-        &mut self,
-        storage: &mut Connection<'_, Core>,
-    ) -> Result<(), MessageProcessorError> {
-        if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
-            return Ok(());
-        }
-
-        let last_processed_bitcoin_block =
-            storage.via_indexer_dal().get_last_processed_l1_block(BtcWatch::module_name()).await? as u32;
-
-        if last_processed_bitcoin_block == 0 {
-            return Err(MessageProcessorError::Internal(anyhow::anyhow!("The indexer is not initialized".to_string())));
-        }
-
-        let current_l1_block_number = self
-            .indexer
-            .fetch_block_height()
-            .await
-            .map_err(|e| MessageProcessorError::Internal(anyhow::anyhow!(e.to_string())))?
-            .saturating_sub(self.btc_watch_config.block_confirmations) as u32;
-        if current_l1_block_number <= last_processed_bitcoin_block {
-            return Ok(());
-        }
-
-        let Some((last_l1_block_number, _)) = storage.via_l1_block_dal().get_last_l1_block().await? else {
-            tracing::warn!("Reorg did not start yet");
-            return Ok(());
+    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> anyhow::Result<()> {
+        let mut tx = BTC_WATCH_OWNER.begin(storage).await?;
+        let Some(saved) = tx.via_indexer_dal().ready_watch_checkpoint().await? else {
+            return tx.commit().await.map_err(Into::into);
         };
-
-        let mut to_block = last_processed_bitcoin_block + L1_BLOCKS_CHUNK;
-        if to_block > current_l1_block_number {
-            to_block = current_l1_block_number;
+        let start = match self.indexer.client().check_checkpoint(saved).await? {
+            CheckpointStatus::Active(start) => start,
+            CheckpointStatus::Replaced(block) => {
+                tx.via_indexer_dal().record_displaced_checkpoint(block).await?;
+                tx.commit().await?;
+                return Err(block.replaced());
+            }
+        };
+        let height = saved.block.height;
+        let end = start.end_height(self.btc_watch_config.block_confirmations, L1_BLOCKS_CHUNK);
+        if end <= height {
+            return tx.commit().await.map_err(Into::into);
         }
+        let hint_end = if end < saved.through().height { height } else { end };
+        let Some((limit, rows)) = tx
+            .via_l1_block_dal()
+            .scan_headers(height, hint_end)
+            .await?
+            .filter(|(limit, _)| *limit > height)
+        else {
+            return tx.commit().await.map_err(Into::into);
+        };
+        let start = start.with_headers(&rows, limit);
+        let wallets = tx.via_indexer_dal().wallets_at(height).await?;
+        self.indexer.update_system_wallets(wallets);
+        let mut owner = tx;
+        let staged: anyhow::Result<_> = async {
+            let scan = self.indexer.scan(start, end.min(limit)).await?;
+            let mut tx = owner.start_transaction().await?;
+            let deposits = message_processors::enqueue_deposits(&mut tx, &scan.messages).await?;
+            message_processors::process_votes(&mut tx, &scan.messages, &mut self.indexer).await?;
+            if self.is_main_node {
+                message_processors::process_upgrades(
+                    &mut tx,
+                    &scan.messages,
+                    self.indexer.client(),
+                )
+                .await?;
+            }
 
-        // Clamp the to_batch to the last valid block number validated by the reorg detector
-        if to_block > last_l1_block_number as u32 {
-            to_block = last_l1_block_number as u32;
+            tx.via_indexer_dal()
+                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
+                .await?;
+            let minimum_tip =
+                u64::from(scan.checkpoint.block.height) + self.btc_watch_config.block_confirmations;
+            self.indexer
+                .client()
+                .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
+                .await?;
+            tx.commit().await?;
+            Ok((scan, deposits))
         }
-
-        let from_block = last_processed_bitcoin_block + 1;
-
-        if to_block < from_block {
-            return Ok(());
-        }
-
-        let system_wallets_map =
-            match storage.via_wallet_dal().get_system_wallets_raw(last_processed_bitcoin_block as i64).await? {
-                Some(map) => map,
-                None => {
-                    tracing::info!("Wait for storage init, block number {}", from_block);
-                    return Ok(());
-                }
-            };
-
-        let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-        self.indexer.update_system_wallets(system_wallets);
-
-        let mut messages = self
-            .indexer
-            .process_blocks(from_block, to_block)
-            .await
-            .map_err(|e| MessageProcessorError::Internal(e.into()))?;
-
-        // Re-process blocks if system wallets were updated, since the new wallet state
-        // may change how subsequent messages are interpreted.
-        if let Some(block_number) = self
-            .system_wallet_processor
-            .process_messages(storage, messages.clone(), &mut self.indexer)
-            .await
-            .map_err(|e| MessageProcessorError::Internal(e.into()))?
+        .await;
+        if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
         {
-            // Process the blocks until where the update wallets block.
-            to_block = block_number;
-
-            messages = self
-                .indexer
-                .process_blocks(from_block, to_block)
-                .await
-                .map_err(|e| MessageProcessorError::Internal(e.into()))?;
+            owner.via_indexer_dal().record_displaced_checkpoint(*block).await?;
         }
-
-        for processor in self.message_processors.iter_mut() {
-            processor
-                .process_messages(storage, messages.clone(), &mut self.indexer)
-                .await
-                .map_err(|e| MessageProcessorError::Internal(e.into()))?;
+        owner.commit().await?;
+        let (scan, deposits) = staged?;
+        let last = scan.checkpoint.block;
+        METRICS.deposit.inc_by(deposits);
+        for wallet in scan.changed_wallets() {
+            METRICS.system_wallets[&wallet].inc();
         }
-
-        storage
-            .via_indexer_dal()
-            .update_last_processed_l1_block(BtcWatch::module_name(), to_block)
-            .await
-            .map_err(|e| MessageProcessorError::DatabaseError(e.to_string()))?;
-
-        tracing::info!("The btc_watch processed blocks, from {} to {}", from_block, to_block,);
-
+        tracing::info!("The btc_watch processed blocks from {} to {}", height + 1, last.height);
         Ok(())
     }
 

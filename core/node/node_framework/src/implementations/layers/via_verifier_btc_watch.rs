@@ -1,7 +1,6 @@
 use via_btc_client::indexer::BitcoinInscriptionIndexer;
 use via_musig2::types::TransactionBuilderConfig;
 use via_verifier_btc_watch::VerifierBtcWatch;
-use via_verifier_storage_init::wallets::ViaWalletsInitializer;
 use zksync_config::{configs::via_bridge::ViaBridgeConfig, ViaBtcWatchConfig};
 
 use crate::{
@@ -30,12 +29,12 @@ pub struct VerifierBtcWatchLayer {
 pub struct Input {
     pub master_pool: PoolResource<VerifierPool>,
     pub btc_client_resource: BtcClientResource,
+    pub system_wallets_resource: ViaSystemWalletsResource,
 }
 
 #[derive(Debug, IntoContext)]
 #[context(crate = crate)]
 pub struct Output {
-    pub system_wallets_resource: ViaSystemWalletsResource,
     pub btc_indexer_resource: BtcIndexerResource,
     #[context(task)]
     pub btc_watch: VerifierBtcWatch,
@@ -54,16 +53,12 @@ impl WiringLayer for VerifierBtcWatchLayer {
         let main_pool = input.master_pool.get().await?;
         let client = input.btc_client_resource.btc_sender.unwrap();
 
-        let system_wallets = ViaWalletsInitializer::load_system_wallets(main_pool.clone()).await?;
-        let system_wallets_resource = ViaSystemWalletsResource::from(system_wallets);
-
         let indexer =
-            BitcoinInscriptionIndexer::new(client.clone(), system_wallets_resource.0.clone());
-
+            BitcoinInscriptionIndexer::new(client, input.system_wallets_resource.0);
         let btc_indexer_resource = BtcIndexerResource::from(indexer.clone());
 
         let mut btc_watch =
-            VerifierBtcWatch::new(self.via_btc_watch_config, indexer, client, main_pool).await?;
+            VerifierBtcWatch::new(self.via_btc_watch_config, indexer, main_pool)?;
         if let Some(confirmations) = self.withdrawal_fulfillment_confirmations {
             btc_watch = btc_watch.with_withdrawal_fulfillment(
                 TransactionBuilderConfig::withdrawal(self.via_bridge_config.bridge_address()?),
@@ -72,7 +67,6 @@ impl WiringLayer for VerifierBtcWatchLayer {
         }
 
         Ok(Output {
-            system_wallets_resource,
             btc_indexer_resource,
             btc_watch,
         })

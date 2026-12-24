@@ -6,47 +6,64 @@ carry the same withdrawal reference.
 
 ## Checkpoints and wallet changes
 
-The checkpoint is the last Bitcoin block the indexer finished. A scan starts with the wallets in effect after that
-block. If block 43 changes the bridge wallet, the old wallet still applies to every payment in 43. The indexer saves the
-payments, wallet changes and checkpoint together. Its next scan starts at 44 with the new wallet.
+The scan position records the height and hash of the last Bitcoin block the indexer finished. A scan starts with the
+wallets in effect after that block. If block 43 changes the bridge, the old wallet still covers every payment in 43. The
+indexer saves payments, wallets and the scan position together. Block 44 uses the new wallet. Two eligible changes to
+the same role in one block cancel each other, even when they name the same address.
 
-The Bitcoin node must serve historical transactions. With Bitcoin Core, enable `txindex=1` and let the index finish
-syncing. If a funding transaction cannot be read, the scan retries from the saved checkpoint. A bridge spend with
-unreadable withdrawal metadata can also stall deposits. A change to a new bridge with no readable verifier addresses
-stops the scan at the same checkpoint. Retrying the same bytes will not repair either problem.
+Use a Bitcoin node that serves historical transactions and full blocks. With Bitcoin Core, enable `txindex=1` and let
+the transaction index finish syncing. If a funding transaction is missing, the reader retries from its saved scan
+position. Unreadable withdrawal metadata on a bridge spend can also stall deposits. A parsed change to a new bridge with
+an empty verifier list stops the scan. Retrying identical bytes cannot repair malformed data.
 
-A bridge approval also names a proposal. If that separate lookup fails, the indexer can still advance past the approval
-with the old wallet. A saved checkpoint alone cannot rule out a missed wallet change.
+### Scan stalls with `Cannot verify bridge proposal`
+
+An approval in 43 can use a proposal mined through the end of 43. If the proposal first appears in 44, the indexer keeps
+the old bridge and moves past 43. It saves the hash of 44 as evidence until it scans that block. Governance can issue a
+new approval.
+
+An unconfirmed proposal, a missing block or inconsistent evidence stalls the scan. The reader retries, so deposits and
+withdrawals can fall behind. Check the proposal ID and approval height in the log against Bitcoin Core's active chain.
+Check the transaction index and block availability. If the proposal never confirms, escalate to the indexer maintainer.
+Upgrading cannot recover payments missed by an older reader.
 
 ## Upgrading the history indexer
 
-Stop the old history indexer before applying the wallet migrations. Run only the updated reader against the migrated
-database. Older versions omit the block height when writing a wallet, so those writes will fail. A default of zero would
-let an old reader save a new wallet that the next scan would overlook.
+Stop all old writers before applying the migrations. Keep them stopped. Automatic bootstrap requires all four tables to
+be empty. These are `indexer_metadata`, `via_wallets`, `deposits` and `withdrawals`. An ordinary restart needs dated
+wallets and a scan position with a hash. Older wallets get height zero. Older stores retain the saved height without a
+hash. Even a healthy installation with either kind of row needs separate reconciliation before it can resume.
 
-Automatic bootstrap requires all four tables to be empty. An ordinary restart needs a valid checkpoint and a known block
-height for every wallet. The migration assigns height zero to older wallets because it cannot reconstruct when each one
-took effect. Even an otherwise healthy legacy database needs a recovery plan before upgrading.
+A hash read from Bitcoin today cannot prove which branch produced old payments. Preserve the four tables together. Do
+not fill in missing values or enable `restart_indexing` to clear an error.
 
 ## If payment history stops updating
 
-The history reader can stop while other services still answer requests. Existing records remain available in the
-database, but recent payments can be missing from the view. Before rollout, verify that an operator receives alerts for
-both a failed start and a running reader that has fallen behind.
+Existing records can remain visible while new payments are missing. Before rollout, name a responder and a backup.
+Verify that a person receives both a failed-start alert and a stalled-reader alert without watching a dashboard.
 
-1. Check the service state and logs. Startup can fail before the health and metrics endpoints start.
-2. Read the checkpoint below. Compare it with an independent Bitcoin tip for the same network. Check again after new
-   blocks arrive. A quiet period without payments is normal. A checkpoint that stays behind needs investigation.
-3. If Bitcoin RPC is unavailable, check the connection and transaction index. The running reader retries. If the
-   checkpoint or wallets are missing, preserve all four tables and escalate to the indexer maintainer.
-4. Confirm the saved height advances and catches up before clearing the alert. A successful restart alone is
-   insufficient.
+1. Check service exits and logs. Startup can fail before metrics or health endpoints start. If a slow `history_owner`
+   query is the last message, check whether another reader holds the database lock.
+2. Run the read-only query below. Compare the saved height and hash with an independent Bitcoin node on the same
+   network. History follows the tip. Investigate a scan position ahead of the tip, one that stays behind as new blocks
+   arrive, or a different hash at the same height. A quiet period without payments is normal.
+3. For an RPC outage, check connectivity and transaction indexing. A running reader retries. For missing data or a
+   replaced block, preserve the four tables and escalate to the indexer maintainer.
+4. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
 
 ```sql
-SELECT last_indexer_l1_block, updated_at
+SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, stopped, updated_at
 FROM indexer_metadata
 WHERE module = 'l1_indexer';
 ```
+
+### A saved block was replaced
+
+A one-block reorganization can affect history. A later proposal can also disappear while the last scanned block remains
+active. Check both saved hashes when present. If Bitcoin Core reports `confirmations: -1`, check the active hash at that
+height. The node may still be catching up. A different active hash confirms a replacement. The reader then records
+`stopped = true` and exits. A restart preserves that stop. Keep the saved work and the logs for
+[read-only investigation](../docs/via_guides/reorg.md). Older stores with a missing block hash cannot start.
 
 ### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
 

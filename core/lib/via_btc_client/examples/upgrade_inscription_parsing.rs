@@ -6,7 +6,7 @@ use via_btc_client::{
     client::BitcoinClient,
     indexer::MessageParser,
     traits::BitcoinOps,
-    types::{BitcoinNetwork, NodeAuth, TransactionWithMetadata},
+    types::{BitcoinNetwork, NodeAuth},
 };
 use zksync_config::configs::via_btc_client::ViaBtcClientConfig;
 use zksync_types::via_wallet::SystemWallets;
@@ -33,14 +33,11 @@ async fn main() -> Result<()> {
     let client = Arc::new(BitcoinClient::new(RPC_URL, auth, config)?);
 
     let txid = Txid::from_str("bb1164dbe54d58336d1e8504451c19ab99a7dab55db186163c427ccb7af4e981")?;
-    let mut parser = MessageParser::new(NETWORK);
+    let parser = MessageParser::new(NETWORK);
     let tx = client.get_transaction(&txid).await?;
     let data = parser.parse_bridge_transaction(
-        &mut TransactionWithMetadata {
-            tx,
-            output_vout: None,
-            tx_index: 0,
-        },
+        &tx,
+        0,
         0,
         &SystemWallets {
             bridge: Address::from_str(

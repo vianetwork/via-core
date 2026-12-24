@@ -17,7 +17,7 @@ use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use via_test_utils::utils::test_wallets;
 use zksync_types::{
     block::{L1BatchHeader, L1BatchTreeData, L2BlockHasher, L2BlockHeader},
-    btc_block::ViaBtcL1BlockDetails,
+    btc_block::{ScanCheckpoint, ViaBtcL1BlockDetails},
     btc_inscription_operations::ViaBtcInscriptionRequestType,
     commitment::{L1BatchCommitmentArtifacts, L1BatchMetaParameters, L1BatchMetadata},
     fee_model::BatchFeeInput,
@@ -131,13 +131,14 @@ pub async fn get_inscription_manager_mock(
     let inscriber = get_mock_inscriber_and_conditions(mock_btc_ops_config);
     let mut wallets = test_wallets();
     wallets.sequencer = inscriber.inscriber_address().unwrap();
-    pool.connection()
-        .await
-        .unwrap()
-        .via_wallet_dal()
-        .insert_wallets(&SystemWalletsDetails::try_from(wallets).unwrap(), 0)
-        .await
-        .unwrap();
+    let mut db = pool.connection().await.unwrap();
+    let mut indexer = db.via_indexer_dal();
+    if indexer.read_checkpoint("via_btc_watch").await.unwrap().is_none() {
+        let start = ScanCheckpoint::at(1, bitcoin::BlockHash::from_byte_array([1; 32]));
+        indexer.init_checkpoint("via_btc_watch", start).await.unwrap();
+    }
+    indexer.insert_wallets(&SystemWalletsDetails::try_from(wallets).unwrap(), 1).await.unwrap();
+    drop(db);
     Result::unwrap(ViaBtcInscriptionManager::new(inscriber, pool, config).await)
 }
 

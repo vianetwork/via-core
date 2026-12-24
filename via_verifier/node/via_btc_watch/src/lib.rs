@@ -1,29 +1,25 @@
 mod message_processors;
 mod metrics;
 
-use std::sync::Arc;
-
 use anyhow::Context;
 
-use message_processors::{GovernanceUpgradesEventProcessor, WithdrawalProcessor};
 use tokio::sync::watch;
-// re-export via_btc_client types
-pub use via_btc_client::types::BitcoinNetwork;
 use via_btc_client::{
-    client::BitcoinClient,
+    client::CheckpointStatus,
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
 use via_musig2::{transaction_builder::TransactionBuilder, types::TransactionBuilderConfig};
-use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
-use via_verifier_types::protocol_version::check_if_supported_sequencer_version;
-use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
-use zksync_types::via_wallet::SystemWallets;
-
-use self::message_processors::{MessageProcessor, MessageProcessorError};
-use crate::{
-    message_processors::{L1ToL2MessageProcessor, SystemWalletProcessor, VerifierMessageProcessor},
-    metrics::METRICS,
+use via_verifier_dal::{
+    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
 };
+use via_verifier_types::{
+    protocol_version::check_if_supported_sequencer_version,
+    withdrawal_observation::WithdrawalObservation,
+};
+use zksync_types::btc_block::ReplacedBlock;
+use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
+
+use crate::{message_processors::MessageProcessorError, metrics::METRICS};
 
 #[cfg(test)]
 mod test;
@@ -33,8 +29,6 @@ pub struct VerifierBtcWatch {
     config: ViaBtcWatchConfig,
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Verifier>,
-    system_wallet_processor: Box<dyn MessageProcessor>,
-    message_processors: Vec<Box<dyn MessageProcessor>>,
     withdrawal_builder: TransactionBuilder,
     withdrawal_fulfillment: Option<WithdrawalFulfillment>,
     proof_gap: Option<Box<message_processors::ProofContinuityGap>>,
@@ -55,26 +49,16 @@ impl std::fmt::Debug for WithdrawalFulfillment {
 }
 
 impl VerifierBtcWatch {
-    pub async fn new(
-        config: ViaBtcWatchConfig, indexer: BitcoinInscriptionIndexer, btc_client: Arc<BitcoinClient>,
+    pub fn new(
+        config: ViaBtcWatchConfig,
+        indexer: BitcoinInscriptionIndexer,
         pool: ConnectionPool<Verifier>,
     ) -> anyhow::Result<Self> {
-        let system_wallet_processor = Box::new(SystemWalletProcessor::new(btc_client.clone()));
-        let withdrawal_builder = TransactionBuilder::new(btc_client.clone())?;
-
-        let message_processors: Vec<Box<dyn MessageProcessor>> = vec![
-            Box::new(GovernanceUpgradesEventProcessor::new(btc_client)),
-            Box::new(L1ToL2MessageProcessor::default()),
-            Box::new(VerifierMessageProcessor::default()),
-            Box::new(WithdrawalProcessor),
-        ];
-
+        let withdrawal_builder = TransactionBuilder::new(indexer.client().clone())?;
         Ok(Self {
             config,
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Required),
             pool,
-            system_wallet_processor,
-            message_processors,
             withdrawal_builder,
             withdrawal_fulfillment: None,
             proof_gap: None,
@@ -89,15 +73,17 @@ impl VerifierBtcWatch {
         Ok(self)
     }
 
-    async fn reconcile_withdrawals(&self, storage: &mut Connection<'_, Verifier>) -> anyhow::Result<()> {
+    async fn reconcile_withdrawals(
+        &self,
+        storage: &mut Connection<'_, Verifier>,
+        tip: u32,
+        observations: Vec<WithdrawalObservation>,
+    ) -> anyhow::Result<u64> {
         let Some(policy) = &self.withdrawal_fulfillment else {
-            return Ok(());
+            return Ok(0);
         };
-        let Some((tip, _)) = storage.via_l1_block_dal().get_last_l1_block().await? else {
-            return Ok(());
-        };
+        let mut confirmed = 0;
         let wallet = policy.config.bridge_address.script_pubkey();
-        let observations = storage.via_withdrawal_dal().pending_withdrawal_observations(wallet.as_bytes()).await?;
         for observation in observations {
             let references = observation.withdrawals.iter().map(|output| output.reference.clone()).collect::<Vec<_>>();
             let requests =
@@ -120,15 +106,15 @@ impl VerifierBtcWatch {
                     wallet.as_bytes(),
                     &observation,
                     &requests,
-                    u32::try_from(tip)?,
+                    tip,
                     policy.confirmations,
                 )
                 .await?
             {
-                METRICS.withdrawal_confirmed.inc();
+                confirmed += 1;
             }
         }
-        Ok(())
+        Ok(confirmed)
     }
 
     pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
@@ -155,150 +141,158 @@ impl VerifierBtcWatch {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Verifier>) -> Result<(), MessageProcessorError> {
-        // After proof gap, stay paused until restart, because next scan would hit same gap.
-        if self.proof_gap.is_some() {
-            return Ok(());
-        }
-        let mut transaction = storage.start_transaction().await?;
-        transaction.via_indexer_dal().lock_btc_watch().await?;
-        match self.process_scan(&mut transaction).await {
-            Ok(()) => {
-                transaction.commit().await?;
-                Ok(())
-            }
-            Err(MessageProcessorError::ProofContinuityGap(gap)) => {
-                METRICS.proof_continuity_blocked.set(1);
-                self.proof_gap = Some(gap.clone());
-                transaction.rollback().await.with_context(|| format!("Rolling back scan blocked by {gap}"))?;
-                Err(MessageProcessorError::ProofContinuityGap(gap))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn process_scan(
+    async fn loop_iteration(
         &mut self,
         storage: &mut Connection<'_, Verifier>,
     ) -> Result<(), MessageProcessorError> {
-        if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
-            return Ok(());
-        }
-
-        let last_processed_bitcoin_block =
-            storage.via_indexer_dal().get_last_processed_l1_block(VerifierBtcWatch::module_name()).await? as u32;
-
-        if last_processed_bitcoin_block == 0 {
-            return Err(MessageProcessorError::Internal(
-                anyhow::anyhow!("The indexer was not initialized".to_string()),
-            ));
-        }
-        let from_block = last_processed_bitcoin_block + 1;
-
-        if let Some(last_protocol_version) = storage
-            .via_protocol_versions_dal()
-            .latest_protocol_semantic_version()
-            .await
-            .expect("Error load the protocol version")
-        {
-            check_if_supported_sequencer_version(last_protocol_version)
-                .map_err(|e| MessageProcessorError::Internal(anyhow::anyhow!(e.to_string())))?;
-        }
-
-        let system_wallets_map =
-            match storage.via_wallet_dal().get_system_wallets_raw(last_processed_bitcoin_block as i64).await? {
-                Some(map) => map,
-                None => {
-                    tracing::info!("Wait for storage init, block number {}", from_block);
-                    return Ok(());
-                }
-            };
-
-        let system_wallets = SystemWallets::try_from(system_wallets_map)?;
-        if self
-            .withdrawal_fulfillment
-            .as_ref()
-            .is_some_and(|policy| policy.config.bridge_address != system_wallets.bridge)
-        {
-            return Err(MessageProcessorError::Internal(anyhow::anyhow!(
-                "Withdrawal fulfillment wallet differs from the current bridge wallet"
-            )));
-        }
-
-        // Take invalidation lock before wallet check below takes wallet lock.
-        storage.via_indexer_dal().lock_withdrawal_invalidation().await?;
-        storage.via_withdrawal_dal().verify_withdrawal_wallet(system_wallets.bridge.script_pubkey().as_bytes()).await?;
-        self.reconcile_withdrawals(storage).await?;
-
-        let current_l1_block_number = self
-            .indexer
-            .fetch_block_height()
-            .await
-            .map_err(|e| MessageProcessorError::Internal(anyhow::anyhow!(e.to_string())))?
-            .saturating_sub(self.config.block_confirmations) as u32;
-        if current_l1_block_number <= last_processed_bitcoin_block {
-            return Ok(());
-        }
-
-        let Some((last_l1_block_number, _)) = storage.via_l1_block_dal().get_last_l1_block().await? else {
-            tracing::warn!("Reorg did not start yet");
+        let mut tx = BTC_WATCH_OWNER.begin(storage).await?;
+        let Some(saved) = tx.via_indexer_dal().ready_watch_checkpoint().await? else {
+            tx.commit().await?;
             return Ok(());
         };
 
-        let mut to_block = last_processed_bitcoin_block + L1_BLOCKS_CHUNK;
-        if to_block > current_l1_block_number {
-            to_block = current_l1_block_number;
+        // A proof gap pauses ingestion until restart. A replaced checkpoint still blocks withdrawals.
+        let status = self.indexer.client().check_checkpoint(saved).await?;
+        let start = match status {
+            CheckpointStatus::Active(start) => start,
+            CheckpointStatus::Replaced(block) => {
+                tx.via_indexer_dal().stop_at_replaced_block(block).await?;
+                tx.commit().await?;
+                return Err(block.replaced().into());
+            }
+        };
+        if self.proof_gap.is_some() {
+            return tx.commit().await.map_err(Into::into);
+        }
+        if let Some(version) =
+            tx.via_protocol_versions_dal().latest_protocol_semantic_version().await?
+        {
+            check_if_supported_sequencer_version(version)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let height = saved.block.height;
+        let wallets = tx.via_indexer_dal().wallets_at(height).await?;
+        if self
+            .withdrawal_fulfillment
+            .as_ref()
+            .is_some_and(|policy| policy.config.bridge_address != wallets.bridge)
+        {
+            return Err(anyhow::anyhow!(
+                "Withdrawal fulfillment wallet differs from the current bridge wallet"
+            )
+            .into());
         }
 
-        // Clamp the to_batch to the last valid block number validated by the reorg detector
-        if to_block > last_l1_block_number as u32 {
-            to_block = last_l1_block_number as u32;
-        }
+        let end = start.end_height(self.config.block_confirmations, L1_BLOCKS_CHUNK);
+        let hint_end = if end < saved.through().height { height } else { end };
+        let Some((limit, rows)) = tx.via_l1_block_dal().scan_headers(height, hint_end).await?
+        else {
+            return tx.commit().await.map_err(Into::into);
+        };
+        let tip = limit.min(start.tip);
+        let end = end.min(limit);
+        let start = start.with_headers(&rows, limit);
+        // Invalidation stays locked if the scan must roll back before recording a stop.
+        tx.via_indexer_dal().lock_withdrawal_invalidation().await?;
+        let wallet = wallets.bridge.script_pubkey();
+        let pending = if self.withdrawal_fulfillment.is_some() {
+            tx.via_withdrawal_dal().pending_withdrawal_observations(wallet.as_bytes()).await?
+        } else {
+            Vec::new()
+        };
 
-        if to_block < from_block {
-            return Ok(());
-        }
+        // Wallet verification and reconciliation can write before a scan discovers a replacement.
+        let rechecks_saved = end > height || !pending.is_empty();
+        let mut owner = None;
+        let mut tx = if rechecks_saved { owner.insert(tx).start_transaction().await? } else { tx };
+        let staged: Result<_, MessageProcessorError> = async {
+            tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet.as_bytes()).await?;
+            let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
+            if end <= height {
+                if confirmed > 0 {
+                    // Detector rows may arrive between scans while fulfillment continues.
+                    let through = tip.min(saved.through().height);
+                    if through > height {
+                        let rows = tx
+                            .via_l1_block_dal()
+                            .list_l1_blocks(i64::from(height) + 1, i64::from(through - height))
+                            .await?;
+                        start.check_saved_headers(rows)?;
+                    }
+                    self.indexer.client().confirm_progress(Some(saved), saved, tip.into()).await?;
+                }
+                tx.commit().await?;
+                return Ok((None, confirmed));
+            }
 
-        self.indexer.update_system_wallets(system_wallets);
-
-        let mut messages = self
-            .indexer
-            .process_blocks(from_block, to_block)
+            self.indexer.update_system_wallets(wallets);
+            let mut scan = self.indexer.scan(start, end).await?;
+            message_processors::process_upgrades(&mut tx, &scan.messages, self.indexer.client())
+                .await?;
+            let deposits = message_processors::store_deposits(&mut tx, &scan.messages).await?;
+            let gap = match message_processors::process_verifier_messages(
+                &mut tx,
+                &scan.messages,
+                &mut self.indexer,
+            )
             .await
-            .map_err(|e| MessageProcessorError::Internal(e.into()))?;
+            {
+                Ok(()) => {
+                    let messages = std::mem::take(&mut scan.messages);
+                    message_processors::observe_withdrawals(&mut tx, messages).await?;
+                    None
+                }
+                Err(MessageProcessorError::ProofContinuityGap(gap)) => Some(gap),
+                Err(err) => return Err(err),
+            };
 
-        // Re-process blocks if system wallets were updated, since the new wallet state
-        // may change how subsequent messages are interpreted.
-        let updated_at =
-            self.system_wallet_processor.process_messages(storage, messages.clone(), &mut self.indexer).await?;
-        // The active withdrawal wallet is an immutable activation boundary. Stop before
-        // rescanning or advancing under a rotated wallet; old holds remain authoritative.
-        storage.via_withdrawal_dal().verify_withdrawal_wallet(self.indexer.bridge_script_pubkey().as_bytes()).await?;
-        if let Some(block_number) = updated_at {
-            // Process the blocks until where the update wallets block.
-            to_block = block_number;
-
-            messages = self
-                .indexer
-                .process_blocks(from_block, to_block)
-                .await
-                .map_err(|e| MessageProcessorError::Internal(e.into()))?;
+            // A proof on a discarded fork must not pause the verifier until restart.
+            tx.via_indexer_dal()
+                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
+                .await?;
+            let mut minimum_tip =
+                u64::from(scan.checkpoint.block.height) + self.config.block_confirmations;
+            // Fulfillment records its accepted tip independently of scan depth.
+            if confirmed > 0 {
+                minimum_tip = minimum_tip.max(tip.into());
+            }
+            self.indexer
+                .client()
+                .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
+                .await?;
+            if let Some(gap) = gap {
+                tx.rollback()
+                    .await
+                    .with_context(|| format!("Rolling back scan blocked by {gap}"))?;
+                METRICS.proof_continuity_blocked.set(1);
+                self.proof_gap = Some(gap.clone());
+                return Err(MessageProcessorError::ProofContinuityGap(gap));
+            }
+            tx.commit().await?;
+            Ok((Some((scan, deposits)), confirmed))
         }
-
-        for processor in self.message_processors.iter_mut() {
-            processor.process_messages(storage, messages.clone(), &mut self.indexer).await?;
+        .await;
+        if let Some(mut owner) = owner {
+            if let Err(MessageProcessorError::Internal(err)) = &staged {
+                if let Some(ReplacedBlock(block)) = err.downcast_ref() {
+                    owner.via_indexer_dal().record_displaced_checkpoint(*block).await?;
+                }
+            }
+            owner.commit().await?;
         }
-
-        storage.via_withdrawal_dal().verify_withdrawal_wallet(self.indexer.bridge_script_pubkey().as_bytes()).await?;
-
-        storage
-            .via_indexer_dal()
-            .update_last_processed_l1_block(VerifierBtcWatch::module_name(), to_block)
-            .await
-            .map_err(|e| MessageProcessorError::DatabaseError(e.to_string()))?;
-
-        tracing::info!("The btc_watch processed blocks, from {} to {}", from_block, to_block,);
-
+        let (scanned, confirmed) = staged?;
+        METRICS.withdrawal_confirmed.inc_by(confirmed);
+        let Some((scan, deposits)) = scanned else { return Ok(()) };
+        let last = scan.checkpoint.block;
+        METRICS.deposit.inc_by(deposits);
+        for wallet in scan.changed_wallets() {
+            METRICS.system_wallets[&wallet].inc();
+        }
+        tracing::info!(
+            "The verifier processed Bitcoin blocks from {} to {}",
+            height + 1,
+            last.height
+        );
         Ok(())
     }
 

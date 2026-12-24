@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::Context;
-use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient};
+use via_btc_client::{
+    bootstrap::ViaBootstrap,
+    client::{BitcoinClient, CheckpointStatus},
+};
 use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Indexer, IndexerDal};
 use zksync_config::configs::via_consensus::ViaGenesisConfig;
 use zksync_dal::ConnectionPool;
-use zksync_types::via_wallet::{SystemWallets, SystemWalletsDetails};
+use zksync_types::via_wallet::SystemWallets;
 
 #[derive(Debug)]
 pub struct ViaIndexerStorageInitializer {
@@ -36,22 +38,26 @@ impl ViaIndexerStorageInitializer {
         if !self.restart_indexing {
             // A legacy reader could save a rotation ahead of its checkpoint. Height zero hides that gap.
             anyhow::ensure!(
-                transaction.via_wallet_dal().get_system_wallets_raw(0).await?.is_none(),
+                transaction.via_indexer_dal().get_system_wallets_raw(0).await?.is_none(),
                 "Undated wallet in via_wallets. History preserved. Enabling restart_indexing deletes history."
             );
-            if let Some(height) =
-                transaction.via_indexer_dal().get_last_processed_l1_block(self.module).await?
+            if let Some(saved) =
+                transaction.via_indexer_dal().history_checkpoint(self.module).await?
             {
-                let wallets = transaction
-                    .via_wallet_dal()
-                    .get_system_wallets_raw(height.into())
-                    .await?
-                    .context("Indexer wallets are missing")?;
-                return SystemWallets::try_from(wallets);
+                if let CheckpointStatus::Replaced(block) =
+                    self.bootstrap.client.check_checkpoint(saved).await?
+                {
+                    transaction.via_indexer_dal().stop_history(self.module).await?;
+                    transaction.commit().await?;
+                    return Err(block.replaced());
+                }
+                let wallets = transaction.via_indexer_dal().wallets_at(saved.block.height).await?;
+                transaction.commit().await?;
+                return Ok(wallets);
             }
         }
 
-        let state = self.bootstrap.process_bootstrap_messages().await?;
+        let (state, checkpoint) = self.bootstrap.process_bootstrap_messages().await?;
         let start = state.starting_block_number;
         if self.restart_indexing {
             tracing::warn!(
@@ -60,13 +66,10 @@ impl ViaIndexerStorageInitializer {
             );
             transaction.via_indexer_dal().delete_metadata().await?;
             transaction.via_transactions_dal().delete_transactions(0).await?;
-            transaction.via_wallet_dal().delete_wallets().await?;
+            transaction.via_indexer_dal().delete_wallets().await?;
         }
-        transaction
-            .via_wallet_dal()
-            .insert_wallets(&SystemWalletsDetails::try_from(&state)?, start.into())
-            .await?;
-        transaction.via_indexer_dal().init_indexer_metadata(self.module, start).await?;
+        transaction.via_indexer_dal().init_from_bootstrap(self.module, &state, checkpoint).await?;
+        self.bootstrap.client.confirm_checkpoint(checkpoint).await?;
         transaction.commit().await?;
 
         tracing::info!("Indexer replays the blocks after bootstrap block {start}");

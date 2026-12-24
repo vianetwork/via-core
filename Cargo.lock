@@ -11906,6 +11906,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "via_reorg",
  "vise",
  "zksync_basic_types",
  "zksync_config",
@@ -11947,11 +11948,9 @@ name = "via_btc_watch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitcoin",
  "serde_json",
  "sqlx",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "via_btc_client",
@@ -12286,7 +12285,6 @@ dependencies = [
  "tokio",
  "tracing",
  "via_btc_client",
- "via_reorg",
  "vise",
  "zksync_config",
  "zksync_dal",
@@ -12519,6 +12517,7 @@ dependencies = [
  "bitcoin",
  "chrono",
  "hex",
+ "sqlx",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -12539,7 +12538,6 @@ name = "via_verifier_btc_watch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitcoin",
  "serde_json",
  "sqlx",
@@ -12627,21 +12625,17 @@ name = "via_verifier_reorg_detector"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitcoin",
  "serde_json",
  "sqlx",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "via_btc_client",
- "via_reorg",
  "via_test_utils",
  "via_verifier_block_reverter",
  "via_verifier_dal",
  "vise",
  "zksync_config",
- "zksync_dal",
  "zksync_types",
 ]
 
@@ -12747,6 +12741,7 @@ dependencies = [
  "via_consensus",
  "via_da_client",
  "via_da_dispatcher_lib",
+ "via_test_utils",
  "via_verification",
  "via_verifier_dal",
  "via_verifier_state",

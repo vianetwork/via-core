@@ -5,7 +5,6 @@ use zksync_node_framework::{
         healtcheck_server::HealthCheckLayer, pools_layer::PoolsLayerBuilder,
         prometheus_exporter::PrometheusExporterLayer, sigint::SigintHandlerLayer,
         via_btc_client::BtcClientLayer,
-        via_indexer_storage_init::ViaIndexerStorageInitializerLayer,
         via_l1_indexer::L1IndexerLayer,
     },
     service::{ZkStackService, ZkStackServiceBuilder},
@@ -76,31 +75,17 @@ impl ViaNodeBuilder {
         Ok(self)
     }
 
-    fn add_l1_indexer_layer(mut self) -> anyhow::Result<Self> {
-        let via_btc_watch_config = self.via_indexer_config.via_btc_watch_config.clone();
-
-        let indexer_layer = L1IndexerLayer::new(via_btc_watch_config);
-        self.node.add_layer(indexer_layer);
-        Ok(self)
-    }
-
-    fn add_init_indexer_storage_layer(mut self) -> anyhow::Result<Self> {
-        self.node.add_layer(ViaIndexerStorageInitializerLayer::new(
-            self.via_indexer_config.via_genesis_config.clone(),
-            self.via_indexer_config.via_btc_watch_config.restart_indexing,
-        ));
-        Ok(self)
-    }
-
     pub fn build(mut self) -> anyhow::Result<ZkStackService> {
         self = self
             .add_sigint_handler_layer()?
             .add_healthcheck_layer()?
             .add_prometheus_exporter_layer()?
             .add_pools_layer()?
-            .add_btc_client_layer()?
-            .add_init_indexer_storage_layer()?
-            .add_l1_indexer_layer()?;
+            .add_btc_client_layer()?;
+        self.node.add_layer(L1IndexerLayer {
+            btc_watch_config: self.via_indexer_config.via_btc_watch_config,
+            genesis: self.via_indexer_config.via_genesis_config,
+        });
 
         Ok(self.node.build())
     }

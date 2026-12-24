@@ -1,6 +1,8 @@
-// Frozen legacy coordinator code, kept as old-peer test oracle.
-// Only state imports and downcast paths differ from original.
-// jscpd:ignore-start Immutable baseline protocol fixture required to exercise a real old coordinator path.
+// jscpd:ignore-start Compatibility tests require a separate copy of the old coordinator's withdrawal logic.
+
+// Reusing current coordinator logic would let both peers repeat the same mistake.
+// Adapted from Via's withdrawal sessions (use the current parser and wallet lookup for compatibility tests).
+// https://github.com/vianetwork/via-core/blob/ab8e9166426b23df14ec2fbe32524136a4a08c6c/via_verifier/node/via_verifier_coordinator/src/sessions/withdrawal.rs#L1-L383
 use std::{any::Any, collections::HashSet, sync::Arc};
 
 use anyhow::Context;
@@ -8,7 +10,7 @@ use axum::async_trait;
 use bitcoin::{hashes::Hash, Transaction, TxOut};
 use via_btc_client::{
     indexer::{withdrawal::L1Withdrawal, MessageParser},
-    types::{FullInscriptionMessage, TransactionWithMetadata},
+    types::FullInscriptionMessage,
 };
 use via_musig2::{
     transaction_builder::TransactionBuilder,
@@ -84,7 +86,7 @@ impl WithdrawalSession {
         let candidate = session_op.get_unsigned_bridge_tx();
         let config = TransactionBuilderConfig::withdrawal(self.get_system_wallets().await?.bridge);
         let wallet = config.bridge_address.script_pubkey();
-        let payments = self.parse_bridge_withdrawal(candidate.tx.clone()).await?;
+        let payments = self.parse_bridge_withdrawal(&candidate.tx).await?;
         anyhow::ensure!(!payments.is_empty(), "Withdrawal proposal has no payments");
         let references: Vec<_> =
             payments.iter().map(|payment| payment.l2_meta.l2_id.clone()).collect();
@@ -174,13 +176,9 @@ impl WithdrawalSession {
         Ok(())
     }
 
-    async fn parse_bridge_withdrawal(&self, tx: Transaction) -> anyhow::Result<Vec<L1Withdrawal>> {
-        let mut parser = MessageParser::new(self.withdrawal_client.network);
-        let messages = parser.parse_bridge_transaction(
-            &mut TransactionWithMetadata { tx, output_vout: None, tx_index: 0 },
-            0,
-            &self.get_system_wallets().await?,
-        );
+    async fn parse_bridge_withdrawal(&self, tx: &Transaction) -> anyhow::Result<Vec<L1Withdrawal>> {
+        let parser = MessageParser::new(self.withdrawal_client.network);
+        let messages = parser.parse_bridge_transaction(tx, 0, 0, &self.get_system_wallets().await?);
         anyhow::ensure!(messages.len() == 1, "Expected exactly one withdrawal message");
         match messages.into_iter().next() {
             Some(FullInscriptionMessage::BridgeWithdrawal(message)) => {
@@ -191,17 +189,7 @@ impl WithdrawalSession {
     }
 
     async fn get_system_wallets(&self) -> anyhow::Result<SystemWallets> {
-        let mut storage = self.master_connection_pool.connection().await?;
-        let height = storage.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?;
-        let wallets = storage
-            .via_wallet_dal()
-            .get_system_wallets_raw(
-                i64::try_from(height)
-                    .context("Withdrawal observation cursor exceeds storage range")?,
-            )
-            .await?
-            .context("System wallets unavailable at withdrawal observation cursor")?;
-        SystemWallets::try_from(wallets)
+        self.master_connection_pool.connection().await?.via_indexer_dal().watch_wallets().await
     }
 }
 
@@ -301,7 +289,7 @@ impl ISession for WithdrawalSession {
             transaction.compute_txid() == candidate.txid,
             "Broadcast transaction identity differs from authorization"
         );
-        let payments = self.parse_bridge_withdrawal(transaction.clone()).await?;
+        let payments = self.parse_bridge_withdrawal(transaction).await?;
         let observation = WithdrawalObservation {
             transaction: transaction.clone(),
             prevouts: candidate.utxos,

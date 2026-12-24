@@ -26,7 +26,7 @@ use zksync_config::{
     },
     ViaBtcWatchConfig,
 };
-use zksync_types::{via_roles::ViaNodeRole, via_wallet::SystemWallets};
+use zksync_types::via_roles::ViaNodeRole;
 
 use crate::{
     auth::{random_id, Binding, Envelope, MAX_BODY},
@@ -94,11 +94,7 @@ impl ViaWithdrawalVerifier {
             Arc::new(TransactionBuilder::new(btc_client.clone())?),
             withdrawal_client,
         );
-        let state = ViaState::new(
-            master_connection_pool.clone(),
-            btc_client.clone(),
-            via_btc_watch_config,
-        );
+        let state = ViaState::new(btc_client.clone(), via_btc_watch_config);
         Ok(Self {
             verifier_config,
             wallet,
@@ -165,6 +161,46 @@ impl ViaWithdrawalVerifier {
                 .await?,
             "Signer ownership lost"
         );
+        Ok(())
+    }
+
+    async fn check_wallets(
+        &self,
+        owner: &mut Connection<'_, Verifier>,
+        height: u32,
+    ) -> anyhow::Result<()> {
+        let wallets = owner.via_indexer_dal().wallets_at(height).await?;
+        wallets.is_valid_verifier_address(self.verifier_config.wallet_address()?)?;
+        wallets.is_valid_bridge_address(self.via_bridge_config.bridge_address()?)
+    }
+
+    async fn check_submission(
+        &self,
+        owner: &mut Connection<'_, Verifier>,
+        wallet: &[u8],
+    ) -> anyhow::Result<()> {
+        let saved = self.state.synchronized_checkpoint(owner).await?.context(
+            "Withdrawal submission paused. Check Bitcoin reader progress and recovery markers.",
+        )?;
+        Self::check_owner(owner, wallet).await?;
+        // A rotation can commit while waiting for peers. The withdrawal pin still names the old bridge.
+        // Recheck the position and roles under the same invalidation lock as withdrawal admission.
+        let mut tx = owner.start_transaction().await?;
+        let checked = async {
+            tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet).await?;
+            anyhow::ensure!(
+                tx.via_indexer_dal().watch_checkpoint().await? == saved,
+                "Bitcoin checkpoint changed before withdrawal submission"
+            );
+            self.check_wallets(&mut tx, saved.block.height).await
+        }
+        .await;
+        // The signer keeps this connection between polls. Release the admission locks on failure too.
+        if let Err(error) = checked {
+            tx.rollback().await.context("Releasing withdrawal submission locks")?;
+            return Err(error);
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -276,11 +312,11 @@ impl ViaWithdrawalVerifier {
         owner: &mut Connection<'_, Verifier>,
         wallet: &[u8],
     ) -> anyhow::Result<()> {
-        self.withdrawal_session.prepare_session().await?;
-        if self.state.is_reorg_in_progress().await? || self.state.is_sync_in_progress().await? {
+        let Some(saved) = self.state.synchronized_checkpoint(owner).await? else {
             return Ok(());
-        }
-        self.validate_verifier_addresses().await?;
+        };
+        self.check_wallets(owner, saved.block.height).await?;
+        self.withdrawal_session.prepare_session().await?;
         anyhow::ensure!(
             self.withdrawal_session.wallet_script().await? == wallet,
             "Wallet changed while signer active"
@@ -479,7 +515,7 @@ impl ViaWithdrawalVerifier {
         let own_nonces: BTreeMap<usize, NoncePair> = serde_json::from_slice(nonce_bytes)?;
         let index = self.signer_index()?;
         if !contains_batch(&snapshot.nonces, &own_nonces, index)? {
-            Self::check_owner(owner, wallet).await?;
+            self.check_submission(owner, wallet).await?;
             self.request(
                 "POST",
                 "/session/nonce",
@@ -574,7 +610,7 @@ impl ViaWithdrawalVerifier {
             }
         }
         if !submitted {
-            Self::check_owner(owner, wallet).await?;
+            self.check_submission(owner, wallet).await?;
             self.request(
                 "POST",
                 "/session/signature",
@@ -663,7 +699,6 @@ impl ViaWithdrawalVerifier {
         {
             return Ok(());
         }
-        Self::check_owner(owner, wallet).await?;
         let transaction: Transaction = bitcoin::consensus::deserialize(bytes)?;
         let authorized = operation.get_unsigned_bridge_tx().tx;
         anyhow::ensure!(
@@ -682,6 +717,7 @@ impl ViaWithdrawalVerifier {
                     }),
             "Finalized transaction differs from authorized proposal"
         );
+        self.check_submission(owner, wallet).await?;
         self.btc_client
             .broadcast_signed_transaction(&hex::encode(bytes))
             .await?;
@@ -689,22 +725,6 @@ impl ViaWithdrawalVerifier {
             .after_broadcast_final_transaction(&transaction, operation)
             .await?;
         Ok(())
-    }
-
-    async fn validate_verifier_addresses(&self) -> anyhow::Result<()> {
-        let mut storage = self.master_connection_pool.connection().await?;
-        let height = storage
-            .via_indexer_dal()
-            .get_last_processed_l1_block("via_btc_watch")
-            .await?;
-        let map = storage
-            .via_wallet_dal()
-            .get_system_wallets_raw(height as i64)
-            .await?
-            .context("System wallets not found")?;
-        let wallets = SystemWallets::try_from(map)?;
-        wallets.is_valid_verifier_address(self.verifier_config.wallet_address()?)?;
-        wallets.is_valid_bridge_address(self.via_bridge_config.bridge_address()?)
     }
 }
 

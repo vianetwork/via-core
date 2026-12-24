@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE via_indexer_metadata SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,\n                      required_l1_block = $4, required_l1_hash = $5, updated_at = NOW()\n                  WHERE module = $1 AND NOT FALSE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "68ba5d71d643e22af015af5361e4b2e5faac6158c89ca0ae4bf3fc83b8534878"
+}

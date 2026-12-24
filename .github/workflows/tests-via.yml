@@ -122,17 +122,6 @@ jobs:
                test(=integration_tests::test_opreturn_deposit_multiple_amounts) |
                test(=integration_tests::test_opreturn_deposit_with_real_bitcoin_node) |
                test(=integration_tests::test_opreturn_insufficient_funds_deposit_failure)))
-            | ((package(=via_btc_watch) | package(=via_verifier_btc_watch)) &
-              (test(=test::system_wallets::tests::test_update_bridge_wallet_with_4_new_verifiers_when_old_3) |
-               test(=test::system_wallets::tests::test_update_bridge_wallet_with_2_new_verifiers_when_old_3) |
-               test(=test::system_wallets::tests::test_update_governance_bridge_wallet_and_sequencer)))
-            | (package(=via_verifier_btc_watch) &
-              (test(=test::verifier::tests::test_insert_first_batch) |
-               test(=test::verifier::tests::test_insert_two_times_first_batch) |
-               test(=test::verifier::tests::test_insert_multiple_batches) |
-               test(=test::verifier::tests::test_should_fail_to_insert_batch_with_invalid_prev_batch_hash) |
-               test(=test::verifier::tests::test_should_not_insert_batch_zero) |
-               test(=test::verifier::tests::test_should_insert_new_valid_batch_with_same_block_number_after_it_was_rejected)))
           )'
           test_result=0
           cargo nextest run --locked -p 'via*' --tests --no-tests=fail --no-fail-fast --test-threads=4 \

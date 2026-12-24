@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use sqlx::types::chrono::NaiveDateTime;
 use zksync_db_connection::{connection::Connection, error::DalResult, instrument::InstrumentExt};
-use zksync_types::{l1::L1Tx, u256_to_big_decimal, Address, L1BlockNumber, PriorityOpId, H256};
+use zksync_types::{l1::L1Tx, u256_to_big_decimal, Address, L1BlockNumber, H256};
 
 use crate::Core;
 
@@ -10,7 +12,9 @@ pub struct ViaTransactionsDal<'c, 'a> {
 }
 
 impl ViaTransactionsDal<'_, '_> {
-    /// Inserts an L1 transaction. If a transaction with the same hash already exists, the insert is skipped.
+    /// Duplicate L2 hashes skip insertion. Replay checks use the normalized Bitcoin transaction ID.
+    /// Adapted from ZKsync Era's L1 insert (store that ID in `signature` so later scans recognize the deposit).
+    /// https://github.com/matter-labs/zksync-era/blob/a87358a877e076ab0f8c630456d03fa0227c34b8/core/lib/dal/src/transactions_dal.rs#L56-L161
     pub async fn insert_transaction_l1(
         &mut self,
         tx: &L1Tx,
@@ -42,7 +46,6 @@ impl ViaTransactionsDal<'_, '_> {
         #[allow(deprecated)]
         let received_at = NaiveDateTime::from_timestamp_opt(secs, nanosecs).unwrap();
 
-        // we keep the signature in the database as a bitcoin tx_id
         let signature = tx_id.as_bytes();
 
         sqlx::query!(
@@ -127,94 +130,20 @@ impl ViaTransactionsDal<'_, '_> {
         Ok(())
     }
 
-    /// Retrieves the L1 block number of the most recently processed priority transaction.
-    /// Queries transactions table ordered by priority operation ID in descending order.
-    pub async fn get_last_processed_l1_block(&mut self) -> DalResult<Option<L1BlockNumber>> {
-        let maybe_row = sqlx::query!(
+    pub async fn recorded_deposits(&mut self, tx_ids: &[H256]) -> DalResult<HashSet<H256>> {
+        let ids: Vec<_> = tx_ids.iter().map(H256::as_bytes).collect();
+        // The length predicate lets PostgreSQL use the partial index without excluding any H256.
+        let recorded = sqlx::query!(
             r#"
-            SELECT
-                l1_block_number
-            FROM
-                transactions
-            WHERE
-                priority_op_id IS NOT NULL
-            ORDER BY
-                priority_op_id DESC
-            LIMIT
-                1
-            "#
-        )
-        .instrument("get_last_processed_l1_block")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(maybe_row
-            .and_then(|row| row.l1_block_number)
-            .map(|number| L1BlockNumber(number as u32)))
-    }
-
-    /// Returns the highest priority operation ID from all priority transactions in the database.
-    pub async fn last_priority_id(&mut self) -> DalResult<Option<PriorityOpId>> {
-        let maybe_row = sqlx::query!(
-            r#"
-            SELECT
-                MAX(priority_op_id) AS "op_id"
-            FROM
-                transactions
-            WHERE
-                is_priority = TRUE
-            "#
-        )
-        .instrument("last_priority_id")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(maybe_row
-            .and_then(|row| row.op_id)
-            .map(|op_id| PriorityOpId(op_id as u64)))
-    }
-
-    /// Checks if a transaction with the given transaction ID exists in the database.
-    pub async fn transaction_exists_with_txid(&mut self, tx_id: &H256) -> DalResult<bool> {
-        let maybe_row = sqlx::query!(
-            r#"
-            SELECT
-                1 AS cnt
-            FROM
-                transactions
-            WHERE
-                signature = $1
-            LIMIT
-                1
+            SELECT DISTINCT signature AS "txid!" FROM transactions
+            WHERE octet_length(signature) = 32 AND signature = ANY($1)
             "#,
-            tx_id.as_bytes(),
+            &ids as &[&[u8]],
         )
-        .instrument("transaction_exists_with_txid")
+        .instrument("recorded_deposits")
         .report_latency()
-        .fetch_optional(self.storage)
+        .fetch_all(self.storage)
         .await?;
-
-        Ok(maybe_row.is_some())
-    }
-
-    // Removes transactions that are affected by a detected L1 reorg event.
-    pub async fn delete_priority_txs(&mut self, l1_block_number: i32) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            DELETE FROM transactions
-            WHERE
-                is_priority = TRUE
-                AND l1_block_number > $1
-            "#,
-            l1_block_number
-        )
-        .instrument("remove_txs_affected_by_reorg")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
+        Ok(recorded.into_iter().map(|row| H256::from_slice(&row.txid)).collect())
     }
 }

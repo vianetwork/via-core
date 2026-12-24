@@ -24,7 +24,6 @@ zksync_config.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
 via_verifier_dal.workspace = true

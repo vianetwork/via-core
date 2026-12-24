@@ -36,82 +36,28 @@ impl ViaIndexerDal<'_, '_> {
         .await
     }
 
-    pub async fn init_indexer_metadata(&mut self, module: &str, l1_block: u32) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            INSERT INTO indexer_metadata (last_indexer_l1_block, module, updated_at)
-            VALUES ($1, $2, NOW())
-            "#,
-            i64::from(l1_block),
-            module,
-        )
-        .instrument("init_indexer_metadata")
-        .with_arg("module", &module)
-        .with_arg("bootstrap_height", &l1_block)
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn update_last_processed_l1_block(
-        &mut self,
-        module: &str,
-        l1_block: u32,
-    ) -> DalResult<()> {
-        let result = sqlx::query!(
-            r#"
-            UPDATE indexer_metadata
-            SET
-                last_indexer_l1_block = $1,
-                updated_at = NOW()
-            WHERE
-                module = $2
-            "#,
-            i64::from(l1_block),
-            module,
-        )
-        .instrument("update_last_processed_l1_block")
-        .report_latency()
-        .execute(self.storage)
-        .await?;
-
-        if result.rows_affected() != 1 {
-            return Err(Instrumented::new("update_last_processed_l1_block")
-                .constraint_error(anyhow::anyhow!("Missing history checkpoint for {module}")));
-        }
-        Ok(())
-    }
+    zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
     /// Only a new installation may start from bootstrap without an explicit reset.
-    pub async fn get_last_processed_l1_block(&mut self, module: &str) -> DalResult<Option<u32>> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                last_indexer_l1_block
-            FROM
-                indexer_metadata
-            WHERE
-                module = $1
-            "#,
-            module,
-        )
-        .instrument("get_last_processed_l1_block")
-        .report_latency()
-        .fetch_optional(self.storage)
-        .await?;
-
-        let query = Instrumented::new("get_last_processed_l1_block");
-        match record.map(|r| r.last_indexer_l1_block) {
-            None if self.is_empty().await? => Ok(None),
-            None | Some(0) => Err(query.constraint_error(anyhow::anyhow!(
+    pub async fn history_checkpoint(
+        &mut self,
+        module: &str,
+    ) -> DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
+        let checkpoint = self.read_checkpoint(module).await?;
+        if checkpoint.is_none() && !self.is_empty().await? {
+            return Err(Instrumented::new("history_checkpoint").constraint_error(anyhow::anyhow!(
                 "Missing or zero history checkpoint. History preserved."
-            ))),
-            Some(height) => u32::try_from(height).map(Some).map_err(|_| {
-                query.constraint_error(anyhow::anyhow!("Invalid history checkpoint {height}"))
-            }),
+            )));
         }
+        Ok(checkpoint)
+    }
+
+    pub async fn stop_history(&mut self, module: &str) -> DalResult<()> {
+        sqlx::query!("UPDATE indexer_metadata SET stopped = TRUE WHERE module = $1", module)
+            .instrument("stop_history")
+            .execute(self.storage)
+            .await?;
+        Ok(())
     }
 
     pub async fn delete_metadata(&mut self) -> DalResult<()> {
@@ -121,6 +67,19 @@ impl ViaIndexerDal<'_, '_> {
             "#,
         )
         .instrument("delete_metadata")
+        .execute(self.storage)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_wallets(&mut self) -> DalResult<()> {
+        sqlx::query!(
+            r#"
+            DELETE FROM via_wallets
+            "#,
+        )
+        .instrument("delete_wallets")
         .execute(self.storage)
         .await?;
 

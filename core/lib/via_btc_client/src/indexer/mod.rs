@@ -4,8 +4,8 @@ use std::{
     sync::Arc,
 };
 
-use bitcoin::{Amount, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
-use tracing::{debug, info, instrument};
+use bitcoin::{Amount, Block, BlockHash, OutPoint, Transaction as BitcoinTransaction, Txid};
+use tracing::{debug, instrument};
 
 mod parser;
 pub use parser::{get_eth_address, MessageParser};
@@ -15,12 +15,12 @@ use zksync_types::via_wallet::SystemWallets;
 use crate::{
     client::BitcoinClient,
     traits::BitcoinOps,
-    types::{
-        BitcoinClientResult, BitcoinError, BitcoinIndexerResult, BridgeWithdrawal,
-        FullInscriptionMessage, L1ToL2Message, SystemTransactions, TransactionWithMetadata,
-    },
+    types::{BitcoinClientResult, BitcoinError, BitcoinIndexerResult, FullInscriptionMessage},
 };
 
+mod scan;
+mod wallets;
+pub use scan::ScannedBlocks;
 pub mod withdrawal;
 
 /// Controls withdrawal provenance work independently of deposit and system-message ingestion.
@@ -42,8 +42,8 @@ type WithdrawalParents<'a> = HashMap<Txid, Cow<'a, BitcoinTransaction>>;
 /// Every role's authoritative Bitcoin node needs `txindex=1` to fetch historical parents.
 /// A failed funding lookup aborts the block range before the reader advances its checkpoint.
 #[derive(Debug, Clone)]
-pub struct BitcoinInscriptionIndexer {
-    client: Arc<dyn BitcoinOps>,
+pub struct BitcoinInscriptionIndexer<C = BitcoinClient> {
+    client: Arc<C>,
     wallets: Arc<SystemWallets>,
     parser: MessageParser,
     withdrawal_mode: WithdrawalScanMode,
@@ -56,34 +56,18 @@ impl BitcoinInscriptionIndexer {
     )]
     pub fn new(client: Arc<BitcoinClient>, wallets: Arc<SystemWallets>) -> Self {
         Self {
-            client: client.clone(),
             parser: MessageParser::new(client.get_network()),
+            client,
             wallets,
             withdrawal_mode: WithdrawalScanMode::default(),
         }
     }
+}
 
+impl<C: BitcoinOps> BitcoinInscriptionIndexer<C> {
     pub fn with_withdrawal_mode(mut self, mode: WithdrawalScanMode) -> Self {
         self.withdrawal_mode = mode;
         self
-    }
-
-    #[instrument(skip(self), target = "bitcoin_indexer")]
-    pub async fn process_blocks(
-        &mut self,
-        starting_block: u32,
-        ending_block: u32,
-    ) -> BitcoinIndexerResult<Vec<FullInscriptionMessage>> {
-        info!(
-            "Processing blocks from {} to {}",
-            starting_block, ending_block
-        );
-        let mut res = Vec::with_capacity((ending_block - starting_block + 1) as usize);
-        for block in starting_block..=ending_block {
-            res.extend(self.process_block(block).await?);
-        }
-        debug!("Processed {} blocks", ending_block - starting_block + 1);
-        Ok(res)
     }
 
     /// A retry must restore every role from its checkpoint, even if a later scan changed one.
@@ -92,200 +76,107 @@ impl BitcoinInscriptionIndexer {
         self.wallets = Arc::new(wallets);
     }
 
-    pub fn bridge_script_pubkey(&self) -> bitcoin::ScriptBuf {
-        self.wallets.bridge.script_pubkey()
-    }
-
-    #[instrument(skip(self), target = "bitcoin_indexer")]
-    pub async fn process_block(
+    async fn parse_block(
         &mut self,
         block_height: u32,
-    ) -> BitcoinIndexerResult<Vec<FullInscriptionMessage>> {
-        debug!("Processing block at height {}", block_height);
-
-        let block = self.client.fetch_block(block_height as u128).await?;
+        block: &Block,
+        messages: &mut Vec<FullInscriptionMessage>,
+    ) -> BitcoinIndexerResult<()> {
         let block_hash = block.block_hash();
-        // TODO: check block header is belong to a valid chain of blocks (reorg detection and management)
-        // TODO: deal with malicious sequencer, verifiers from being able to make trouble by sending invalid messages / valid messages with invalid data
+        let start = messages.len();
 
-        let mut valid_messages = Vec::new();
-
-        let mut system_txs = self.extract_important_transactions(&block.txdata);
-
-        // Parse protocol upgrade messages (Upgrade system contracts, bridge addresses, sequencer address)
-        for tx in &system_txs.governance_txs {
-            let messages = self.parser.parse_protocol_upgrade_transactions(tx, block_height);
-            if !messages.is_empty() && self.spends_from_governance(&tx.tx).await? {
-                valid_messages.extend(messages);
-            }
-        }
-
-        if !system_txs.system_txs.is_empty() {
-            let parsed_messages: Vec<_> = system_txs
-                .system_txs
-                .iter()
-                .flat_map(|tx| {
-                    self.parser
-                        .parse_system_transaction(&tx.tx, block_height, Some(&self.wallets))
-                })
-                .collect();
-
-            let messages: Vec<_> = parsed_messages
-                .into_iter()
-                .filter(|message| self.is_valid_system_message(message))
-                .map(|mut message| {
-                    match &mut message {
-                        FullInscriptionMessage::ProofDAReference(proof) => {
-                            proof.common.block_hash = Some(block_hash);
-                        }
-                        FullInscriptionMessage::ValidatorAttestation(vote) => {
-                            vote.common.block_hash = Some(block_hash);
-                        }
-                        _ => {}
-                    }
-                    message
-                })
-                .collect();
-
-            valid_messages.extend(messages);
-        }
-
-        if !system_txs.bridge_txs.is_empty() {
-            let mut parents = WithdrawalParents::new();
-            if self.withdrawal_mode != WithdrawalScanMode::Ignore {
-                parents.extend(
-                    block
-                        .txdata
-                        .iter()
-                        .map(|tx| (tx.compute_txid(), Cow::Borrowed(tx))),
-                );
-            }
-            for tx in &mut system_txs.bridge_txs {
-                let parsed = self
-                    .parser
-                    .parse_bridge_transaction(tx, block_height, &self.wallets);
-                if self.withdrawal_mode == WithdrawalScanMode::Required
-                    && MessageParser::is_withdrawal_candidate(&tx.tx)
-                    && !parsed.iter().any(|message| {
-                        matches!(message, FullInscriptionMessage::BridgeWithdrawal(_))
-                    })
-                {
-                    let prevouts = self.verified_withdrawal_prevouts(&tx.tx, &mut parents).await?;
-                    if self.has_bridge_input(&prevouts) {
-                        return Err(BitcoinError::InvalidTransaction(format!(
-                            "Bridge withdrawal {} in block {block_height} has incomplete metadata; scan halted",
-                            tx.tx.compute_txid(),
-                        ))
-                        .into());
-                    }
-                }
-                for mut message in parsed {
-                    let valid = self.is_valid_bridge_message(&mut message, &mut parents).await?;
-                    if valid {
-                        if let FullInscriptionMessage::BridgeWithdrawal(withdrawal) = &mut message {
-                            withdrawal.input.block_hash = Some(block_hash);
-                        }
-                        valid_messages.push(message);
-                    }
+        // Keep governance, system and payment messages in their original group order.
+        let governance = self.wallets.governance.script_pubkey();
+        for tx in &block.txdata {
+            if tx.output.iter().any(|out| out.script_pubkey == governance) {
+                let updates = self.parser.parse_protocol_upgrade_transactions(tx, block_height);
+                if !updates.is_empty() && self.spends_from_governance(tx).await? {
+                    messages.extend(updates);
                 }
             }
         }
 
-        debug!(
-            "Processed {} valid messages in block {}",
-            valid_messages.len(),
-            block_height
-        );
-        Ok(valid_messages)
+        for tx in &block.txdata {
+            if !tx.input.iter().any(|input| input.witness.len() >= parser::MIN_WITNESS_LENGTH) {
+                continue;
+            }
+            if !tx.input.iter().any(|input| {
+                self.parser.parse_p2wpkh(&input.witness).is_some_and(|sender| {
+                    sender == self.wallets.sequencer || self.wallets.verifiers.contains(&sender)
+                })
+            }) {
+                continue;
+            }
+            for mut message in
+                self.parser.parse_system_transaction(tx, block_height, Some(&self.wallets))
+            {
+                if !self.is_valid_system_message(&message) {
+                    continue;
+                }
+                match &mut message {
+                    FullInscriptionMessage::ProofDAReference(proof) => {
+                        proof.common.block_hash = Some(block_hash)
+                    }
+                    FullInscriptionMessage::ValidatorAttestation(vote) => {
+                        vote.common.block_hash = Some(block_hash)
+                    }
+                    _ => {}
+                }
+                messages.push(message);
+            }
+        }
+
+        self.collect_payments(block_height, block_hash, &block.txdata, messages).await?;
+        debug!("Processed {} valid messages in block {}", messages.len() - start, block_height);
+        Ok(())
     }
 
-    fn extract_important_transactions(
+    async fn collect_payments(
         &self,
+        height: u32,
+        block_hash: BlockHash,
         transactions: &[BitcoinTransaction],
-    ) -> SystemTransactions {
-        // We only care about the transactions that sequencer, verifiers are sending and the bridge is receiving
-        let system_txs: Vec<TransactionWithMetadata> = transactions
-            .iter()
-            .enumerate()
-            .filter_map(|(tx_index, tx)| {
-                let is_valid = tx.input.iter().any(|input| {
-                    if let Some(btc_address) = self.parser.parse_p2wpkh(&input.witness) {
-                        btc_address == self.wallets.sequencer
-                            || self.wallets.verifiers.contains(&btc_address)
-                    } else {
-                        false
+        messages: &mut Vec<FullInscriptionMessage>,
+    ) -> BitcoinIndexerResult<()> {
+        let bridge = self.wallets.bridge.script_pubkey();
+        let mut parents = WithdrawalParents::new();
+        for (index, tx) in transactions.iter().enumerate() {
+            if self.withdrawal_mode == WithdrawalScanMode::Required
+                && MessageParser::is_withdrawal_candidate(tx)
+            {
+                if parents.is_empty() {
+                    parents
+                        .extend(transactions.iter().map(|p| (p.compute_txid(), Cow::Borrowed(p))));
+                }
+                let prevouts = self.verified_withdrawal_prevouts(tx, &mut parents).await?;
+                if prevouts.iter().any(|(_, out)| out.script_pubkey == bridge) {
+                    let Some(FullInscriptionMessage::BridgeWithdrawal(mut withdrawal)) =
+                        self.parser.parse_op_return_withdrawal(tx, height, &self.wallets)
+                    else {
+                        return Err(BitcoinError::InvalidTransaction(format!(
+                            "Bridge withdrawal {} in block {height} has incomplete metadata; scan halted",
+                            tx.compute_txid(),
+                        )).into());
+                    };
+                    withdrawal.input.prevouts = prevouts;
+                    withdrawal.input.block_hash = Some(block_hash);
+                    withdrawal.input.bridge_script_pubkey = Some(bridge.clone());
+                    messages.push(FullInscriptionMessage::BridgeWithdrawal(withdrawal));
+                }
+            }
+
+            let Some(vout) = tx.output.iter().position(|out| out.script_pubkey == bridge) else {
+                continue;
+            };
+            for message in self.parser.deposits(tx, index, vout, height, &self.wallets) {
+                if let FullInscriptionMessage::L1ToL2Message(deposit) = &message {
+                    if Self::pays_bridge_amount(&tx.output, &bridge, deposit.amount) {
+                        messages.push(message);
                     }
-                });
-
-                if is_valid {
-                    Some(TransactionWithMetadata::new(tx.clone(), tx_index))
-                } else {
-                    None
                 }
-            })
-            .collect();
-
-        let bridge_txs: Vec<TransactionWithMetadata> = transactions
-            .iter()
-            .enumerate()
-            .filter_map(|(tx_index, tx)| {
-                let is_bridge_output = tx
-                    .output
-                    .iter()
-                    .any(|output| output.script_pubkey == self.wallets.bridge.script_pubkey());
-
-                let is_withdrawal = self.withdrawal_mode != WithdrawalScanMode::Ignore
-                    && MessageParser::is_withdrawal_candidate(tx);
-                if is_bridge_output || is_withdrawal {
-                    Some(TransactionWithMetadata::new(tx.clone(), tx_index))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let governance_txs: Vec<TransactionWithMetadata> = transactions
-            .iter()
-            .enumerate()
-            .filter_map(|(tx_index, tx)| {
-                let is_bridge_output = tx
-                    .output
-                    .iter()
-                    .any(|output| output.script_pubkey == self.wallets.governance.script_pubkey());
-
-                if is_bridge_output {
-                    Some(TransactionWithMetadata::new(tx.clone(), tx_index))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        SystemTransactions {
-            system_txs,
-            bridge_txs,
-            governance_txs,
+            }
         }
-    }
-
-    #[instrument(skip(self), target = "bitcoin_indexer")]
-    pub async fn are_blocks_connected(
-        &self,
-        parent_hash: &BlockHash,
-        child_hash: &BlockHash,
-    ) -> BitcoinIndexerResult<bool> {
-        debug!(
-            "Checking if blocks are connected: parent {}, child {}",
-            parent_hash, child_hash
-        );
-        let child_block = self.client.fetch_block_by_hash(child_hash).await?;
-        let are_connected = child_block.header.prev_blockhash == *parent_hash;
-        debug!("Blocks connected: {}", are_connected);
-        Ok(are_connected)
-    }
-
-    pub async fn fetch_block_height(&self) -> BitcoinIndexerResult<u64> {
-        self.client.fetch_block_height().await.map_err(|e| e.into())
+        Ok(())
     }
 
     pub fn get_state(&self) -> Arc<SystemWallets> {
@@ -296,15 +187,20 @@ impl BitcoinInscriptionIndexer {
         &mut self,
         msg: &FullInscriptionMessage,
     ) -> Option<L1BatchNumber> {
-        match msg {
-            FullInscriptionMessage::ProofDAReference(proof_msg) => self
-                .get_l1_batch_number_from_proof_tx_id(&proof_msg.input.l1_batch_reveal_txid)
-                .await
-                .ok(),
-            FullInscriptionMessage::ValidatorAttestation(va_msg) => self
-                .get_l1_batch_number_from_validation_tx_id(&va_msg.input.reference_txid)
-                .await
-                .ok(),
+        let batch_txid = match msg {
+            FullInscriptionMessage::ProofDAReference(proof) => proof.input.l1_batch_reveal_txid,
+            FullInscriptionMessage::ValidatorAttestation(vote) => {
+                let proof = self.parse_transaction(&vote.input.reference_txid).await.ok()?;
+                let FullInscriptionMessage::ProofDAReference(proof) = proof.first()? else {
+                    return None;
+                };
+                proof.input.l1_batch_reveal_txid
+            }
+            _ => return None,
+        };
+        let batch = self.parse_transaction(&batch_txid).await.ok()?;
+        match batch.first()? {
+            FullInscriptionMessage::L1BatchDAReference(batch) => Some(batch.input.l1_batch_index),
             _ => None,
         }
     }
@@ -324,7 +220,7 @@ impl BitcoinInscriptionIndexer {
     }
 }
 
-impl BitcoinInscriptionIndexer {
+impl<C: BitcoinOps> BitcoinInscriptionIndexer<C> {
     #[instrument(skip(self, message), target = "bitcoin_indexer")]
     fn is_valid_system_message(&self, message: &FullInscriptionMessage) -> bool {
         match message {
@@ -348,23 +244,6 @@ impl BitcoinInscriptionIndexer {
                 true
             }
             _ => false,
-        }
-    }
-
-    async fn is_valid_bridge_message(
-        &self,
-        message: &mut FullInscriptionMessage,
-        parents: &mut WithdrawalParents<'_>,
-    ) -> BitcoinClientResult<bool> {
-        match message {
-            FullInscriptionMessage::L1ToL2Message(m) => Ok(self.is_valid_l1_to_l2_transfer(m)),
-            FullInscriptionMessage::BridgeWithdrawal(m) => {
-                if self.withdrawal_mode == WithdrawalScanMode::Ignore {
-                    return Ok(false);
-                }
-                self.is_valid_bridge_withdrawal(m, parents).await
-            }
-            _ => Ok(false),
         }
     }
 
@@ -399,52 +278,15 @@ impl BitcoinInscriptionIndexer {
         Ok(parent)
     }
 
-    #[instrument(skip(self, message), target = "bitcoin_indexer")]
-    fn is_valid_l1_to_l2_transfer(&self, message: &L1ToL2Message) -> bool {
-        let is_valid_receiver = message
-            .tx_outputs
-            .iter()
-            .any(|output| output.script_pubkey == self.wallets.bridge.script_pubkey());
-        debug!("L1ToL2Message transfer validity: {}", is_valid_receiver);
-
-        let total_bridge_amount = message
-            .tx_outputs
-            .iter()
-            .filter(|output| output.script_pubkey == self.wallets.bridge.script_pubkey())
+    fn pays_bridge_amount(
+        outputs: &[bitcoin::TxOut],
+        bridge: &bitcoin::Script,
+        amount: Amount,
+    ) -> bool {
+        outputs.iter()
+            .filter(|output| output.script_pubkey.as_script() == bridge)
             .map(|output| output.value)
-            .sum::<Amount>();
-
-        let is_valid_amount = message.amount == total_bridge_amount;
-        debug!(
-            "Amount validation: message amount = {}, total bridge outputs = {}",
-            message.amount, total_bridge_amount
-        );
-
-        is_valid_receiver && is_valid_amount
-    }
-
-    #[instrument(skip(self, message, parents), target = "bitcoin_indexer")]
-    async fn is_valid_bridge_withdrawal(
-        &self,
-        message: &mut BridgeWithdrawal,
-        parents: &mut WithdrawalParents<'_>,
-    ) -> BitcoinClientResult<bool> {
-        let prevouts = self
-            .verified_withdrawal_prevouts(&message.input.transaction, parents)
-            .await?;
-        if !self.has_bridge_input(&prevouts) {
-            return Ok(false);
-        }
-        message.input.prevouts = prevouts;
-        message.input.bridge_script_pubkey = Some(self.wallets.bridge.script_pubkey());
-        Ok(true)
-    }
-
-    fn has_bridge_input(&self, prevouts: &[(OutPoint, bitcoin::TxOut)]) -> bool {
-        let script = self.wallets.bridge.script_pubkey();
-        prevouts
-            .iter()
-            .any(|(_, output)| output.script_pubkey == script)
+            .reduce(|total, value| total + value) == Some(amount)
     }
 
     async fn verified_withdrawal_prevouts(
@@ -471,87 +313,25 @@ impl BitcoinInscriptionIndexer {
         }
         Ok(prevouts)
     }
-
-    async fn get_l1_batch_number_from_proof_tx_id(
-        &mut self,
-        txid: &Txid,
-    ) -> anyhow::Result<L1BatchNumber> {
-        let a = self.client.get_transaction(txid).await?;
-        let b = self
-            .parser
-            .parse_system_transaction(&a, 0, Some(&self.wallets));
-        let msg = b
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No message found"))?;
-
-        match msg {
-            FullInscriptionMessage::L1BatchDAReference(da_msg) => Ok(da_msg.input.l1_batch_index),
-            _ => Err(anyhow::anyhow!("Invalid message type")),
-        }
-    }
-
-    async fn get_l1_batch_number_from_validation_tx_id(
-        &mut self,
-        txid: &Txid,
-    ) -> anyhow::Result<L1BatchNumber> {
-        let a = self.client.get_transaction(txid).await?;
-        let b = self
-            .parser
-            .parse_system_transaction(&a, 0, Some(&self.wallets));
-        let msg = b
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No message found"))?;
-
-        match msg {
-            FullInscriptionMessage::ProofDAReference(da_msg) => Ok(self
-                .get_l1_batch_number_from_proof_tx_id(&da_msg.input.l1_batch_reveal_txid)
-                .await?),
-            _ => Err(anyhow::anyhow!("Invalid message type")),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
-    use async_trait::async_trait;
+    use crate::traits::MockBitcoinOps;
     use bitcoin::{
         absolute, block::Header, hashes::Hash, transaction, Address, Amount, Block, Network,
         OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut,
     };
-    use bitcoincore_rpc::json::GetBlockStatsResult;
-    use mockall::{mock, predicate::*};
+    use mockall::predicate::*;
     use zksync_types::{
         protocol_version::{ProtocolSemanticVersion, VersionPatch},
         ProtocolVersionId, H256,
     };
 
     use super::*;
-    use crate::types::{self, BitcoinClientResult, CommonFields, Vote};
-
-    mock! {
-        BitcoinOps {}
-        #[async_trait]
-        impl BitcoinOps for BitcoinOps {
-            async fn get_transaction(&self, txid: &Txid) -> BitcoinClientResult<Transaction>;
-            async fn fetch_block(&self, block_height: u128) -> BitcoinClientResult<Block>;
-            async fn fetch_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinClientResult<Block>;
-            async fn get_balance(&self, address: &Address) -> BitcoinClientResult<u128>;
-            async fn broadcast_signed_transaction(&self, signed_transaction: &str) -> BitcoinClientResult<Txid>;
-            async fn fetch_utxos(&self, address: &Address) -> BitcoinClientResult<Vec<(OutPoint, TxOut)>>;
-            async fn check_tx_confirmation(&self, txid: &Txid, conf_num: u32) -> BitcoinClientResult<bool>;
-            async fn fetch_block_height(&self) -> BitcoinClientResult<u64>;
-            async fn get_fee_rate(&self, conf_target: u16) -> BitcoinClientResult<u64>;
-            fn get_network(&self) -> Network;
-            async fn get_block_stats(&self, height: u64) -> BitcoinClientResult<GetBlockStatsResult>;
-            async fn get_fee_history(
-                &self,
-                from_block_height: usize,
-                to_block_height: usize,
-            ) -> BitcoinClientResult<Vec<u64>>;
-        }
-    }
+    use crate::types::{self, CommonFields, Vote};
 
     fn get_test_addr() -> Address {
         Address::from_str("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
@@ -573,7 +353,9 @@ mod tests {
         }
     }
 
-    fn get_indexer_with_mock(mock_client: MockBitcoinOps) -> BitcoinInscriptionIndexer {
+    fn get_indexer_with_mock(
+        mock_client: MockBitcoinOps,
+    ) -> BitcoinInscriptionIndexer<MockBitcoinOps> {
         let wallets = Arc::new(SystemWallets {
             bridge: get_test_addr(),
             sequencer: get_test_addr(),
@@ -586,6 +368,17 @@ mod tests {
             parser: MessageParser::new(Network::Testnet),
             wallets,
             withdrawal_mode: WithdrawalScanMode::default(),
+        }
+    }
+
+    impl BitcoinInscriptionIndexer<MockBitcoinOps> {
+        async fn process_block(
+            &mut self,
+            block: &Block,
+        ) -> BitcoinIndexerResult<Vec<FullInscriptionMessage>> {
+            let mut messages = Vec::new();
+            self.parse_block(42, block, &mut messages).await?;
+            Ok(messages)
         }
     }
 
@@ -648,10 +441,9 @@ mod tests {
     }
 
     /// Fails the first lookup of this parent, then serves it on retry.
-    fn flaky_parent_client(block: Block, parent: Transaction) -> MockBitcoinOps {
+    fn flaky_parent_client(parent: Transaction) -> MockBitcoinOps {
         let txid = parent.compute_txid();
         let mut client = MockBitcoinOps::new();
-        client.expect_fetch_block().returning(move |_| Ok(block.clone()));
         client.expect_get_transaction().with(eq(txid)).times(1).returning(parent_unavailable);
         client.expect_get_transaction().with(eq(txid)).times(1).return_once(move |_| Ok(parent));
         client
@@ -722,18 +514,12 @@ mod tests {
             assert_eq!(common(message).block_hash, None);
         }
         for mode in [WithdrawalScanMode::Ignore, WithdrawalScanMode::Required] {
-            let mut client = MockBitcoinOps::new();
-            let scanned_block = block.clone();
-            client
-                .expect_fetch_block()
-                .with(eq(42u128))
-                .times(2)
-                .returning(move |_| Ok(scanned_block.clone()));
-            let mut indexer = get_indexer_with_mock(client).with_withdrawal_mode(mode);
+            let mut indexer =
+                get_indexer_with_mock(MockBitcoinOps::new()).with_withdrawal_mode(mode);
             let wallets = Arc::make_mut(&mut indexer.wallets);
             wallets.sequencer = sender.clone();
             wallets.verifiers = vec![sender.clone()];
-            let messages = indexer.process_block(42).await.unwrap();
+            let messages = indexer.process_block(&block).await.unwrap();
             assert_eq!(messages.len(), 2);
             for message in messages {
                 let source = common(message);
@@ -743,7 +529,7 @@ mod tests {
                 );
             }
             Arc::make_mut(&mut indexer.wallets).verifiers.clear();
-            let messages = indexer.process_block(42).await.unwrap();
+            let messages = indexer.process_block(&block).await.unwrap();
             assert!(matches!(
                 messages.as_slice(),
                 [FullInscriptionMessage::ProofDAReference(_)]
@@ -802,13 +588,10 @@ mod tests {
                 );
                 let block = test_block(vec![candidate, deposit]);
                 let mut client = MockBitcoinOps::new();
-                client
-                    .expect_fetch_block()
-                    .returning(move |_| Ok(block.clone()));
                 client.expect_get_transaction().times(lookups).returning(parent_unavailable);
                 let mut indexer = get_indexer_with_mock(client).with_withdrawal_mode(mode);
                 Arc::make_mut(&mut indexer.wallets).bridge = bridge.clone();
-                let result = indexer.process_blocks(42, 42).await;
+                let result = indexer.process_block(&block).await;
                 if lookups == 1 {
                     assert!(is_rpc_error(&result));
                 } else {
@@ -861,10 +644,9 @@ mod tests {
         );
         let block = test_block(vec![parent.clone(), payment.clone()]);
         let mut client = MockBitcoinOps::new();
-        client.expect_fetch_block().returning(move |_| Ok(block.clone()));
         client.expect_get_transaction().times(0);
         let mut indexer = get_indexer_with_mock(client);
-        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        let messages = indexer.process_block(&block).await.unwrap();
         let [FullInscriptionMessage::BridgeWithdrawal(observation)] = messages.as_slice() else {
             panic!("expected complete mixed-input observation, got {messages:?}");
         };
@@ -899,20 +681,20 @@ mod tests {
         let payments = [withdrawal_payment(&first, tags[0]), withdrawal_payment(&second, tags[1])];
         let block = test_block(payments.to_vec());
         let block_hash = block.block_hash();
-        let mut client = flaky_parent_client(block, second.clone());
+        let mut client = flaky_parent_client(second.clone());
         client
             .expect_get_transaction()
             .with(eq(first.compute_txid()))
             .times(2)
             .return_const(Ok(first.clone()));
         let mut indexer = get_indexer_with_mock(client);
-        let result = indexer.process_blocks(42, 42).await;
+        let result = indexer.process_block(&block).await;
         assert!(is_rpc_error(&result));
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&payments[1].input[0].previous_output.to_string()), "{error}");
         assert!(error.contains("parent unavailable"), "{error}");
 
-        let messages = indexer.process_blocks(42, 42).await.unwrap();
+        let messages = indexer.process_block(&block).await.unwrap();
         assert_eq!(messages.len(), payments.len());
         for (i, parent) in [first, second].iter().enumerate() {
             let FullInscriptionMessage::BridgeWithdrawal(observation) = &messages[i] else {
@@ -966,10 +748,10 @@ mod tests {
             let outpoint = OutPoint::new(txid, vout);
             let update = sequencer_update(outpoint);
             let mut client = MockBitcoinOps::new();
-            client.expect_fetch_block().return_once(move |_| Ok(test_block(vec![update])));
+            let block = test_block(vec![update]);
             client.expect_get_transaction().with(eq(txid)).return_once(move |_| Ok(reply));
             let mut indexer = get_indexer_with_mock(client);
-            let error = indexer.process_block(42).await.unwrap_err();
+            let error = indexer.process_block(&block).await.unwrap_err();
             assert!(error.to_string().contains(&outpoint.to_string()), "{error}");
         }
     }
@@ -988,15 +770,15 @@ mod tests {
             outsider,
             sequencer_update(governance_input),
         ]);
-        let mut client = flaky_parent_client(block, parent);
+        let mut client = flaky_parent_client(parent);
         client
             .expect_get_transaction()
             .with(eq(funding_txid))
             .times(2)
             .returning(move |_| Ok(funding.clone()));
         let mut indexer = get_indexer_with_mock(client);
-        assert!(is_rpc_error(&indexer.process_block(42).await));
-        let messages = indexer.process_block(42).await.unwrap();
+        assert!(is_rpc_error(&indexer.process_block(&block).await));
+        let messages = indexer.process_block(&block).await.unwrap();
         let [FullInscriptionMessage::UpdateSequencer(update)] = messages.as_slice() else {
             panic!("expected one governance message, got {messages:?}");
         };
@@ -1025,52 +807,21 @@ mod tests {
             .times(2)
             .returning(move |_| Ok(parent.clone()));
         let indexer = get_indexer_with_mock(client);
-        let mut message = indexer
-            .parser
-            .parse_op_return_withdrawal(&tx, 42, &indexer.wallets)
-            .unwrap();
-        assert!(!indexer
-            .is_valid_bridge_message(&mut message, &mut WithdrawalParents::new())
-            .await
-            .unwrap());
+        let hash = BlockHash::all_zeros();
+        let mut messages = Vec::new();
+        indexer.collect_payments(42, hash, std::slice::from_ref(&tx), &mut messages).await.unwrap();
+        assert!(messages.is_empty());
         tx.input.push(spend(OutPoint::new(tx.input[0].previous_output.txid, 1)));
-        let mut mixed = indexer
-            .parser
-            .parse_op_return_withdrawal(&tx, 42, &indexer.wallets)
-            .unwrap();
-        assert!(indexer
-            .is_valid_bridge_message(&mut mixed, &mut WithdrawalParents::new())
-            .await
-            .unwrap());
-        let FullInscriptionMessage::BridgeWithdrawal(mixed) = mixed else {
-            unreachable!()
+        indexer.collect_payments(42, hash, &[tx], &mut messages).await.unwrap();
+        let [FullInscriptionMessage::BridgeWithdrawal(mixed)] = messages.as_slice() else {
+            panic!("expected one withdrawal with a bridge input");
         };
+        assert_eq!(mixed.input.block_hash, Some(hash));
         assert_eq!(mixed.input.prevouts.len(), 2);
         assert_eq!(
             mixed.input.bridge_script_pubkey,
             Some(get_test_addr().script_pubkey())
         );
-    }
-
-    #[tokio::test]
-    async fn test_are_blocks_connected() {
-        let parent_hash = BlockHash::all_zeros();
-        let child_hash = BlockHash::all_zeros();
-        let mock_block = test_block(vec![]);
-
-        let mut mock_client = MockBitcoinOps::new();
-        mock_client
-            .expect_fetch_block_by_hash()
-            .with(eq(child_hash))
-            .returning(move |_| Ok(mock_block.clone()));
-
-        let indexer = get_indexer_with_mock(mock_client);
-
-        let result = indexer
-            .are_blocks_connected(&parent_hash, &child_hash)
-            .await;
-        assert!(result.is_ok());
-        assert!(result.unwrap());
     }
 
     #[tokio::test]
@@ -1097,13 +848,10 @@ mod tests {
             let block = test_block(vec![payment]);
             let mut client = MockBitcoinOps::new();
             client
-                .expect_fetch_block()
-                .returning(move |_| Ok(block.clone()));
-            client
                 .expect_get_transaction()
                 .returning(move |_| Ok(parent.clone()));
             let mut indexer = get_indexer_with_mock(client);
-            let result = indexer.process_blocks(42, 42).await;
+            let result = indexer.process_block(&block).await;
             if bridge_spend {
                 assert!(result.is_err());
             } else {
@@ -1113,7 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_process_blocks() {
+    async fn valid_deposit_keeps_its_position_among_malformed_transactions() {
         let start_block = 1;
         let end_block = 3;
 
@@ -1163,18 +911,14 @@ mod tests {
             .expect_get_transaction()
             .returning(move |_| Ok(unrelated_parent.clone()));
         mock_client
-            .expect_fetch_block()
-            .returning(move |_| Ok(mock_block.clone()))
-            .times(3);
-        mock_client
             .expect_get_network()
             .returning(|| Network::Testnet);
 
         let mut indexer = get_indexer_with_mock(mock_client);
-        let messages = indexer
-            .process_blocks(start_block, end_block)
-            .await
-            .unwrap();
+        let mut messages = Vec::new();
+        for height in start_block..=end_block {
+            indexer.parse_block(height, &mock_block, &mut messages).await.unwrap();
+        }
         assert_eq!(messages.len(), 3);
         for (message, block_height) in messages.iter().zip([1, 2, 3]) {
             let FullInscriptionMessage::L1ToL2Message(deposit) = message else {
@@ -1225,24 +969,6 @@ mod tests {
         // We didn't vote for the sequencer yet, so this message is invalid
         assert!(indexer.is_valid_system_message(&l1_batch_da_reference));
 
-        let mut l1_to_l2_message = FullInscriptionMessage::L1ToL2Message(L1ToL2Message {
-            common: get_test_common_fields(),
-            amount: Amount::from_sat(1000),
-            input: types::L1ToL2MessageInput {
-                receiver_l2_address: zksync_types::Address::zero(),
-                l2_contract_address: zksync_types::Address::zero(),
-                call_data: vec![],
-            },
-            tx_outputs: vec![TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: indexer.wallets.bridge.script_pubkey(),
-            }],
-        });
-        assert!(indexer
-            .is_valid_bridge_message(&mut l1_to_l2_message, &mut WithdrawalParents::new())
-            .await
-            .unwrap());
-
         let system_bootstrapping =
             FullInscriptionMessage::SystemBootstrapping(types::SystemBootstrapping {
                 common: get_test_common_fields(),
@@ -1270,38 +996,15 @@ mod tests {
         assert!(indexer.is_valid_system_message(&system_bootstrapping));
     }
 
-    #[tokio::test]
-    async fn test_is_valid_l1_to_l2_transfer() {
-        let indexer = get_indexer_with_mock(MockBitcoinOps::new());
-
-        let valid_message = L1ToL2Message {
-            common: get_test_common_fields(),
-            amount: Amount::from_sat(1000),
-            input: types::L1ToL2MessageInput {
-                receiver_l2_address: zksync_types::Address::zero(),
-                l2_contract_address: zksync_types::Address::zero(),
-                call_data: vec![],
-            },
-            tx_outputs: vec![TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: indexer.wallets.bridge.script_pubkey(),
-            }],
-        };
-        assert!(indexer.is_valid_l1_to_l2_transfer(&valid_message));
-
-        let invalid_message = L1ToL2Message {
-            common: get_test_common_fields(),
-            amount: Amount::from_sat(1000),
-            input: types::L1ToL2MessageInput {
-                receiver_l2_address: zksync_types::Address::zero(),
-                l2_contract_address: zksync_types::Address::zero(),
-                call_data: vec![],
-            },
-            tx_outputs: vec![TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-        assert!(!indexer.is_valid_l1_to_l2_transfer(&invalid_message));
+    #[test]
+    fn deposit_amount_must_match_all_bridge_outputs() {
+        let bridge = get_test_addr().script_pubkey();
+        let value = Amount::from_sat(1000);
+        let payment = TxOut { value, script_pubkey: bridge.clone() };
+        let other = TxOut { value, script_pubkey: ScriptBuf::new() };
+        let pays = BitcoinInscriptionIndexer::<MockBitcoinOps>::pays_bridge_amount;
+        assert!(pays(&[payment.clone(), other.clone()], &bridge, value));
+        assert!(!pays(&[payment.clone(), payment], &bridge, value));
+        assert!(!pays(&[other], &bridge, Amount::ZERO));
     }
 }

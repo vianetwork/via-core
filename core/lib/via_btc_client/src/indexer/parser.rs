@@ -5,7 +5,7 @@ use bitcoin::{
     hashes::Hash,
     script::{Instruction, PushBytesBuf},
     taproot::{ControlBlock, Signature as TaprootSignature},
-    Address, Amount, CompressedPublicKey, Network, ScriptBuf, Transaction, TxOut, Txid, Witness,
+    Address, Amount, CompressedPublicKey, Network, Transaction, Txid, Witness,
 };
 use tracing::{debug, instrument, warn};
 use zksync_basic_types::{parse_h160, H256};
@@ -21,10 +21,9 @@ use crate::{
         L1BatchDAReference, L1BatchDAReferenceInput, L1ToL2Message, L1ToL2MessageInput,
         ProofDAReference, ProofDAReferenceInput, SystemBootstrapping, SystemBootstrappingInput,
         SystemContractUpgrade, SystemContractUpgradeInput, SystemContractUpgradeProposal,
-        SystemContractUpgradeProposalInput, TransactionWithMetadata, UpdateBridge,
-        UpdateBridgeInput, UpdateBridgeProposal, UpdateBridgeProposalInput, UpdateGovernance,
-        UpdateGovernanceInput, UpdateSequencer, UpdateSequencerInput, ValidatorAttestation,
-        ValidatorAttestationInput, Vote,
+        SystemContractUpgradeProposalInput, UpdateBridge, UpdateBridgeInput, UpdateBridgeProposal,
+        UpdateBridgeProposalInput, UpdateGovernance, UpdateGovernanceInput, UpdateSequencer,
+        UpdateSequencerInput, ValidatorAttestation, ValidatorAttestationInput, Vote,
     },
 };
 
@@ -35,7 +34,7 @@ const OP_RETURN_UPDATE_BRIDGE_PREFIX: &[u8] = b"VIA_PROTOCOL:BRI";
 const OP_RETURN_UPDATE_GOVERNANCE_PREFIX: &[u8] = b"VIA_PROTOCOL:GOV";
 
 // Using constants to define the minimum number of instructions can help to make parsing more quick
-const MIN_WITNESS_LENGTH: usize = 3;
+pub(super) const MIN_WITNESS_LENGTH: usize = 3;
 const MIN_SYSTEM_BOOTSTRAPPING_INSTRUCTIONS: usize = 11;
 const MIN_VALIDATOR_ATTESTATION_INSTRUCTIONS: usize = 4;
 const MIN_L1_BATCH_DA_REFERENCE_INSTRUCTIONS: usize = 7;
@@ -47,6 +46,12 @@ const MIN_UPDATE_BRIDGE_PROPOSAL: usize = 5;
 #[derive(Debug, Clone)]
 pub struct MessageParser {
     network: Network,
+}
+
+struct DepositOutput<'a> {
+    tx: &'a Transaction,
+    tx_index: usize,
+    vout: usize,
 }
 
 impl MessageParser {
@@ -61,102 +66,58 @@ impl MessageParser {
         block_height: u32,
         wallets: Option<&SystemWallets>,
     ) -> Vec<FullInscriptionMessage> {
-        // parsing btc address
-        let mut sender_addresses: Option<Address> = None;
-        for input in tx.input.iter() {
-            let witness = &input.witness;
-            if let Some(btc_address) = self.parse_p2wpkh(witness) {
-                sender_addresses = Some(btc_address);
-            }
-        }
-
-        match sender_addresses {
-            Some(address) => {
-                // parsing messages
-                tx.input
-                    .iter()
-                    .filter_map(|input| {
-                        self.parse_system_input(input, tx, block_height, address.clone(), wallets)
-                    })
-                    .collect()
-            }
-            None => {
-                vec![]
-            }
-        }
+        // When several inputs supply a sender, the last matching witness decides.
+        let Some(address) =
+            tx.input.iter().rev().find_map(|input| self.parse_p2wpkh(&input.witness))
+        else {
+            return Vec::new();
+        };
+        tx.input
+            .iter()
+            .filter_map(|input| {
+                self.parse_system_input(input, tx, block_height, address.clone(), wallets)
+            })
+            .collect()
     }
 
     #[instrument(skip(self, tx), target = "bitcoin_indexer::parser")]
     pub fn parse_protocol_upgrade_transactions(
-        &mut self,
-        tx: &TransactionWithMetadata,
+        &self,
+        tx: &Transaction,
         block_height: u32,
     ) -> Vec<FullInscriptionMessage> {
-        let mut messages = Vec::new();
-
-        if let Some(update_sequencer) = self.parse_op_return_update_governance(&tx.tx, block_height)
-        {
-            messages.push(update_sequencer);
-        }
-
-        if let Some(upgrade_protocol) = self.parse_op_return_protocol_upgrade(&tx.tx, block_height)
-        {
-            messages.push(upgrade_protocol);
-        }
-
-        if let Some(update_bridge) = self.parse_op_return_update_bridge(&tx.tx, block_height) {
-            messages.push(update_bridge);
-        }
-
-        if let Some(update_sequencer) = self.parse_op_return_update_sequencer(&tx.tx, block_height)
-        {
-            messages.push(update_sequencer);
-        }
-
-        messages
+        Self::governance_instruction(tx, block_height).into_iter().collect()
     }
 
     #[instrument(skip(self, tx), target = "bitcoin_indexer::parser")]
     pub fn parse_bridge_transaction(
-        &mut self,
-        tx: &mut TransactionWithMetadata,
+        &self,
+        tx: &Transaction,
         block_height: u32,
+        tx_index: usize,
         wallets: &SystemWallets,
     ) -> Vec<FullInscriptionMessage> {
         let mut messages = Vec::new();
-        if let Some(withdrawal) = self.parse_op_return_withdrawal(&tx.tx, block_height, wallets) {
-            messages.push(withdrawal);
+        messages.extend(self.parse_op_return_withdrawal(tx, block_height, wallets));
+        let bridge = wallets.bridge.script_pubkey();
+        if let Some(vout) = tx.output.iter().position(|output| output.script_pubkey == bridge) {
+            messages.extend(self.deposits(tx, tx_index, vout, block_height, wallets));
         }
-
-        let vout = match tx.tx.output.iter().enumerate().find_map(|(index, output)| {
-            if output.script_pubkey == wallets.bridge.script_pubkey() {
-                Some(index)
-            } else {
-                None
-            }
-        }) {
-            Some(index) => {
-                tx.set_output_vout(index);
-                index
-            }
-            None => return messages,
-        };
-
-        let bridge_output = &tx.tx.output[vout];
-
-        // Try to parse as inscription-based deposit first
-        if let Some(inscription_message) = self.parse_inscription_deposit(tx, block_height, wallets)
-        {
-            messages.push(inscription_message);
-        }
-
-        if let Some(op_return_message) =
-            self.parse_op_return_deposit(tx, block_height, bridge_output)
-        {
-            messages.push(op_return_message);
-        }
-
         messages
+    }
+
+    pub(super) fn deposits(
+        &self,
+        tx: &Transaction,
+        tx_index: usize,
+        vout: usize,
+        height: u32,
+        wallets: &SystemWallets,
+    ) -> impl Iterator<Item = FullInscriptionMessage> {
+        let deposit = DepositOutput { tx, tx_index, vout };
+        self.parse_inscription_deposit(&deposit, height, wallets)
+            .into_iter()
+            .chain(self.parse_op_return_deposit(&deposit, height))
     }
 
     #[instrument(skip(self, input, tx), target = "bitcoin_indexer::parser")]
@@ -180,7 +141,7 @@ impl MessageParser {
                 return None;
             }
         };
-        let script = ScriptBuf::from_bytes(witness[1].to_vec());
+        let script = bitcoin::Script::from_bytes(&witness[1]);
         let control_block = match ControlBlock::decode(&witness[2]) {
             Ok(cb) => cb,
             Err(e) => {
@@ -213,7 +174,7 @@ impl MessageParser {
         self.parse_system_message(tx, &instructions[via_index..], &common_fields, wallets)
     }
 
-    #[instrument(skip(self), target = "bitcoin_indexer::parser")]
+    #[instrument(skip_all, target = "bitcoin_indexer::parser")]
     pub fn parse_p2wpkh(&self, witness: &Witness) -> Option<Address> {
         if witness.len() == 2 {
             let public_key = bitcoin::PublicKey::from_slice(&witness[1]).ok()?;
@@ -614,7 +575,6 @@ impl MessageParser {
                 l2_contract_address,
                 call_data,
             },
-            tx_outputs: tx.output.clone(),
         }))
     }
 
@@ -730,12 +690,12 @@ impl MessageParser {
 
     fn parse_inscription_deposit(
         &self,
-        tx: &TransactionWithMetadata,
+        deposit: &DepositOutput<'_>,
         block_height: u32,
         wallets: &SystemWallets,
     ) -> Option<FullInscriptionMessage> {
         // Try to find any witness data that contains a valid inscription
-        for input in tx.tx.input.iter() {
+        for input in &deposit.tx.input {
             let witness = &input.witness;
             if witness.len() < MIN_WITNESS_LENGTH {
                 continue;
@@ -743,7 +703,7 @@ impl MessageParser {
 
             // Parse signature and control block
             let signature = TaprootSignature::from_slice(&witness[0]).ok()?;
-            let script = ScriptBuf::from_bytes(witness[1].to_vec());
+            let script = bitcoin::Script::from_bytes(&witness[1]);
             let control_block = ControlBlock::decode(&witness[2]).ok()?;
 
             let instructions: Vec<_> = script.instructions().filter_map(Result::ok).collect();
@@ -757,15 +717,15 @@ impl MessageParser {
                 encoded_public_key: PushBytesBuf::from(control_block.internal_key.serialize()),
                 block_height,
                 block_hash: None,
-                tx_id: tx.tx.compute_ntxid().into(),
+                tx_id: deposit.tx.compute_ntxid().into(),
                 p2wpkh_address,
-                tx_index: Some(tx.tx_index),
-                output_vout: tx.output_vout,
+                tx_index: Some(deposit.tx_index),
+                output_vout: Some(deposit.vout),
             };
 
             // Parse L1ToL2Message from instructions
             return self.parse_l1_to_l2_message(
-                &tx.tx,
+                deposit.tx,
                 &instructions[via_index..],
                 &common_fields,
                 Some(wallets),
@@ -777,12 +737,11 @@ impl MessageParser {
 
     fn parse_op_return_deposit(
         &self,
-        tx: &TransactionWithMetadata,
+        deposit: &DepositOutput<'_>,
         block_height: u32,
-        bridge_output: &TxOut,
     ) -> Option<FullInscriptionMessage> {
         // Find OP_RETURN output
-        let op_return_output = tx
+        let op_return_output = deposit
             .tx
             .output
             .iter()
@@ -810,7 +769,7 @@ impl MessageParser {
             };
 
             // Try to parse p2wpkh address from the first input if possible
-            let p2wpkh_address = tx
+            let p2wpkh_address = deposit
                 .tx
                 .input
                 .first()
@@ -822,17 +781,16 @@ impl MessageParser {
                 encoded_public_key: PushBytesBuf::new(),
                 block_height,
                 block_hash: None,
-                tx_id: tx.tx.compute_ntxid().into(),
+                tx_id: deposit.tx.compute_ntxid().into(),
                 p2wpkh_address,
-                tx_index: Some(tx.tx_index),
-                output_vout: tx.output_vout,
+                tx_index: Some(deposit.tx_index),
+                output_vout: Some(deposit.vout),
             };
 
             return Some(FullInscriptionMessage::L1ToL2Message(L1ToL2Message {
                 common: common_fields,
-                amount: bridge_output.value,
+                amount: deposit.tx.output[deposit.vout].value,
                 input,
-                tx_outputs: tx.tx.output.clone(),
             }));
         }
         None
@@ -966,41 +924,20 @@ impl MessageParser {
         None
     }
 
-    fn parse_op_return_protocol_upgrade(
-        &self,
+    fn governance_instruction(
         tx: &Transaction,
         block_height: u32,
     ) -> Option<FullInscriptionMessage> {
-        // Find OP_RETURN output
-        let op_return_output = tx
-            .output
-            .iter()
-            .find(|output| output.script_pubkey.is_op_return())?;
-
-        // Parse OP_RETURN data
-        if let Some(op_return_data) = op_return_output.script_pubkey.as_bytes().get(2..) {
-            if !op_return_data.starts_with(OP_RETURN_UPGRADE_PROTOCOL_PREFIX) {
-                return None;
-            }
-
-            let start = OP_RETURN_UPGRADE_PROTOCOL_PREFIX.len() + 1;
-            if op_return_data.len() < start + 32 {
-                return None;
-            }
-
-            // Parse proposal_tx_id from OP_RETURN data
-            let proposal_tx_id = match Txid::from_slice(&op_return_data[start..start + 32]) {
-                Ok(tx_id) => tx_id,
-                Err(_) => return None,
-            };
-
-            let input = SystemContractUpgradeInput {
-                inputs: tx.input.iter().map(|input| input.previous_output).collect(),
-                proposal_tx_id,
-            };
-
-            // Create common fields with empty signature for OP_RETURN
-            let common_fields = CommonFields {
+        // Governance reads only the first OP_RETURN and skips one byte after the tag.
+        // Proposal IDs occupy the next 32 bytes. Addresses use the entire remainder.
+        let output = tx.output.iter().find(|out| out.script_pubkey.is_op_return())?;
+        let data = output.script_pubkey.as_bytes().get(2..)?;
+        let payload = |tag: &[u8]| data.strip_prefix(tag)?.get(1..);
+        let proposal = |tag| Txid::from_slice(payload(tag)?.get(..32)?).ok();
+        let address = |tag| Address::from_str(std::str::from_utf8(payload(tag)?).ok()?).ok();
+        let inputs = || tx.input.iter().map(|input| input.previous_output).collect();
+        let common = || {
+            Some(CommonFields {
                 schnorr_signature: TaprootSignature::from_slice(&[0; 64]).ok()?,
                 encoded_public_key: PushBytesBuf::new(),
                 block_height,
@@ -1009,171 +946,31 @@ impl MessageParser {
                 p2wpkh_address: None,
                 tx_index: None,
                 output_vout: None,
-            };
+            })
+        };
 
-            return Some(FullInscriptionMessage::SystemContractUpgrade(
-                SystemContractUpgrade {
-                    common: common_fields,
-                    input,
-                },
-            ));
+        if let Some(address) = address(OP_RETURN_UPDATE_GOVERNANCE_PREFIX) {
+            Some(FullInscriptionMessage::UpdateGovernance(UpdateGovernance {
+                common: common()?,
+                input: UpdateGovernanceInput { inputs: inputs(), address },
+            }))
+        } else if let Some(proposal_tx_id) = proposal(OP_RETURN_UPGRADE_PROTOCOL_PREFIX) {
+            Some(FullInscriptionMessage::SystemContractUpgrade(SystemContractUpgrade {
+                common: common()?,
+                input: SystemContractUpgradeInput { inputs: inputs(), proposal_tx_id },
+            }))
+        } else if let Some(proposal_tx_id) = proposal(OP_RETURN_UPDATE_BRIDGE_PREFIX) {
+            Some(FullInscriptionMessage::UpdateBridge(UpdateBridge {
+                common: common()?,
+                input: UpdateBridgeInput { inputs: inputs(), proposal_tx_id },
+            }))
+        } else {
+            let address = address(OP_RETURN_UPDATE_SEQUENCER_PREFIX)?;
+            Some(FullInscriptionMessage::UpdateSequencer(UpdateSequencer {
+                common: common()?,
+                input: UpdateSequencerInput { inputs: inputs(), address },
+            }))
         }
-        None
-    }
-
-    fn parse_op_return_update_bridge(
-        &self,
-        tx: &Transaction,
-        block_height: u32,
-    ) -> Option<FullInscriptionMessage> {
-        // Find OP_RETURN output
-        let op_return_output = tx
-            .output
-            .iter()
-            .find(|output| output.script_pubkey.is_op_return())?;
-
-        // Parse OP_RETURN data
-        if let Some(op_return_data) = op_return_output.script_pubkey.as_bytes().get(2..) {
-            if !op_return_data.starts_with(OP_RETURN_UPDATE_BRIDGE_PREFIX) {
-                return None;
-            }
-
-            let start = OP_RETURN_UPDATE_BRIDGE_PREFIX.len() + 1;
-            if op_return_data.len() < start + 32 {
-                return None;
-            }
-
-            // Parse proposal_tx_id from OP_RETURN data
-            let proposal_tx_id = match Txid::from_slice(&op_return_data[start..start + 32]) {
-                Ok(tx_id) => tx_id,
-                Err(_) => return None,
-            };
-
-            let input = UpdateBridgeInput {
-                inputs: tx.input.iter().map(|input| input.previous_output).collect(),
-                proposal_tx_id,
-            };
-
-            // Create common fields with empty signature for OP_RETURN
-            let common = CommonFields {
-                schnorr_signature: TaprootSignature::from_slice(&[0; 64]).ok()?,
-                encoded_public_key: PushBytesBuf::new(),
-                block_height,
-                block_hash: None,
-                tx_id: tx.compute_ntxid().into(),
-                p2wpkh_address: None,
-                tx_index: None,
-                output_vout: None,
-            };
-
-            return Some(FullInscriptionMessage::UpdateBridge(UpdateBridge {
-                common,
-                input,
-            }));
-        }
-        None
-    }
-
-    fn parse_op_return_update_sequencer(
-        &self,
-        tx: &Transaction,
-        block_height: u32,
-    ) -> Option<FullInscriptionMessage> {
-        // Find OP_RETURN output
-        let op_return_output = tx
-            .output
-            .iter()
-            .find(|output| output.script_pubkey.is_op_return())?;
-
-        // Parse OP_RETURN data
-        if let Some(op_return_data) = op_return_output.script_pubkey.as_bytes().get(2..) {
-            if !op_return_data.starts_with(OP_RETURN_UPDATE_SEQUENCER_PREFIX) {
-                return None;
-            }
-
-            let start = OP_RETURN_UPDATE_SEQUENCER_PREFIX.len() + 1;
-
-            // Parse sequencer address from OP_RETURN data
-            let address_str = std::str::from_utf8(&op_return_data[start..]).ok()?;
-            let address = match Address::from_str(address_str) {
-                Ok(address) => address,
-                Err(_) => return None,
-            };
-
-            let input = UpdateSequencerInput {
-                inputs: tx.input.iter().map(|input| input.previous_output).collect(),
-                address,
-            };
-
-            // Create common fields with empty signature for OP_RETURN
-            let common = CommonFields {
-                schnorr_signature: TaprootSignature::from_slice(&[0; 64]).ok()?,
-                encoded_public_key: PushBytesBuf::new(),
-                block_height,
-                block_hash: None,
-                tx_id: tx.compute_ntxid().into(),
-                p2wpkh_address: None,
-                tx_index: None,
-                output_vout: None,
-            };
-
-            return Some(FullInscriptionMessage::UpdateSequencer(UpdateSequencer {
-                common,
-                input,
-            }));
-        }
-        None
-    }
-
-    fn parse_op_return_update_governance(
-        &self,
-        tx: &Transaction,
-        block_height: u32,
-    ) -> Option<FullInscriptionMessage> {
-        // Find OP_RETURN output
-        let op_return_output = tx
-            .output
-            .iter()
-            .find(|output| output.script_pubkey.is_op_return())?;
-
-        // Parse OP_RETURN data
-        if let Some(op_return_data) = op_return_output.script_pubkey.as_bytes().get(2..) {
-            if !op_return_data.starts_with(OP_RETURN_UPDATE_GOVERNANCE_PREFIX) {
-                return None;
-            }
-
-            let start = OP_RETURN_UPDATE_GOVERNANCE_PREFIX.len() + 1;
-
-            // Parse sequencer address from OP_RETURN data
-            let address_str = std::str::from_utf8(&op_return_data[start..]).ok()?;
-            let address = match Address::from_str(address_str) {
-                Ok(address) => address,
-                Err(_) => return None,
-            };
-
-            let input = UpdateGovernanceInput {
-                inputs: tx.input.iter().map(|input| input.previous_output).collect(),
-                address,
-            };
-
-            // Create common fields with empty signature for OP_RETURN
-            let common = CommonFields {
-                schnorr_signature: TaprootSignature::from_slice(&[0; 64]).ok()?,
-                encoded_public_key: PushBytesBuf::new(),
-                block_height,
-                block_hash: None,
-                tx_id: tx.compute_ntxid().into(),
-                p2wpkh_address: None,
-                tx_index: None,
-                output_vout: None,
-            };
-
-            return Some(FullInscriptionMessage::UpdateGovernance(UpdateGovernance {
-                common,
-                input,
-            }));
-        }
-        None
     }
 }
 
@@ -1210,22 +1007,16 @@ pub fn get_eth_address(common_fields: &CommonFields) -> Option<EVMAddress> {
 pub(super) mod tests {
     use bitcoin::{
         absolute,
-        consensus::encode::deserialize,
-        hashes::hex::FromHex,
         opcodes::{all, OP_FALSE},
         script::Builder,
         secp256k1::{Keypair, Secp256k1, SecretKey},
         taproot::LeafVersion,
-        transaction, TxIn,
+        transaction, ScriptBuf, TxIn, TxOut,
     };
 
-    use super::*;
+    use zksync_types::l1::via_l1::ViaL1Deposit;
 
-    fn setup_test_transaction() -> Transaction {
-        // TODO: Replace with a real transaction
-        let tx_hex = "00001a1abbf8";
-        deserialize(&Vec::from_hex(tx_hex).unwrap()).unwrap()
-    }
+    use super::*;
 
     fn system_wallets() -> SystemWallets {
         SystemWallets {
@@ -1269,8 +1060,8 @@ pub(super) mod tests {
         Witness::from_slice(&[vec![0; 64], script.into_bytes(), control_block])
     }
 
-    fn bridge_transaction(op_return_body: &[u8], tx_index: usize) -> TransactionWithMetadata {
-        let tx = Transaction {
+    fn bridge_transaction(op_return_body: &[u8]) -> Transaction {
+        Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
             input: vec![TxIn::default()],
@@ -1286,8 +1077,30 @@ pub(super) mod tests {
                     ),
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn only_a_complete_instruction_in_the_first_op_return_counts() {
+        let parser = MessageParser::new(Network::Regtest);
+        let id = [7; 32];
+        let mut approval =
+            bridge_transaction(&[OP_RETURN_UPDATE_BRIDGE_PREFIX, &[1], &id, &[9]].concat());
+        let messages = parser.parse_protocol_upgrade_transactions(&approval, 42);
+        let [FullInscriptionMessage::UpdateBridge(update)] = messages.as_slice() else {
+            panic!("expected the bridge approval, got {messages:?}");
         };
-        TransactionWithMetadata::new(tx, tx_index)
+        assert_eq!(update.input.proposal_tx_id, Txid::from_slice(&id).unwrap());
+        assert_eq!(update.common.tx_id, Txid::from(approval.compute_ntxid()));
+        assert_eq!(update.common.block_height, 42);
+        assert_eq!(update.input.inputs, [approval.input[0].previous_output]);
+
+        let valid = approval.output.pop().unwrap();
+        for tag in [OP_RETURN_UPDATE_GOVERNANCE_PREFIX, OP_RETURN_UPDATE_SEQUENCER_PREFIX] {
+            let mut truncated = bridge_transaction(tag);
+            truncated.output.push(valid.clone());
+            assert!(parser.parse_protocol_upgrade_transactions(&truncated, 42).is_empty());
+        }
     }
 
     fn assert_deposit(
@@ -1311,52 +1124,52 @@ pub(super) mod tests {
     #[test]
     fn truncated_op_return_deposit_is_rejected_without_stopping_parser() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
 
-        let mut truncated = bridge_transaction(&[0x55; 19], 7);
-        let messages = parser.parse_bridge_transaction(&mut truncated, 42, &wallets);
+        let truncated = bridge_transaction(&[0x55; 19]);
+        let messages = parser.parse_bridge_transaction(&truncated, 42, 7, &wallets);
         assert!(messages.is_empty());
 
-        let mut control = bridge_transaction(&[0x81; 20], 7);
-        let messages = parser.parse_bridge_transaction(&mut control, 42, &wallets);
+        let control = bridge_transaction(&[0x81; 20]);
+        let messages = parser.parse_bridge_transaction(&control, 42, 7, &wallets);
         assert_deposit(&messages, EVMAddress::repeat_byte(0x81), 42, 7);
 
-        let mut with_companion = bridge_transaction(&[0x55; 19], 9);
-        with_companion.tx.input[0].witness = inscription_witness(&[0x83; 20], &[0; 20]);
-        let messages = parser.parse_bridge_transaction(&mut with_companion, 44, &wallets);
+        let mut with_companion = bridge_transaction(&[0x55; 19]);
+        with_companion.input[0].witness = inscription_witness(&[0x83; 20], &[0; 20]);
+        let messages = parser.parse_bridge_transaction(&with_companion, 44, 9, &wallets);
         assert_deposit(&messages, EVMAddress::repeat_byte(0x83), 44, 9);
 
         let mut extended_body = [0x84; 21];
         extended_body[20] = 0xff;
-        let mut extended = bridge_transaction(&extended_body, 10);
-        let messages = parser.parse_bridge_transaction(&mut extended, 45, &wallets);
+        let extended = bridge_transaction(&extended_body);
+        let messages = parser.parse_bridge_transaction(&extended, 45, 10, &wallets);
         assert_deposit(&messages, EVMAddress::repeat_byte(0x84), 45, 10);
     }
 
     #[test]
     fn withdrawal_without_version_preserves_companion_deposit() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
-        let mut tx = bridge_transaction(b"VIA_WI", 7);
-        tx.tx.input[0].witness = inscription_witness(&[0x83; 20], &[0; 20]);
-        let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+        let parser = MessageParser::new(Network::Regtest);
+        let mut tx = bridge_transaction(b"VIA_WI");
+        tx.input[0].witness = inscription_witness(&[0x83; 20], &[0; 20]);
+        let messages = parser.parse_bridge_transaction(&tx, 42, 7, &wallets);
         assert_deposit(&messages, EVMAddress::repeat_byte(0x83), 42, 7);
     }
 
     #[test]
     fn withdrawal_requires_metadata_at_each_recipient_output_index() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
         let body = [b"VIA_WI\0".as_slice(), &[0x90; 10]].concat();
-        let mut tx = bridge_transaction(&body, 7);
+        let mut tx = bridge_transaction(&body);
         let recipient = TxOut {
             value: Amount::from_sat(10_000),
             script_pubkey: wallets.sequencer.script_pubkey(),
         };
-        tx.tx.output.insert(0, recipient.clone());
-        tx.tx.output.swap(1, 2);
+        tx.output.insert(0, recipient.clone());
+        tx.output.swap(1, 2);
 
-        let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+        let messages = parser.parse_bridge_transaction(&tx, 42, 7, &wallets);
         let [FullInscriptionMessage::BridgeWithdrawal(withdrawal)] = messages.as_slice() else {
             panic!("expected one withdrawal, got {messages:?}");
         };
@@ -1368,12 +1181,12 @@ pub(super) mod tests {
         assert_eq!(recipient_withdrawal.l2_meta.l2_tx_event_index, 0x9090);
 
         let mut shifted = tx.clone();
-        shifted.tx.output.swap(0, 2);
+        shifted.output.swap(0, 2);
         let mut partial = tx;
-        partial.tx.output.insert(1, recipient);
-        for mut malformed in [shifted, partial] {
+        partial.output.insert(1, recipient);
+        for malformed in [shifted, partial] {
             assert!(parser
-                .parse_bridge_transaction(&mut malformed, 42, &wallets)
+                .parse_bridge_transaction(&malformed, 42, 7, &wallets)
                 .is_empty());
         }
     }
@@ -1381,7 +1194,7 @@ pub(super) mod tests {
     #[test]
     fn withdrawal_preserves_bridge_zero_net_and_repeated_output_positions_without_change() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
         let body = [
             b"VIA_WI\0".as_slice(),
             &[0x11; 10],
@@ -1389,9 +1202,9 @@ pub(super) mod tests {
             &[0x33; 10],
         ]
         .concat();
-        let mut tx = bridge_transaction(&body, 0);
-        let metadata = tx.tx.output.pop().unwrap();
-        tx.tx.output = vec![
+        let mut tx = bridge_transaction(&body);
+        let metadata = tx.output.pop().unwrap();
+        tx.output = vec![
             TxOut {
                 value: Amount::ZERO,
                 script_pubkey: wallets.bridge.script_pubkey(),
@@ -1406,13 +1219,13 @@ pub(super) mod tests {
             },
             metadata,
         ];
-        tx.tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
-        let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+        tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+        let messages = parser.parse_bridge_transaction(&tx, 42, 0, &wallets);
         let [FullInscriptionMessage::BridgeWithdrawal(payment)] = messages.as_slice() else {
             panic!("expected payment, got {messages:?}");
         };
-        assert_eq!(payment.common.tx_id, tx.tx.compute_txid());
-        assert_eq!(payment.input.transaction, tx.tx);
+        assert_eq!(payment.common.tx_id, tx.compute_txid());
+        assert_eq!(payment.input.transaction, tx);
         let outputs = &payment.input.withdrawals;
         assert_eq!(
             outputs.iter().map(|output| output.vout).collect::<Vec<_>>(),
@@ -1423,16 +1236,16 @@ pub(super) mod tests {
         assert_eq!(outputs[1].l2_meta.l2_id, "22222222222222222222");
         assert_eq!(outputs[2].l2_meta.l2_id, "33333333333333333333");
 
-        tx.tx.output.remove(0);
-        tx.tx.output.pop();
-        tx.tx.output.push(TxOut {
+        tx.output.remove(0);
+        tx.output.pop();
+        tx.output.push(TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::new_op_return(
                 PushBytesBuf::try_from([b"VIA_WI\0".as_slice(), &[0x22; 10], &[0x33; 10]].concat())
                     .unwrap(),
             ),
         });
-        let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+        let messages = parser.parse_bridge_transaction(&tx, 42, 0, &wallets);
         assert!(matches!(
             messages.as_slice(),
             [FullInscriptionMessage::BridgeWithdrawal(_)]
@@ -1442,7 +1255,7 @@ pub(super) mod tests {
     #[test]
     fn op_return_deposit_preserves_receiver_and_canonical_identity() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
         for (header, payload_len) in [
             (vec![0x6a, 0x14], 20),
             (vec![0x6a, 0x49], 73),
@@ -1454,23 +1267,14 @@ pub(super) mod tests {
             (vec![0x6a, 0x4e, 0x14, 0, 0, 0], 20),
         ] {
             let script = [header, vec![0x81; 20], vec![0x55; payload_len - 20]].concat();
-            let mut tx = bridge_transaction(&[0x81; 20], 7);
-            tx.tx.output[1].script_pubkey = ScriptBuf::from_bytes(script);
-            let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+            let mut tx = bridge_transaction(&[0x81; 20]);
+            tx.output[1].script_pubkey = ScriptBuf::from_bytes(script);
+            let messages = parser.parse_bridge_transaction(&tx, 42, 7, &wallets);
             assert_deposit(&messages, EVMAddress::repeat_byte(0x81), 42, 7);
             let FullInscriptionMessage::L1ToL2Message(deposit) = &messages[0] else {
                 unreachable!();
             };
-            let l1_tx = zksync_types::l1::via_l1::ViaL1Deposit {
-                l2_receiver_address: deposit.input.receiver_l2_address,
-                amount: deposit.amount.to_sat(),
-                calldata: deposit.input.call_data.clone(),
-                l1_block_number: deposit.common.block_height.into(),
-                tx_index: deposit.common.tx_index.unwrap(),
-                output_vout: deposit.common.output_vout.unwrap(),
-            }
-            .l1_tx()
-            .unwrap();
+            let l1_tx = ViaL1Deposit::try_from(deposit).unwrap().l1_tx().unwrap();
             assert_eq!(
                 l1_tx.common_data.canonical_tx_hash,
                 H256::from_str("2172c0d2f6e012bd2fcc15922027acf482766adeeced17143459af9d56b8dd04")
@@ -1487,8 +1291,8 @@ pub(super) mod tests {
         }
 
         let receiver = hex::decode("8182838485868788898a8b8c8d8e8f9091929394").unwrap();
-        let mut tx = bridge_transaction(&receiver, 7);
-        let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+        let tx = bridge_transaction(&receiver);
+        let messages = parser.parse_bridge_transaction(&tx, 42, 7, &wallets);
         assert_deposit(
             &messages,
             EVMAddress::from_str("8182838485868788898a8b8c8d8e8f9091929394").unwrap(),
@@ -1498,15 +1302,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deposit_identity_needs_both_positions() {
+        let tx = bridge_transaction(&[0x81; 20]);
+        let parser = MessageParser::new(Network::Regtest);
+        let mut messages = parser.parse_bridge_transaction(&tx, 42, 7, &system_wallets());
+        let Some(FullInscriptionMessage::L1ToL2Message(mut msg)) = messages.pop() else {
+            panic!("expected one deposit");
+        };
+        msg.input.call_data = vec![1, 2, 3];
+        let deposit = ViaL1Deposit::try_from(&msg).unwrap();
+        assert_eq!(deposit.calldata, [1, 2, 3]);
+        assert_eq!(deposit.amount, 100_000);
+        msg.common.tx_index = None;
+        assert!(ViaL1Deposit::try_from(&msg).unwrap_err().to_string().contains("tx_index"));
+        msg.common.tx_index = Some(7);
+        msg.common.output_vout = None;
+        assert!(ViaL1Deposit::try_from(&msg).unwrap_err().to_string().contains("output_vout"));
+    }
+
+    #[test]
     fn op_return_deposit_uses_the_first_push_boundary() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
         for tail in [vec![0x4c], vec![0x75; 80]] {
-            let mut tx = bridge_transaction(&[0x81; 20], 7);
-            let script = [tx.tx.output[1].script_pubkey.as_bytes(), &tail].concat();
-            tx.tx.output[1].script_pubkey = ScriptBuf::from_bytes(script);
+            let mut tx = bridge_transaction(&[0x81; 20]);
+            let script = [tx.output[1].script_pubkey.as_bytes(), &tail].concat();
+            tx.output[1].script_pubkey = ScriptBuf::from_bytes(script);
             assert_deposit(
-                &parser.parse_bridge_transaction(&mut tx, 42, &wallets),
+                &parser.parse_bridge_transaction(&tx, 42, 7, &wallets),
                 EVMAddress::repeat_byte(0x81),
                 42,
                 7,
@@ -1521,9 +1344,9 @@ pub(super) mod tests {
             [vec![0x6a, 0x4a], b"VIA_WI".to_vec(), vec![0xff; 68]].concat(),
             [vec![0x6a, 0x4c, 0x14], b"VIA_WI".to_vec(), vec![0xff; 14]].concat(),
         ] {
-            let mut tx = bridge_transaction(&[0x81; 20], 7);
-            tx.tx.output[1].script_pubkey = ScriptBuf::from_bytes(script.clone());
-            let messages = parser.parse_bridge_transaction(&mut tx, 42, &wallets);
+            let mut tx = bridge_transaction(&[0x81; 20]);
+            tx.output[1].script_pubkey = ScriptBuf::from_bytes(script.clone());
+            let messages = parser.parse_bridge_transaction(&tx, 42, 7, &wallets);
             assert!(
                 messages.is_empty(),
                 "script {}: {messages:?}",
@@ -1535,21 +1358,21 @@ pub(super) mod tests {
     #[test]
     fn inscription_addresses_require_exactly_twenty_bytes() {
         let wallets = system_wallets();
-        let mut parser = MessageParser::new(Network::Regtest);
+        let parser = MessageParser::new(Network::Regtest);
 
         for (receiver_len, contract_len) in
             [(0, 20), (19, 20), (21, 20), (20, 0), (20, 19), (20, 21)]
         {
-            let mut companion = bridge_transaction(&[0x81; 20], 8);
-            companion.tx.input[0].witness =
+            let mut companion = bridge_transaction(&[0x81; 20]);
+            companion.input[0].witness =
                 inscription_witness(&vec![0x55; receiver_len], &vec![0x66; contract_len]);
-            let messages = parser.parse_bridge_transaction(&mut companion, 42, &wallets);
+            let messages = parser.parse_bridge_transaction(&companion, 42, 8, &wallets);
             assert_deposit(&messages, EVMAddress::repeat_byte(0x81), 42, 8);
         }
 
-        let mut valid = bridge_transaction(&[], 9);
-        valid.tx.input[0].witness = inscription_witness(&[0x82; 20], &[0x83; 20]);
-        let messages = parser.parse_bridge_transaction(&mut valid, 43, &wallets);
+        let mut valid = bridge_transaction(&[]);
+        valid.input[0].witness = inscription_witness(&[0x82; 20], &[0x83; 20]);
+        let messages = parser.parse_bridge_transaction(&valid, 43, 9, &wallets);
         let [FullInscriptionMessage::L1ToL2Message(deposit)] = messages.as_slice() else {
             panic!("expected one inscription deposit, got {messages:?}");
         };
@@ -1563,32 +1386,41 @@ pub(super) mod tests {
         );
     }
 
-    #[ignore]
-    #[test]
-    fn test_parse_transaction() {
-        let network = Network::Bitcoin;
-        let mut parser = MessageParser::new(network);
-        let tx = setup_test_transaction();
+    #[tokio::test]
+    async fn bootstrap_round_trip_preserves_the_declared_start_and_all_wallets() {
+        use crate::inscriber::test_utils::{get_mock_inscriber_and_conditions, MockBitcoinOpsConfig};
 
-        let messages = parser.parse_system_transaction(&tx, 0, Some(&system_wallets()));
-        assert_eq!(messages.len(), 1);
-    }
-
-    #[ignore]
-    #[test]
-    fn test_parse_system_bootstrapping() {
-        let network = Network::Bitcoin;
-        let mut parser = MessageParser::new(network);
-        let tx = setup_test_transaction();
-
-        if let Some(FullInscriptionMessage::SystemBootstrapping(bootstrapping)) = parser
-            .parse_system_transaction(&tx, 0, Some(&system_wallets()))
-            .pop()
-        {
-            assert_eq!(bootstrapping.input.start_block_height, 10);
-            assert_eq!(bootstrapping.input.verifier_p2wpkh_addresses.len(), 1);
-        } else {
-            panic!("Expected SystemBootstrapping message");
-        }
+        let wallets = system_wallets();
+        let input = SystemBootstrappingInput {
+            start_block_height: 10,
+            protocol_version: ProtocolSemanticVersion {
+                minor: zksync_types::ProtocolVersionId::Version27,
+                ..Default::default()
+            },
+            bootloader_hash: H256::repeat_byte(1),
+            abstract_account_hash: H256::repeat_byte(2),
+            snark_wrapper_vk_hash: H256::repeat_byte(3),
+            evm_emulator_hash: H256::repeat_byte(4),
+            governance_address: wallets.governance.as_unchecked().clone(),
+            sequencer_address: wallets.sequencer.as_unchecked().clone(),
+            bridge_musig2_address: wallets.bridge.as_unchecked().clone(),
+            verifier_p2wpkh_addresses: vec![wallets.sequencer.as_unchecked().clone()],
+        };
+        let mut inscriber = get_mock_inscriber_and_conditions(MockBitcoinOpsConfig {
+            network: Some(Network::Regtest),
+            ..Default::default()
+        });
+        let reveal = inscriber
+            .prepare_inscribe(&types::InscriptionMessage::SystemBootstrapping(input.clone()), None)
+            .await
+            .unwrap()
+            .final_reveal_tx;
+        let messages =
+            MessageParser::new(Network::Regtest).parse_system_transaction(&reveal.tx, 11, None);
+        let [FullInscriptionMessage::SystemBootstrapping(parsed)] = messages.as_slice() else {
+            panic!("expected exactly one bootstrap message");
+        };
+        assert_eq!(parsed.input, input);
+        assert_eq!(parsed.common.block_height, 11);
     }
 }

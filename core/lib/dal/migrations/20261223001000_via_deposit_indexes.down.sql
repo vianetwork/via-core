@@ -1,0 +1,2 @@
+DROP INDEX transactions_via_executed_height_idx;
+DROP INDEX transactions_via_deposit_id_idx;
