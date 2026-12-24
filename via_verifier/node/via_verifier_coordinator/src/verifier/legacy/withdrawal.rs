@@ -1,5 +1,8 @@
-// Frozen legacy coordinator code, kept as old-peer test oracle.
-// jscpd:ignore-start Immutable baseline protocol fixture required to exercise a real old coordinator path.
+// jscpd:ignore-start Compatibility tests require a separate copy of the old coordinator's withdrawal logic.
+
+// Reusing current coordinator logic would let both peers repeat the same mistake.
+// Adapted from Via's withdrawal sessions (use the current parser and wallet lookup for compatibility tests).
+// https://github.com/vianetwork/via-core/blob/ab8e9166426b23df14ec2fbe32524136a4a08c6c/via_verifier/node/via_verifier_coordinator/src/sessions/withdrawal.rs#L1-L383
 use std::{any::Any, collections::HashSet, sync::Arc};
 
 use anyhow::Context;

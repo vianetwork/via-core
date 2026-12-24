@@ -27,9 +27,9 @@ pub async fn initialize_storage(
     // Node's block 0 must match configured network, because unparseable network name falls back to regtest.
     let network = client.get_network();
     let genesis_hash = genesis_block(network).block_hash();
-    // Genesis separates Bitcoin networks, not two regtest deployments, which share one.
-    // Bitcoin Core likewise refuses chain data whose genesis block is not configured network's:
-    // https://github.com/bitcoin/bitcoin/blob/d82283950f5ff3b2116e705f931c6e89e5fdd0be/src/node/chainstate.cpp#L72-L74
+    // Regtest deployments share one genesis block. This check distinguishes networks only.
+    // Bitcoin Core also rejects stored chain data missing the configured network's genesis block.
+    // https://github.com/bitcoin/bitcoin/blob/d82283950f5ff3b2116e705f931c6e89e5fdd0be/src/node/chainstate.cpp#L70-L74
     client.confirm_checkpoint(ScanCheckpoint::at(0, genesis_hash)).await.with_context(|| {
         format!("Checking Bitcoin block zero against configured network {network} ({genesis_hash})")
     })?;

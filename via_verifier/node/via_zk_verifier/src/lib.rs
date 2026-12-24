@@ -388,8 +388,8 @@ async fn verify_batch_proof(
                 anyhow::anyhow!("no registered patch for protocol version {minor}"),
             ));
         }
-        // Proofs are stored per exact patch, and each minor has one verification key, hence all patches are tried, newest first.
-        // zkSync's eth sender also tries versions in turn, filtered by L1-authorized key. Wrong-key proof fails without record:
+        // Try each stored patch newest first because patches of one minor version share a verification key.
+        // ZKsync Era's sender likewise tries allowed versions until it finds a stored proof.
         // https://github.com/matter-labs/zksync-era/blob/ff5f519b11cff863edcfa0f75af10fea113806b0/core/node/eth_sender/src/aggregator.rs#L1030-L1050
         let found = match &mut prove_batch_data {
             ProveBatchData::V27(data) => find_wrapped_proof(blob_store, batch, allowed_versions)
@@ -515,9 +515,8 @@ async fn record_approval(
 }
 
 /// Returns the deposit statuses the batch settles, in priority order.
-/// A mismatch with the first unprocessed deposits may be this node's indexing, so it records nothing.
-/// Bitcoin Core treats missing inputs as block invalidity only after asserting its view is the verified parent state.
-/// This node's deposit index is not such a state:
+/// A missing or mismatched deposit can reflect an incomplete local index, so the verifier gives no verdict.
+/// Via lacks the parent-state guarantee Bitcoin Core checks before processing inputs.
 /// https://github.com/bitcoin/bitcoin/blob/e8e7e91a1144c378dff4da2e2a562eb0f3f2e1d6/src/validation.cpp#L2330-L2332
 async fn verify_op_priority_id(
     storage: &mut Connection<'_, Verifier>,
@@ -577,9 +576,8 @@ impl std::fmt::Display for NoVerdict {
     }
 }
 
-/// Writes nothing, so the next poll selects the same first unverified batch and progress stops there.
-/// Citrea separates its advancing scan cursor from pending proof processing.
-/// Via retries through the existing first-unverified selection without a separate queue:
+/// A missing verdict blocks later batches. The next poll retries it without a separate queue.
+/// Citrea retries proofs from an explicit list of pending proofs.
 /// https://github.com/chainwayxyz/citrea/blob/f11527f94344d5dc4576ccb9589d5713fb8f7238/crates/fullnode/src/da_block_handler.rs#L941-L1000
 fn no_verdict(reason: NoVerdictReason, l1_batch_number: i64, err: anyhow::Error) -> anyhow::Error {
     err.context(NoVerdict { reason, l1_batch_number })

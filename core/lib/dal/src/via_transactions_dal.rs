@@ -12,7 +12,9 @@ pub struct ViaTransactionsDal<'c, 'a> {
 }
 
 impl ViaTransactionsDal<'_, '_> {
-    /// Inserts an L1 transaction. If a transaction with the same hash already exists, the insert is skipped.
+    /// Duplicate L2 hashes skip insertion. Replay checks use the normalized Bitcoin transaction ID.
+    /// Adapted from ZKsync Era's L1 insert (store that ID in `signature` so later scans recognize the deposit).
+    /// https://github.com/matter-labs/zksync-era/blob/a87358a877e076ab0f8c630456d03fa0227c34b8/core/lib/dal/src/transactions_dal.rs#L56-L161
     pub async fn insert_transaction_l1(
         &mut self,
         tx: &L1Tx,
@@ -44,7 +46,6 @@ impl ViaTransactionsDal<'_, '_> {
         #[allow(deprecated)]
         let received_at = NaiveDateTime::from_timestamp_opt(secs, nanosecs).unwrap();
 
-        // we keep the signature in the database as a bitcoin tx_id
         let signature = tx_id.as_bytes();
 
         sqlx::query!(

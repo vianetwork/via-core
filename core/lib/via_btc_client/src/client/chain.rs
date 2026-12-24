@@ -402,7 +402,9 @@ impl BitcoinClient {
         Ok(BitcoinBlock { height, hash })
     }
 
-    // The addresses live in the witness, which the transaction ID does not commit to.
+    // The transaction ID omits witness data, including the proposed wallet addresses.
+    // Adapted from Via's block checks (verify parents separately when linking blocks across a scan).
+    // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_client/src/traits.rs#L151-L164
     async fn checked_block(&self, hash: BlockHash) -> anyhow::Result<Block> {
         let block = self.rpc.get_block_by_hash(&hash).await?;
         ensure!(
@@ -414,7 +416,9 @@ impl BitcoinClient {
         Ok(block)
     }
 
-    // Parse the mined bytes. A transaction lookup alone cannot establish inclusion or witness identity.
+    // Parse mined bytes because transaction lookup alone proves neither inclusion nor witness identity.
+    // Adapted from Via's transaction lookup (compare witness IDs to catch a changed proposal).
+    // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_client/src/client/mod.rs#L52-L93
     pub(crate) async fn mined_message(
         &self,
         branch: &mut Branch,

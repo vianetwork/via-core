@@ -180,7 +180,9 @@ impl Chain {
             .copied()
             .unwrap_or_else(BlockHash::all_zeros);
         if txdata.iter().any(|tx| tx.input.iter().any(|input| !input.witness.is_empty())) {
-            // Commit the proposal witness so changing only the wallet bytes invalidates the block.
+            // Changing only wallet bytes in the proposal witness must invalidate the block.
+            // Adapted from Via's reader fixture (include proposal and approval in either order).
+            // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_storage/tests/reader.rs#L1388-L1399
             block.txdata.extend(txdata);
             block.txdata[0].input[0].witness = Witness::from_slice(&[[0u8; 32]]);
             let commitment =

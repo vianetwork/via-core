@@ -65,6 +65,9 @@ pub(crate) async fn process_upgrades(
         }
     }
 
+    // Read the version again because an earlier upgrade in this scan may have changed it.
+    // Adapted from ZKsync Era's upgrade loop (Via uses the proposal's key hash and omits patch assertions).
+    // https://github.com/matter-labs/zksync-era/blob/5a48e1026260024c6ae2b4d1100ee9b798a83e8d/core/node/eth_watch/src/event_processors/decentralized_upgrades.rs#L88-L124
     for (upgrade, recursion_scheduler_level_vk_hash) in upgrades {
         let latest_semantic_version = storage
             .protocol_versions_dal()

@@ -311,6 +311,9 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok(())
         }
 
+        // Each store must recover the same wallet for a given Bitcoin height.
+        // Adapted from Via's wallet queries (reject empty lists and order each role by height, then row ID).
+        // https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/lib/dal/src/via_wallet_dal.rs#L12-L90
         pub async fn insert_wallets(
             &mut self,
             wallets: &zksync_types::via_wallet::SystemWalletsDetails,
