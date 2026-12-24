@@ -48,8 +48,7 @@ impl WiringLayer for ViaNodeReorgDetectorLayer {
         let client = input.btc_client_resource.default;
         let pool = input.master_pool.get().await?;
 
-        let reorg_detector =
-            ViaMainNodeReorgDetector::new(self.config, pool, client);
+        let reorg_detector = ViaMainNodeReorgDetector::new(self.config, pool, client);
 
         Ok(Output { reorg_detector })
     }

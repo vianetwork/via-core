@@ -47,6 +47,8 @@ impl WiringLayer for ViaNodeStorageInitializerLayer {
         )
         .await?;
 
-        Ok(Output { system_wallets_resource: ViaSystemWalletsResource::from(wallets) })
+        Ok(Output {
+            system_wallets_resource: ViaSystemWalletsResource::from(wallets),
+        })
     }
 }

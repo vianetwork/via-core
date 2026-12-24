@@ -39,7 +39,10 @@ pub struct ScanCheckpoint {
 
 impl ScanCheckpoint {
     pub fn at(height: u32, hash: BlockHash) -> Self {
-        Self { block: BitcoinBlock { height, hash }, required: None }
+        Self {
+            block: BitcoinBlock { height, hash },
+            required: None,
+        }
     }
 
     pub fn through(self) -> BitcoinBlock {
@@ -48,14 +51,27 @@ impl ScanCheckpoint {
 
     /// The detector can see a saved dependency before it has a local header for it.
     pub fn displaced_in(self, headers: &[(i64, BlockHash)]) -> Option<BitcoinBlock> {
-        [Some(self.block), self.required].into_iter().flatten().find(|saved| {
-            headers.iter().any(|&(height, hash)| height == i64::from(saved.height) && hash != saved.hash)
-        })
+        [Some(self.block), self.required]
+            .into_iter()
+            .flatten()
+            .find(|saved| {
+                headers
+                    .iter()
+                    .any(|&(height, hash)| height == i64::from(saved.height) && hash != saved.hash)
+            })
     }
 
     pub fn into_storage(self) -> (i64, String, Option<i64>, Option<String>) {
-        let (height, hash) = self.required.map(|b| (i64::from(b.height), b.hash.to_string())).unzip();
-        (self.block.height.into(), self.block.hash.to_string(), height, hash)
+        let (height, hash) = self
+            .required
+            .map(|b| (i64::from(b.height), b.hash.to_string()))
+            .unzip();
+        (
+            self.block.height.into(),
+            self.block.hash.to_string(),
+            height,
+            hash,
+        )
     }
 
     pub fn from_storage(
@@ -64,10 +80,18 @@ impl ScanCheckpoint {
         required_height: Option<i64>,
         required_hash: Option<String>,
     ) -> anyhow::Result<Self> {
-        let height = u32::try_from(height).with_context(|| format!("Invalid history checkpoint {height}"))?;
-        ensure!(height > 0, "Missing or zero history checkpoint. History preserved.");
-        let hash = hash.context("Bitcoin checkpoint has no block hash. Reconcile before resuming.")?;
-        let mut checkpoint = Self::at(height, hash.parse().context("Invalid Bitcoin checkpoint hash")?);
+        let height = u32::try_from(height)
+            .with_context(|| format!("Invalid history checkpoint {height}"))?;
+        ensure!(
+            height > 0,
+            "Missing or zero history checkpoint. History preserved."
+        );
+        let hash =
+            hash.context("Bitcoin checkpoint has no block hash. Reconcile before resuming.")?;
+        let mut checkpoint = Self::at(
+            height,
+            hash.parse().context("Invalid Bitcoin checkpoint hash")?,
+        );
         match (required_height, required_hash) {
             (None, None) => {}
             (Some(later), Some(hash)) if later > i64::from(height) => {

@@ -3,11 +3,12 @@ use via_btc_watch::BtcWatch;
 use zksync_config::ViaBtcWatchConfig;
 
 use crate::{
-    implementations::resources::{self, pools::{MasterPool, PoolResource}},
-    service::StopReceiver,
-    task::{Task, TaskId},
+    implementations::resources::{
+        self,
+        pools::{MasterPool, PoolResource},
+    },
     wiring_layer::{WiringError, WiringLayer},
-    FromContext, IntoContext,
+    FromContext, IntoContext, StopReceiver, Task, TaskId,
 };
 
 /// Main and external nodes share the Bitcoin watcher. Only the main node applies upgrades.

@@ -144,6 +144,9 @@ impl ViaTransactionsDal<'_, '_> {
         .report_latency()
         .fetch_all(self.storage)
         .await?;
-        Ok(recorded.into_iter().map(|row| H256::from_slice(&row.txid)).collect())
+        Ok(recorded
+            .into_iter()
+            .map(|row| H256::from_slice(&row.txid))
+            .collect())
     }
 }

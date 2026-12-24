@@ -39,7 +39,8 @@ impl ViaL1BlockDal<'_, '_> {
 
 #[cfg(test)]
 #[tokio::test]
-async fn recovery_reports_the_earliest_affected_batch_then_unbatched_execution() -> anyhow::Result<()> {
+async fn recovery_reports_the_earliest_affected_batch_then_unbatched_execution(
+) -> anyhow::Result<()> {
     use crate::{ConnectionPool, Core, CoreDal};
 
     let pool = ConnectionPool::<Core>::test_pool().await;
@@ -66,7 +67,10 @@ async fn recovery_reports_the_earliest_affected_batch_then_unbatched_execution()
     .await?;
 
     for (block, expected) in [(1_i64, Some(3)), (2, Some(8)), (3, Some(0)), (4, None)] {
-        let found = storage.via_l1_block_dal().list_l1_batches_with_priority_txs(44).await?;
+        let found = storage
+            .via_l1_block_dal()
+            .list_l1_batches_with_priority_txs(44)
+            .await?;
         assert_eq!(found, expected);
         sqlx::query("UPDATE transactions SET miniblock_number=NULL, l1_batch_number=NULL WHERE miniblock_number=$1")
             .bind(block)

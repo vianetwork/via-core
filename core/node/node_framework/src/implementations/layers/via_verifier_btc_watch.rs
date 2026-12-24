@@ -53,12 +53,10 @@ impl WiringLayer for VerifierBtcWatchLayer {
         let main_pool = input.master_pool.get().await?;
         let client = input.btc_client_resource.btc_sender.unwrap();
 
-        let indexer =
-            BitcoinInscriptionIndexer::new(client, input.system_wallets_resource.0);
+        let indexer = BitcoinInscriptionIndexer::new(client, input.system_wallets_resource.0);
         let btc_indexer_resource = BtcIndexerResource::from(indexer.clone());
 
-        let mut btc_watch =
-            VerifierBtcWatch::new(self.via_btc_watch_config, indexer, main_pool)?;
+        let mut btc_watch = VerifierBtcWatch::new(self.via_btc_watch_config, indexer, main_pool)?;
         if let Some(confirmations) = self.withdrawal_fulfillment_confirmations {
             btc_watch = btc_watch.with_withdrawal_fulfillment(
                 TransactionBuilderConfig::withdrawal(self.via_bridge_config.bridge_address()?),

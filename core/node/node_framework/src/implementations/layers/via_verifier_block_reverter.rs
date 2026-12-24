@@ -45,7 +45,8 @@ impl WiringLayer for VerifierBlockReverterLayer {
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
         let main_pool = input.master_pool.get().await?;
-        let block_reverter = ViaVerifierBlockReverter::new(main_pool, self.config, input.btc_client.default);
+        let block_reverter =
+            ViaVerifierBlockReverter::new(main_pool, self.config, input.btc_client.default);
 
         Ok(Output { block_reverter })
     }
