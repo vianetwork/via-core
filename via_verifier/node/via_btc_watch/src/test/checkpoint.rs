@@ -8,6 +8,49 @@ use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 use super::*;
 use crate::{message_processors::MessageProcessorError, metrics::METRICS};
 
+#[tokio::test]
+async fn upgrade_approval_preserves_the_executed_version_through_restart() -> anyhow::Result<()> {
+    use zksync_types::{protocol_version::ProtocolSemanticVersion, ProtocolVersionId};
+    let supported = via_verifier_types::protocol_version::get_sequencer_version();
+    let previous = ProtocolSemanticVersion::new(ProtocolVersionId::Version27, 0.into());
+    let patch = ProtocolSemanticVersion::new(supported.minor, 1.into());
+    for (current, next) in [(supported, patch), (supported, supported), (previous, supported)] {
+        let fixture = BitcoinFixture::new()?;
+        {
+            let mut chain = fixture.chain.lock().unwrap();
+            let approval = chain.upgrade(&fixture.wallets.governance, next);
+            chain.block(2, 0, vec![approval]);
+        }
+        let (pool, mut storage) = fixture.seeded_store(1).await?;
+        let original = H256::repeat_byte(8);
+        let mut versions = storage.via_protocol_versions_dal();
+        versions
+            .save_protocol_version(current, &[2; 32], &[3; 32], original.as_bytes(), &[4; 32])
+            .await?;
+        versions.mark_upgrade_as_executed(original.as_bytes()).await?;
+        for _ in 0..2 {
+            let mut watcher = fixture.watcher(pool.clone())?;
+            let result = watcher.loop_iteration(&mut storage).await;
+            if next == patch {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("patch upgrade"), "{err}");
+            } else {
+                result?;
+            }
+            let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+            assert_eq!(saved.block.height, if next == patch { 1 } else { 2 });
+            let mut versions = storage.via_protocol_versions_dal();
+            assert_eq!(versions.latest_protocol_semantic_version().await?, Some(current));
+            assert_eq!(versions.get_protocol_upgrade_tx(current.minor).await?, Some(original));
+            assert_eq!(
+                versions.get_in_progress_upgrade_tx_hash().await?.is_some(),
+                current == previous
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn pending_first_proof(
 ) -> anyhow::Result<(BitcoinFixture, ConnectionPool<Verifier>, Connection<'static, Verifier>)> {
     let fixture = BitcoinFixture::new()?;

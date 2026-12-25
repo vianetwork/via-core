@@ -49,6 +49,11 @@ impl ScanCheckpoint {
         self.required.unwrap_or(self.block)
     }
 
+    /// An active checkpoint can still lack an eligible wallet rotation.
+    pub fn is_caught_up(self, tip: u64, confirmations: u64) -> bool {
+        tip.checked_sub(confirmations) == Some(u64::from(self.block.height))
+    }
+
     /// The detector can see a saved dependency before it has a local header for it.
     pub fn displaced_in(self, headers: &[(i64, BlockHash)]) -> Option<BitcoinBlock> {
         [Some(self.block), self.required]

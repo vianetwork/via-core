@@ -18,6 +18,22 @@ const GAS_PER_PUB_DATA_BYTE_LIMIT: u64 = 800;
 pub struct ViaProtocolUpgrade {}
 
 impl ViaProtocolUpgrade {
+    /// The transaction and the verifier's execution record identify only the minor version.
+    /// Both readers must pause before a patch can replace the active upgrade.
+    pub fn should_stage(
+        registered: ProtocolSemanticVersion,
+        proposed: ProtocolSemanticVersion,
+    ) -> anyhow::Result<bool> {
+        if proposed <= registered {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            proposed.minor != registered.minor,
+            "Unsupported Via patch upgrade from {registered} to {proposed}. Upgrade both readers before resuming."
+        );
+        Ok(true)
+    }
+
     pub fn create_protocol_upgrade_tx(
         &self,
         version: ProtocolSemanticVersion,

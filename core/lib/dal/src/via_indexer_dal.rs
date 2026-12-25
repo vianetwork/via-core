@@ -1,6 +1,7 @@
 use zksync_db_connection::{
     advisory_lock::{AdvisoryLockKey, TransactionAdvisoryLock},
     connection::Connection,
+    instrument::InstrumentExt,
 };
 
 use crate::{Core, CoreDal};
@@ -22,6 +23,29 @@ pub struct ViaIndexerDal<'a, 'c> {
 }
 
 impl ViaIndexerDal<'_, '_> {
+    /// Only unexecuted deposits belong exclusively to the reader.
+    /// Earlier external nodes could import executions independently of the watch.
+    pub async fn ensure_watch_coverage(&mut self, height: Option<u32>) -> anyhow::Result<()> {
+        let uncovered: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (SELECT 1 FROM via_wallets WHERE $1::bigint IS NULL OR l1_block_number > $1)
+                OR EXISTS (
+                    SELECT 1 FROM transactions
+                    WHERE is_priority AND priority_op_id IS NOT NULL
+                      AND miniblock_number IS NULL AND l1_batch_number IS NULL
+                      AND ($1 IS NULL OR l1_block_number > $1 OR COALESCE(l1_block_number, 0) <= 0
+                           OR octet_length(signature) IS DISTINCT FROM 32)
+                )
+            "#,
+        )
+        .bind(height.map(i64::from))
+        .instrument("ensure_watch_coverage")
+        .fetch_one(self.storage)
+        .await?;
+        anyhow::ensure!(!uncovered, "Bitcoin checkpoint does not cover stored wallets or pending deposits. Preserve the store and reconcile.");
+        Ok(())
+    }
+
     /// Lets only one main-node Bitcoin scan, header update, initialization or recovery run at a time.
     /// Call it inside the transaction that commits the work, before reading progress, fetching blocks or taking other locks.
     /// The key is a two-integer pair with its own first number, so it collides neither with the verifier's

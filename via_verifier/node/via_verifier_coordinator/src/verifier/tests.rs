@@ -45,6 +45,7 @@ fn substituted_own_nonce_is_not_retried_as_missing() {
 // nonce handling, PostgreSQL commits, and signature aggregation are production code.
 struct RecordingBitcoin {
     inner: MockBitcoinOps,
+    new_blocks: std::sync::atomic::AtomicU64,
     broadcasts: Mutex<Vec<Vec<u8>>>,
     parent_fault: std::sync::atomic::AtomicU8,
     parent_fetches: std::sync::atomic::AtomicUsize,
@@ -68,7 +69,8 @@ impl BitcoinOps for RecordingBitcoin {
         self.inner.check_tx_confirmation(id, n).await
     }
     async fn verified_tip(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<u64> {
-        self.inner.verified_tip(checkpoint).await
+        let tip = self.inner.verified_tip(checkpoint).await?;
+        Ok(tip + self.new_blocks.load(std::sync::atomic::Ordering::SeqCst))
     }
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
         self.inner.fetch_block_height().await
@@ -264,6 +266,7 @@ async fn run_actual_iterations(
     };
     let funding_parent = parent.clone();
     let btc = Arc::new(RecordingBitcoin {
+        new_blocks: Default::default(),
         inner: MockBitcoinOps::new(MockBitcoinOpsConfig {
             utxos: parent_utxos(&parent),
             transaction: Some(parent),
@@ -1766,6 +1769,57 @@ async fn bounded_signing_digest_precedes_bincode_and_real_signer_admission() {
     let counts = withdrawal_reservation_counts(&mut owner).await;
     assert_eq!(counts, (0, 0, 0));
     owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyhow::Result<()> {
+    let network = TestNetwork::empty().await;
+    let server = network.coordinator(PeerMode::Writer, ProbeRoutes::Normal).await;
+    let mut client = network.writer(&server);
+    let btc = Arc::new(RecordingBitcoin {
+        inner: MockBitcoinOps::new(MockBitcoinOpsConfig { block_height: 1, ..Default::default() }),
+        new_blocks: Default::default(),
+        broadcasts: Default::default(),
+        parent_fault: Default::default(),
+        parent_fetches: Default::default(),
+    });
+    client.state = ViaState::new(btc.clone(), ViaBtcWatchConfig::for_tests());
+    let mut owner = network.pool.connection().await?;
+    let mut watcher = network.pool.connection().await?;
+    seed_wallets(&mut owner, &network.wallets).await;
+    let wallet = network.wallets.bridge.script_pubkey().into_bytes();
+    assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await?);
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(owner.conn()).await?;
+    let mut lock = watcher.start_transaction().await?;
+    lock.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await?;
+    let result = {
+        let submission = client.check_submission(&mut owner, &wallet);
+        tokio::pin!(submission);
+        let blocked = async {
+            loop {
+                let waiting: bool =
+                    sqlx::query_scalar("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+                        .bind(pid)
+                        .fetch_one(lock.conn())
+                        .await?;
+                if waiting {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut submission => panic!("Submission skipped the wallet lock: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => result??,
+        }
+        btc.new_blocks.store(1, std::sync::atomic::Ordering::SeqCst);
+        lock.commit().await?;
+        submission.await
+    };
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("fell behind"), "{error:#}");
+    owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await?;
+    Ok(())
 }
 
 #[tokio::test]

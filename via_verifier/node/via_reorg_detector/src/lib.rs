@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use tokio::{sync::watch::Receiver, time::interval};
 
 use via_btc_client::client::{reorg_window_start, BitcoinClient, DetectorWindow, HeaderUpdate};
 use via_verifier_dal::{
-    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 use zksync_types::btc_block::ReplacedBlock;
@@ -67,6 +69,8 @@ impl ViaVerifierReorgDetector {
             if let Err(err) = self.loop_iteration(&mut storage).await {
                 METRICS.errors.inc();
                 tracing::error!("Reorg detector failed to fetch new blocks: {err:#}");
+                drop(storage);
+                ViaIndexerDal::retry_displacement(&self.pool, err, timer.period(), stop_receiver.changed()).await?;
             }
         }
 
@@ -78,18 +82,8 @@ impl ViaVerifierReorgDetector {
         &mut self,
         storage: &mut Connection<'_, Verifier>,
     ) -> anyhow::Result<()> {
-        let mut transaction = BTC_WATCH_OWNER.begin(storage).await?;
-        let reorg = match self.process_chain(&mut transaction).await {
-            Ok(reorg) => reorg,
-            Err(err) => {
-                let replaced = err.downcast::<ReplacedBlock>()?;
-                transaction.via_indexer_dal().stop_at_replaced_block(replaced.0).await?;
-                transaction.commit().await?;
-                tracing::error!("{replaced}");
-                return Ok(());
-            }
-        };
-        transaction.commit().await?;
+        let transaction = BTC_WATCH_OWNER.begin(storage).await?;
+        let reorg = self.process_chain(transaction).await?;
         if let Some(reorg) = reorg {
             METRICS.reorg_data[&ReorgInfo::StartBlock].set(reorg.start_block as usize);
             METRICS.reorg_data[&ReorgInfo::EndBlock].set(reorg.end_block as usize);
@@ -103,7 +97,7 @@ impl ViaVerifierReorgDetector {
 
     async fn process_chain(
         &mut self,
-        storage: &mut Connection<'_, Verifier>,
+        mut storage: Connection<'_, Verifier>,
     ) -> anyhow::Result<Option<DetectedReorg>> {
         if let Some((height, batch)) = storage.via_l1_block_dal().has_reorg_in_progress().await? {
             tracing::debug!(height, batch, "Reorg in progress. Waiting for external recovery");
@@ -117,25 +111,34 @@ impl ViaVerifierReorgDetector {
         let window = self.config.reorg_window();
         let first = reorg_window_start(height, window);
         let rows = storage.via_l1_block_dal().list_l1_blocks(first, window).await?;
-        let update = self
-            .headers
-            .check(&self.btc_client, &self.config, first..=height, &rows, saved)
-            .await?;
+        let update =
+            self.headers.check(&self.btc_client, &self.config, first..=height, &rows, saved).await;
         match update {
-            HeaderUpdate::Append(blocks) => {
+            Err(err) => {
+                let replaced = err.downcast::<ReplacedBlock>()?;
+                ViaIndexerDal::commit_displacement(storage, replaced.0).await?;
+                tracing::error!("{replaced}");
+                Ok(None)
+            }
+            Ok(HeaderUpdate::Append(blocks)) => {
                 for (number, hash) in blocks {
                     storage.via_l1_block_dal().insert_l1_block(number, hash.to_string()).await?;
                 }
+                storage.commit().await?;
                 Ok(None)
             }
-            HeaderUpdate::ReplacedFrom(start) => {
-                Self::record_reorg(storage, start, height).await.map(Some)
+            Ok(HeaderUpdate::ReplacedFrom { height: start, displaced }) => {
+                let result = Self::record_reorg(storage, start, height).await.map(Some);
+                match displaced {
+                    Some(block) => result.context(ReplacedBlock(block)),
+                    None => result,
+                }
             }
         }
     }
 
     async fn record_reorg(
-        storage: &mut Connection<'_, Verifier>,
+        mut storage: Connection<'_, Verifier>,
         start_block: i64,
         end_block: i64,
     ) -> anyhow::Result<DetectedReorg> {
@@ -159,6 +162,7 @@ impl ViaVerifierReorgDetector {
             ReorgKind::Hard
         };
         storage.via_l1_block_dal().insert_reorg_metadata(start_block, batch).await?;
+        storage.commit().await?;
         Ok(DetectedReorg { kind, start_block, end_block })
     }
 }

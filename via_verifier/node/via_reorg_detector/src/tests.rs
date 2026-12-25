@@ -214,6 +214,8 @@ async fn failed_outer_commit_does_not_publish_reorg_metrics() -> anyhow::Result<
         let mut detector = fixture.detector(&pool);
         let error = iterate(&mut detector, &mut storage).await.unwrap_err();
         assert!(format!("{error:#}").contains("reorg commit rejected"));
+        assert_eq!(error.is::<ReplacedBlock>(), hard);
+        assert!(error.is::<via_verifier_dal::DalError>());
         assert_eq!(metrics(), before);
         let mut observer = pool.connection().await?;
         assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await?, None);

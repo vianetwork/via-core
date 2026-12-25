@@ -4,7 +4,10 @@ use anyhow::Context;
 use tokio::sync::watch;
 use via_btc_client::client::{reorg_window_start, BitcoinClient, DetectorWindow, HeaderUpdate};
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
-use zksync_dal::{via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Core, CoreDal};
+use zksync_dal::{
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Core, CoreDal,
+};
 use zksync_types::btc_block::ReplacedBlock;
 
 use crate::metrics::{ReorgType, METRICS};
@@ -43,6 +46,7 @@ impl ViaMainNodeReorgDetector {
             if let Err(err) = self.loop_iteration().await {
                 METRICS.errors.inc();
                 tracing::error!("Bitcoin reorg detection or recovery failed: {err:#}");
+                ViaIndexerDal::retry_displacement(&self.pool, err, timer.period(), stop_receiver.changed()).await?;
             }
         }
 
@@ -52,12 +56,8 @@ impl ViaMainNodeReorgDetector {
 
     async fn loop_iteration(&mut self) -> anyhow::Result<()> {
         let mut storage = self.pool.connection_tagged("via_main_node_reorg_detector").await?;
-        let mut transaction = BTC_WATCH_OWNER.begin(&mut storage).await?;
-        let reorg = match self.process_chain(&mut transaction).await {
-            Ok(reorg) => reorg,
-            Err(err) => return Self::fail_iteration(transaction, err).await,
-        };
-        transaction.commit().await?;
+        let transaction = BTC_WATCH_OWNER.begin(&mut storage).await?;
+        let reorg = self.process_chain(transaction).await?;
 
         // Committed detection remains visible if soft recovery is interrupted.
         // A fresh transaction rereads pending work under the owner, including after restart.
@@ -73,22 +73,19 @@ impl ViaMainNodeReorgDetector {
 
     // Detection and recovery can both observe a replacement while holding the reader lock.
     // Commit that stop before reporting the original failure to the polling loop.
-    async fn fail_iteration(
-        mut tx: Connection<'_, Core>,
-        err: anyhow::Error,
-    ) -> anyhow::Result<()> {
+    async fn fail_iteration<T>(tx: Connection<'_, Core>, err: anyhow::Error) -> anyhow::Result<T> {
         if let Some(ReplacedBlock(block)) = err.downcast_ref() {
-            tx.via_indexer_dal().record_displaced_checkpoint(*block).await?;
-            tx.commit().await?;
+            ViaIndexerDal::commit_displacement(tx, *block).await?;
         }
         Err(err)
     }
 
     async fn process_chain(
         &mut self,
-        transaction: &mut Connection<'_, Core>,
+        mut transaction: Connection<'_, Core>,
     ) -> anyhow::Result<Option<(i64, i64)>> {
         if let Some(pending) = transaction.via_l1_block_dal().has_reorg_in_progress().await? {
+            transaction.commit().await?;
             return Ok(Some(pending));
         }
         let saved = transaction.via_indexer_dal().read_checkpoint("via_btc_watch").await?;
@@ -99,38 +96,45 @@ impl ViaMainNodeReorgDetector {
         let window = self.config.reorg_window();
         let first = reorg_window_start(height, window);
         let rows = transaction.via_l1_block_dal().list_l1_blocks(first, window).await?;
-        let reorg_start_block_height = match self
+        let (start, displaced) = match self
             .headers
             .check(&self.btc_client, &self.config, first..=height, &rows, saved)
-            .await?
+            .await
         {
-            HeaderUpdate::ReplacedFrom(height) => height,
-            HeaderUpdate::Append(blocks) => {
+            Err(err) => return Self::fail_iteration(transaction, err).await,
+            Ok(HeaderUpdate::ReplacedFrom { height, displaced }) => (height, displaced),
+            Ok(HeaderUpdate::Append(blocks)) => {
                 for (number, hash) in blocks {
                     transaction
                         .via_l1_block_dal()
                         .insert_l1_block(number, hash.to_string())
                         .await?;
                 }
+                transaction.commit().await?;
                 return Ok(None);
             }
         };
 
-        // External L2 sync can persist a batch before the Bitcoin watch reaches its deposits.
-        let batch = transaction
-            .via_l1_block_dal()
-            .list_l1_batches_with_priority_txs(reorg_start_block_height.try_into()?)
-            .await?
-            .unwrap_or(0);
-        transaction
-            .via_l1_block_dal()
-            .insert_reorg_metadata(reorg_start_block_height, batch)
-            .await?;
-        if batch != 0 {
-            tracing::warn!("Hard reorg detected: affects L1 batch {batch} from block {reorg_start_block_height}");
-            METRICS.reorg_type[&ReorgType::Hard].set(reorg_start_block_height as usize);
+        let result = async {
+            let batch = transaction
+                .via_l1_block_dal()
+                .list_l1_batches_with_priority_txs(start.try_into()?)
+                .await?
+                .unwrap_or(0);
+            transaction.via_l1_block_dal().insert_reorg_metadata(start, batch).await?;
+            transaction.commit().await?;
+            Ok::<_, anyhow::Error>(batch)
         }
-        Ok(Some((reorg_start_block_height, batch)))
+        .await;
+        let batch = match displaced {
+            Some(block) => result.context(ReplacedBlock(block))?,
+            None => result?,
+        };
+        if batch != 0 {
+            tracing::warn!("Hard reorg detected: affects L1 batch {batch} from block {start}");
+            METRICS.reorg_type[&ReorgType::Hard].set(start as usize);
+        }
+        Ok(Some((start, batch)))
     }
 
     async fn complete_soft_reorg(&self, storage: &mut Connection<'_, Core>) -> anyhow::Result<()> {
@@ -147,11 +151,12 @@ impl ViaMainNodeReorgDetector {
         if let Err(err) = self.btc_client.confirm_progress(Some(saved), saved, 0).await {
             return Self::fail_iteration(transaction, err).await;
         }
+        transaction.via_indexer_dal().ensure_watch_coverage(Some(saved.block.height)).await?;
         let canonical_boundary = first_removed_height - 1;
         transaction.via_l1_block_dal().delete_l1_blocks(canonical_boundary).await?;
         transaction.via_l1_block_dal().delete_l1_reorg(canonical_boundary).await?;
         // Sparse headers can hide a fork before the first mismatch. Only the scanned prefix is proved.
-        // External sync can commit during the Bitcoin call, so check execution last.
+        // Check for independent executions imported before external writers took the watch lock.
         let first_unread = i64::from(saved.block.height) + 1;
         let affected = transaction
             .via_l1_block_dal()

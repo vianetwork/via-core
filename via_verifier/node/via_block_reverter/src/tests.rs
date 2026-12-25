@@ -213,6 +213,36 @@ async fn recovery_keeps_every_consumed_source_and_blocks_new_withdrawal_authorit
 }
 
 #[tokio::test]
+async fn zero_batch_marker_preserves_a_pending_deposit_above_the_checkpoint() -> anyhow::Result<()>
+{
+    let pool = ConnectionPool::<Verifier>::test_pool().await;
+    let mut storage = pool.connection().await?;
+    storage
+        .via_indexer_dal()
+        .init_checkpoint("via_btc_watch", ScanCheckpoint::at(9, source_hash(9)))
+        .await?;
+    storage.via_l1_block_dal().insert_l1_block(10, source_hash(10).to_string()).await?;
+    storage
+        .via_transactions_dal()
+        .insert_transaction(L1ToL2Transaction {
+            priority_id: 1,
+            tx_id: H256::repeat_byte(3),
+            receiver: "pending".into(),
+            value: 10_000,
+            calldata: vec![],
+            canonical_tx_hash: H256::repeat_byte(4),
+            l1_block_number: 10,
+        })
+        .await?;
+    storage.via_l1_block_dal().insert_reorg_metadata(10, 0).await?;
+    let before = snapshot(&mut storage).await?;
+    let error = reverter(pool).loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.to_string().contains("does not cover"), "{error:#}");
+    assert_eq!(snapshot(&mut storage).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unproved_or_dependent_checkpoint_cannot_release_the_marker() -> anyhow::Result<()> {
     let saved = ScanCheckpoint::at(9, source_hash(9));
     let dependent = ScanCheckpoint {

@@ -9,10 +9,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use via_btc_client::{client::BitcoinClient, indexer::BitcoinInscriptionIndexer};
 use via_main_node_reorg_detector::ViaMainNodeReorgDetector;
-use via_test_utils::{
-    bitcoin_chain::{self, inscription, packed_version},
-    bitcoin_rpc::BitcoinRpcServer,
-};
+use via_test_utils::{bitcoin_chain, bitcoin_rpc::BitcoinRpcServer};
 use zksync_config::{configs::via_reorg_detector::ViaReorgDetectorConfig, ViaBtcWatchConfig};
 use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use zksync_types::{
@@ -92,16 +89,8 @@ impl BitcoinFixture {
         bitcoin_chain::deposit(&self.wallets.bridge)
     }
 
-    fn upgrade(&self) -> Transaction {
-        let proposal = inscription(
-            b"SystemContractUpgradeProposal",
-            vec![packed_version(ProtocolVersionId::Version28), vec![2; 32], vec![3; 32], vec![4; 32]],
-        );
-        let mut payload = b"VIA_PROTOCOL:UPGRADE\0".to_vec();
-        payload.extend(proposal.compute_txid().to_byte_array());
-        let mut chain = self.chain.lock().unwrap();
-        chain.base.transactions.insert(proposal.compute_txid().to_string(), proposal);
-        chain.base.approval(&self.wallets.governance, &payload)
+    fn upgrade(&self, version: ProtocolSemanticVersion) -> Transaction {
+        self.chain.lock().unwrap().base.upgrade(&self.wallets.governance, version)
     }
 
     fn governance_update(&self) -> (Transaction, Address) {
@@ -484,6 +473,45 @@ async fn external_execution_ahead_of_the_watch_blocks_header_cleanup() -> anyhow
             "SELECT l1_batch_number, l1_block_number FROM transactions WHERE is_priority AND miniblock_number=8"
         ).fetch_one(storage.conn()).await?;
         assert_eq!(row, (batch, height));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_refuses_reader_effects_ahead_of_the_saved_block() -> anyhow::Result<()> {
+    for rotation in [false, true] {
+        let fixture = BitcoinFixture::empty_blocks(1)?;
+        let effect = if rotation { fixture.governance_update().0 } else { fixture.deposit() };
+        fixture.block(2, 0, vec![effect]);
+        let (pool, mut storage, mut reader) = fixture.seeded_reader(!rotation).await?;
+        let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+        reader.loop_iteration(&mut storage).await?;
+        let complete = storage.via_indexer_dal().watch_checkpoint().await?;
+        storage
+            .via_indexer_dal()
+            .advance_checkpoint("via_btc_watch", saved, &Default::default())
+            .await?;
+        let err = via_node_storage_init::initialize_storage(
+            pool.clone(),
+            fixture.client("restart"),
+            None,
+            ViaBtcWatchConfig::for_tests(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not cover"), "{err:#}");
+        assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?, saved);
+        storage
+            .via_indexer_dal()
+            .advance_checkpoint("via_btc_watch", complete, &Default::default())
+            .await?;
+        via_node_storage_init::initialize_storage(
+            pool,
+            fixture.client("reconciled"),
+            None,
+            ViaBtcWatchConfig::for_tests(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -894,6 +922,45 @@ async fn retired_governance_cannot_hold_progress_with_an_unmined_proposal() -> a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_stop_commit_retries_the_observed_replacement_after_a_switch_back(
+) -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::empty_blocks(1)?;
+    let (pool, mut storage, reader) = fixture.seeded_reader(true).await?;
+    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+    fixture.block(1, 1, vec![]);
+    // The sequence exposes the attempted commit even though the trigger rolls it back.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE stop_attempts;
+         CREATE FUNCTION reject_first_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('stop_attempts') = 1 THEN
+                 PERFORM pg_advisory_xact_lock(761);
+                 RAISE EXCEPTION 'first stop refused';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER reject_stop AFTER INSERT ON via_l1_reorg
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_first_stop()",
+    )
+    .execute(storage.conn())
+    .await?;
+    let mut barrier = storage.start_transaction().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(761)").execute(barrier.conn()).await?;
+    let (stop, receiver) = watch::channel(false);
+    let run = tokio::spawn(reader.run(receiver));
+    wait_until(&pool, "SELECT is_called FROM stop_attempts").await?;
+    assert_eq!(fixture.block(1, 0, vec![]), saved.block.hash);
+    let requests = fixture.chain.lock().unwrap().requests.len();
+    barrier.commit().await?;
+    wait_until(&pool, "SELECT EXISTS(SELECT 1 FROM via_l1_reorg)").await?;
+    stop.send(true)?;
+    timeout(Duration::from_secs(5), run).await???;
+    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
+    assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inflight_sender_stop_blocks_the_reader_even_after_bitcoin_switches_back(
 ) -> anyhow::Result<()> {
     use via_btc_client::traits::BitcoinOps;
@@ -914,12 +981,11 @@ async fn inflight_sender_stop_blocks_the_reader_even_after_bitcoin_switches_back
     let requests = fixture.chain.lock().unwrap().requests.len();
     let owner = BTC_WATCH_OWNER.begin(&mut storage).await?;
     let period = Duration::from_millis(10);
-    let blocked =
-        ViaIndexerDal::retry_inscription_stop(&pool, failure, period, std::future::ready(()));
+    let blocked = ViaIndexerDal::retry_displacement(&pool, failure, period, std::future::ready(()));
     let pending = timeout(Duration::from_secs(2), blocked).await?.unwrap_err();
     owner.commit().await?;
     let retry =
-        ViaIndexerDal::retry_inscription_stop(&pool, pending, period, std::future::pending::<()>());
+        ViaIndexerDal::retry_displacement(&pool, pending, period, std::future::pending::<()>());
     timeout(Duration::from_secs(5), retry).await??;
     assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
     assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
@@ -927,11 +993,37 @@ async fn inflight_sender_stop_blocks_the_reader_even_after_bitcoin_switches_back
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patch_approval_pauses_the_whole_scan_without_losing_the_registered_version(
+) -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::empty_blocks(1)?;
+    let current = ProtocolSemanticVersion::new(ProtocolVersionId::Version27, 0.into());
+    let patch = ProtocolSemanticVersion::new(current.minor, 1.into());
+    fixture.block(2, 0, vec![fixture.deposit(), fixture.upgrade(patch)]);
+    let (pool, mut storage, mut reader) = fixture.seeded_reader(true).await?;
+    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
+    for _ in 0..2 {
+        let err = reader.loop_iteration(&mut storage).await.unwrap_err();
+        assert!(format!("{err:#}").contains("patch upgrade"), "{err:#}");
+        assert_eq!(storage.protocol_versions_dal().latest_semantic_version().await?, Some(current));
+        assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?, saved);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transactions")
+                .fetch_one(storage.conn())
+                .await?,
+            0
+        );
+        reader = fixture.reader_for_role(pool.clone(), true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_commit_rolls_back_deposit_wallet_and_upgrade_then_same_reader_retries(
 ) -> anyhow::Result<()> {
     let fixture = BitcoinFixture::new()?;
     let deposit = fixture.deposit();
-    let upgrade = fixture.upgrade();
+    let upgrade =
+        fixture.upgrade(ProtocolSemanticVersion::new(ProtocolVersionId::Version28, 0.into()));
     let (wallet_update, new_governance) = fixture.governance_update();
     fixture.block(1, 0, vec![]);
     fixture.block(2, 0, vec![deposit.clone(), wallet_update, upgrade]);

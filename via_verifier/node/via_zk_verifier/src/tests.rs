@@ -834,7 +834,7 @@ async fn run_until_waiting(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_releases_reader_ownership_while_bitcoin_is_still_checking() {
-    for delayed in [1, 2] {
+    for delayed in [1, 2, 3] {
         let mut fixture = lifecycle_fixture(true, false).await;
         let mut observer = fixture.verifier.pool.connection().await.unwrap();
         let before = durable_effects(&mut observer).await;
@@ -995,6 +995,43 @@ async fn shutdown_preserves_a_replacement_seen_before_or_after_proof_verificatio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verifier_rechecks_bitcoin_after_waiting_to_write_the_deposit() -> anyhow::Result<()> {
+    for replaced in [false, true] {
+        let mut fixture = lifecycle_fixture(true, false).await;
+        let mut observer = fixture.verifier.pool.connection().await?;
+        let mut blocker = fixture.verifier.pool.connection().await?;
+        let mut worker = fixture.verifier.pool.connection().await?;
+        let before = durable_effects(&mut observer).await;
+        let mut lock = blocker.start_transaction().await?;
+        sqlx::query("SELECT canonical_tx_hash FROM via_transactions FOR UPDATE")
+            .fetch_all(lock.conn())
+            .await?;
+        let attempt = fixture.verifier.loop_iteration(&mut worker);
+        tokio::pin!(attempt);
+        wait_for_blocked_query(&mut attempt, &mut observer, &mut lock, "%UPDATE%via_transactions%")
+            .await;
+        if replaced {
+            fixture.chain.lock().unwrap().block(1, 1, vec![]);
+        } else {
+            fixture.chain.lock().unwrap().block(2, 0, vec![]);
+        }
+        lock.commit().await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), attempt).await?;
+        if replaced {
+            assert!(result.unwrap_err().is::<zksync_types::btc_block::ReplacedBlock>());
+        } else {
+            result?;
+        }
+        assert_eq!(
+            observer.via_l1_block_dal().has_reorg_in_progress().await?,
+            replaced.then_some((1, 0))
+        );
+        assert_eq!(durable_effects(&mut observer).await, before);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_a_post_marker_database_wait_rolls_back_all_effects() {
     let fixture = lifecycle_fixture(true, false).await;
     let pool = fixture.verifier.pool.clone();
@@ -1038,6 +1075,34 @@ async fn initialize(
         dev_mode,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_refuses_future_wallets_and_pending_verifier_deposits() -> anyhow::Result<()> {
+    for rotation in [false, true] {
+        let fixture = lifecycle_fixture(true, false).await;
+        let pool = fixture.verifier.pool.clone();
+        let mut storage = pool.connection().await?;
+        if rotation {
+            let mut wallets = storage.via_indexer_dal().watch_wallets().await?;
+            wallets.bridge = via_test_utils::bitcoin_chain::p2wpkh(11);
+            storage.via_indexer_dal().insert_wallets(&wallets.try_into()?, 2).await?;
+        } else {
+            let result = sqlx::query(
+                "UPDATE via_transactions SET l1_block_number=2 WHERE l1_batch_number IS NULL",
+            )
+            .execute(storage.conn())
+            .await?;
+            assert_eq!(result.rows_affected(), 1);
+        }
+        let before = durable_effects(&mut storage).await;
+        let err = initialize(pool, fixture.client, true).await.unwrap_err();
+        assert!(err.to_string().contains("does not cover"), "{err:#}");
+        assert_eq!(durable_effects(&mut storage).await, before);
+        assert!(storage.via_indexer_dal().ensure_watch_coverage(Some(1)).await.is_err());
+        storage.via_indexer_dal().ensure_watch_coverage(Some(2)).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

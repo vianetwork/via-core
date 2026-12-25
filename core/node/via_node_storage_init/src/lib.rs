@@ -6,7 +6,10 @@ use via_btc_client::{
     client::{BitcoinClient, CheckpointStatus},
 };
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
-use zksync_dal::{via_indexer_dal::BTC_WATCH_OWNER, ConnectionPool, Core, CoreDal};
+use zksync_dal::{
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    ConnectionPool, Core, CoreDal,
+};
 use zksync_types::via_wallet::SystemWallets;
 
 const MODULE: &str = "via_btc_watch";
@@ -26,10 +29,12 @@ pub async fn initialize_storage(
         let status =
             client.check_restart(position, &config, pending.map(|(height, _)| height)).await?;
         if let CheckpointStatus::Replaced(block) = status {
-            tx.via_indexer_dal().record_displaced_checkpoint(block).await?;
-            tx.commit().await?;
+            ViaIndexerDal::commit_displacement(tx, block)
+                .await
+                .context("Bitcoin recovery marker unconfirmed. Reconcile before restart.")?;
             return Err(block.replaced());
         }
+        tx.via_indexer_dal().ensure_watch_coverage(Some(position.block.height)).await?;
         let wallets = tx.via_indexer_dal().wallets_at(position.block.height).await?;
         tx.commit().await?;
         return Ok(wallets);
@@ -38,11 +43,10 @@ pub async fn initialize_storage(
     let genesis =
         genesis.context("Missing Bitcoin watch checkpoint. Preserve the store and reconcile.")?;
     ensure!(
-        pending.is_none()
-            && tx.via_l1_block_dal().get_last_l1_block().await?.is_none()
-            && tx.via_indexer_dal().get_system_wallets_raw(i64::MAX).await?.is_none(),
+        pending.is_none() && tx.via_l1_block_dal().get_last_l1_block().await?.is_none(),
         "Bitcoin state exists without a checkpoint. Preserve the store and reconcile."
     );
+    tx.via_indexer_dal().ensure_watch_coverage(None).await?;
     let (state, position) =
         ViaBootstrap::new(client.clone(), genesis).process_bootstrap_messages().await?;
     tx.via_indexer_dal().init_from_bootstrap(MODULE, &state, position).await?;

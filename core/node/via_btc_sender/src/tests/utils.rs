@@ -139,7 +139,7 @@ pub async fn get_inscription_manager_mock(
     }
     indexer.insert_wallets(&SystemWalletsDetails::try_from(wallets).unwrap(), 1).await.unwrap();
     drop(db);
-    Result::unwrap(ViaBtcInscriptionManager::new(inscriber, pool, config).await)
+    ViaBtcInscriptionManager::new(inscriber, pool, config, 0)
 }
 
 pub struct ViaAggregatorTest {

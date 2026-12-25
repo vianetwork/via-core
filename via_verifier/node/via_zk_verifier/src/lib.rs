@@ -17,7 +17,8 @@ use via_da_client::{pubdata::Pubdata, types::L2_BOOTLOADER_CONTRACT_ADDR};
 use via_da_dispatcher_lib::blob::find_wrapped_proof;
 use via_verification::{decode_prove_batch_data, verify_proof, ProveBatchData};
 use via_verifier_dal::{
-    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_state::sync::ViaState;
 use via_verifier_types::protocol_version::check_if_supported_sequencer_version;
@@ -98,7 +99,9 @@ impl ViaVerifier {
                         .downcast_ref::<NoVerdict>()
                         .map_or(NoVerdictReason::Unclassified, |nv| nv.reason);
                     METRICS.non_verdicts[&reason].inc();
-                    tracing::error!("Failed to process via_zk_verifier: {err:#}")
+                    tracing::error!("Failed to process via_zk_verifier: {err:#}");
+                    drop(storage);
+                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -165,35 +168,43 @@ impl ViaVerifier {
                 result = work => result?,
             };
 
-            // Bitcoin may replace blocks at unchanged heights during proof verification.
-            match self.state.synchronized_checkpoint_until(&mut owner, &mut stop).await {
-                Ok(Some(current)) if current == checkpoint => {}
-                Ok(_) => {
-                    tracing::info!(
-                        "Skipped proof verdict for batch {l1_batch_number}. The Bitcoin checkpoint changed or the reader is paused."
-                    );
-                    return Ok(());
+            let write = async {
+                if owner.via_indexer_dal().ready_watch_checkpoint().await? != Some(checkpoint)
+                    || !self.state.is_caught_up(checkpoint).await?
+                {
+                    return Ok::<_, anyhow::Error>(false);
                 }
-                Err(error) => {
-                    // Confirmed replacements leave recovery markers pending until commit.
-                    owner.commit().await?;
-                    return Err(error);
+                // A verdict can wait on deposit or vote locks after the proof check.
+                // Keep the watch owner while undoing stale writes and recording a replacement.
+                let mut staged = owner.start_transaction().await?;
+                let approved = record_approval(
+                    &mut staged,
+                    l1_batch_number,
+                    db_raw_tx_id,
+                    approval,
+                    &pubdata,
+                    upgrade_tx_hash_opt,
+                    wallets.verifiers.len(),
+                )
+                .await?;
+                if !approved || !self.state.is_caught_up(checkpoint).await? {
+                    return Ok(false);
                 }
-            }
-            let write = record_approval(
-                &mut owner,
-                l1_batch_number,
-                db_raw_tx_id,
-                approval,
-                &pubdata,
-                upgrade_tx_hash_opt,
-                wallets.verifiers.len(),
-            );
-            let committed = tokio::select! {
-                biased;
-                _ = &mut stop => return Ok(()),
-                result = write => result?,
+                staged.commit().await?;
+                Ok(true)
             };
+            let result = tokio::select! {
+                biased;
+                result = write => result,
+                _ = &mut stop => return Ok(()),
+            };
+            if let Some(zksync_types::btc_block::ReplacedBlock(block)) =
+                result.as_ref().err().and_then(|error| error.downcast_ref())
+            {
+                ViaIndexerDal::commit_displacement(owner, *block).await?;
+                return result.map(|_| ());
+            }
+            let committed = result?;
             owner.commit().await?;
             if committed {
                 if approval == Approval::DevAccepted {

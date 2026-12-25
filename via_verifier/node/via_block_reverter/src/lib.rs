@@ -2,7 +2,10 @@ use std::{ops::Mul, sync::Arc};
 
 use anyhow::Context;
 use via_btc_client::client::BitcoinClient;
-use via_verifier_dal::{via_indexer_dal::BTC_WATCH_OWNER, Verifier, VerifierDal};
+use via_verifier_dal::{
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Verifier, VerifierDal,
+};
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 use zksync_dal::{Connection, ConnectionPool};
 use zksync_types::btc_block::ReplacedBlock;
@@ -52,7 +55,9 @@ impl ViaVerifierBlockReverter {
                 Ok(()) => { /* everything went fine */ }
                 Err(err) => {
                     METRICS.errors.inc();
-                    tracing::error!("Verifier block reverter failed: {err}");
+                    tracing::error!("Verifier block reverter failed: {err:#}");
+                    drop(storage);
+                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -101,10 +106,10 @@ impl ViaVerifierBlockReverter {
             l1_batch_number == 0,
             "Bitcoin recovery stopped. Batch {l1_batch_number} is affected beyond the verifier checkpoint."
         );
+        transaction.via_indexer_dal().ensure_watch_coverage(Some(saved.block.height)).await?;
         if let Err(err) = self.client.confirm_progress(Some(saved), saved, 0).await {
             let replaced = err.downcast::<ReplacedBlock>()?;
-            transaction.via_indexer_dal().record_displaced_checkpoint(replaced.0).await?;
-            transaction.commit().await?;
+            ViaIndexerDal::commit_displacement(transaction, replaced.0).await?;
             return Err(replaced.into());
         }
         let keep = l1_block_number - 1;
