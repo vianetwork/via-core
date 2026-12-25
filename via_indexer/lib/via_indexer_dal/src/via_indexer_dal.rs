@@ -8,6 +8,7 @@ use zksync_db_connection::{
 use crate::Indexer;
 
 mod ancestry;
+mod coverage;
 mod publication;
 mod repair;
 pub use ancestry::PaymentCounts;
@@ -28,11 +29,7 @@ impl ViaIndexerDal<'_, '_> {
     zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
     pub async fn reset_blocks(&mut self) -> anyhow::Result<()> {
-        let result = sqlx::query!("SELECT id FROM history_repairs WHERE published_at IS NULL")
-            .instrument("check_pending_repair")
-            .fetch_optional(self.storage)
-            .await?;
-        anyhow::ensure!(result.is_none(), "History repair is pending. Preserve both copies.");
+        self.ensure_no_repair().await?;
         sqlx::query!("DELETE FROM history_blocks")
             .instrument("reset_history_blocks")
             .execute(self.storage)

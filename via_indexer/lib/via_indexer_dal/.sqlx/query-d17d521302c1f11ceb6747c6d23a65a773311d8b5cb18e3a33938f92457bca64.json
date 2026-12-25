@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH actual AS (\n                SELECT * FROM history_effects WHERE height >= $1\n            ), expected AS (\n                SELECT height, deposits, withdrawals, wallets, effect_hash FROM history_blocks\n                WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL\n            ), coverage AS (\n                SELECT max(a.height) AS newest, coalesce(bool_or(\n                    (a.deposits, a.withdrawals, a.wallets, a.effect_hash)\n                        IS DISTINCT FROM (e.deposits, e.withdrawals, e.wallets, e.effect_hash)\n                ), FALSE) AS mismatch\n                FROM actual a FULL JOIN expected e USING (height)\n            ), path AS (\n                SELECT *, lag(hash) OVER (ORDER BY height) AS prev FROM history_blocks\n            )\n            SELECT\n                EXISTS(SELECT 1 FROM indexer_metadata) AS \"metadata!\",\n                EXISTS(SELECT 1 FROM via_wallets WHERE l1_block_number <= 0) AS \"undated!\",\n                (SELECT newest FROM coverage) AS newest,\n                (SELECT mismatch FROM coverage) AS \"mismatch!\",\n                count(*) AS \"headers!\", min(height) AS first, max(height) AS last,\n                max(height) FILTER (WHERE deposits IS NOT NULL) AS scanned,\n                count(deposits) AS \"processed!\",\n                coalesce(bool_or(prev IS NOT NULL AND parent_hash <> prev), FALSE) AS \"broken!\",\n                EXISTS(SELECT 1 FROM history_blocks b\n                       WHERE b.required_height IS NOT NULL AND (b.deposits IS NULL OR NOT EXISTS (\n                           SELECT 1 FROM history_blocks r\n                           WHERE (r.height, r.hash) = (b.required_height, b.required_hash)\n                       ))) AS \"missing_dependency!\"\n            FROM path\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "metadata!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "undated!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "newest",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "mismatch!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "headers!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "first",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "last",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "scanned",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "processed!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "broken!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 10,
+        "name": "missing_dependency!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d17d521302c1f11ceb6747c6d23a65a773311d8b5cb18e3a33938f92457bca64"
+}

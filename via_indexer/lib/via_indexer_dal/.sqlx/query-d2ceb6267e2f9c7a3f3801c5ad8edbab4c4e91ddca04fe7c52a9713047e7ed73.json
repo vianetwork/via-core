@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash\n             FROM via_history_rebuild.indexer_metadata c\n             JOIN history_repairs p USING (module, repair_token, replay_from)\n             JOIN indexer_metadata m USING (module, repair_token)\n             WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped AND NOT c.stopped\n               AND p.replay_from = $2 AND p.replay_from BETWEEN 1 AND p.target\n               AND c.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_indexer_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_indexer_l1_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "required_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "required_l1_hash",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "d2ceb6267e2f9c7a3f3801c5ad8edbab4c4e91ddca04fe7c52a9713047e7ed73"
+}

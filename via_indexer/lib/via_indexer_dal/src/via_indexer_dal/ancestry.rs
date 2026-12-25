@@ -58,17 +58,22 @@ impl ViaIndexerDal<'_, '_> {
         let result = sqlx::query!(
             r#"
             INSERT INTO history_blocks AS old
-                (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash)
-            SELECT h, hash, parent, deposits, withdrawals,
-                   CASE WHEN h = $6 THEN (SELECT count(*)::int FROM via_wallets WHERE l1_block_number = $6)
-                        WHEN h < $6 THEN 0 END,
+                (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash, effect_hash)
+            SELECT h, hash, parent, b.deposits, b.withdrawals,
+                   CASE WHEN h <= $6 THEN coalesce(e.wallets, 0)::int END,
                    CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END,
-                   CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END
+                   CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END,
+                   e.effect_hash
             FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])
                 AS b(h, hash, parent, deposits, withdrawals)
+            LEFT JOIN history_effects e ON e.height = h AND e.height BETWEEN ($1)[1] AND $6
+            WHERE h > $6 OR (b.deposits = coalesce(e.deposits, 0)
+                         AND b.withdrawals = coalesce(e.withdrawals, 0)
+                         AND (h = $6 OR coalesce(e.wallets, 0) = 0))
             ON CONFLICT (height) DO UPDATE SET
                 deposits = EXCLUDED.deposits, withdrawals = EXCLUDED.withdrawals, wallets = EXCLUDED.wallets,
-                required_height = EXCLUDED.required_height, required_hash = EXCLUDED.required_hash
+                required_height = EXCLUDED.required_height, required_hash = EXCLUDED.required_hash,
+                effect_hash = EXCLUDED.effect_hash
             WHERE old.hash = EXCLUDED.hash AND old.parent_hash = EXCLUDED.parent_hash
               AND old.deposits IS NULL
             "#,

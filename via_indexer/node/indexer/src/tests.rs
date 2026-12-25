@@ -206,6 +206,12 @@ fn bridge_proposal(old: &SystemWallets) -> (Chain, ViaGenesisConfig, Transaction
     (chain, genesis, proposal, approval)
 }
 
+fn mined_bridge_proposal(old: &SystemWallets) -> (Chain, ViaGenesisConfig, Transaction) {
+    let (mut chain, genesis, proposal, approval) = bridge_proposal(old);
+    chain.block(2, 0, vec![proposal]);
+    (chain, genesis, approval)
+}
+
 fn taproot(seed: u8) -> Address {
     Address::p2tr(&Secp256k1::new(), keypair(seed).x_only_public_key().0, None, Network::Regtest)
 }
@@ -272,8 +278,12 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
     let original = active.lock().unwrap().canonical.clone();
     active.lock().unwrap().block(1, 1, vec![]);
     let error = reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
-    assert!(error.is::<ReplacedBlock>(), "{error:#}");
-    assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+    let startup = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    for failure in [error, startup] {
+        assert!(failure.is::<ReplacedBlock>(), "{failure:#}");
+        assert!(format!("{failure:#}").contains("commit rejected"), "{failure:#}");
+    }
+    assert!(!fixture.stopped().await?);
     active.lock().unwrap().canonical = original;
 
     fixture.allow_commit().await?;
@@ -800,8 +810,7 @@ async fn a_changed_successor_stops_history_even_if_the_proposal_returns() -> any
 #[tokio::test]
 async fn a_changed_ancestor_of_the_saved_block_stops_history() -> anyhow::Result<()> {
     let old = fixture_wallets();
-    let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
-    chain.block(2, 0, vec![proposal]);
+    let (mut chain, genesis, approval) = mined_bridge_proposal(&old);
     chain.block(3, 0, vec![]);
     chain.block(4, 0, vec![]);
     let saved = chain.checkpoint(4).block;

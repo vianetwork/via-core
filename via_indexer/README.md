@@ -39,21 +39,23 @@ recover.
 
 When rehearsing a restore, compare the schema as well as the rows. On PostgreSQL 18, a copied `NOT NULL` constraint can
 take the original name during restore. The history migrations give colliding copies distinct names so the restored
-catalog matches the backup. Apply both migrations before taking the new backup.
+catalog matches the backup. Apply all pending history migrations before taking the new backup.
 
 - **New store.** An empty history starts at the configured bootstrap block.
 - **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
   rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
   for a second copy, indexes and transaction logs. Keep the same bootstrap configuration during a repair.
+- **Existing block ledger without checksums.** Preserve it for comparison. The migration leaves missing evidence empty.
+  A repair already in progress without a matching identifier needs manual reconciliation.
 - **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
   hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
   repair records also requires investigation.
 
 The migration owner needs permission to create a schema. Before startup, verify that the history writer can use both
-schemas and their sequences. It needs to read and insert history and archive rows, update checkpoints and repairs, and
-delete replaced and temporary rows. The reader moves the old rows into the archive in the same transaction that
-publishes the new ones. It does not need `TRUNCATE`. Rehearse this with the intended service role. Ordinary API queries
-continue to read the original tables.
+schemas and their sequences and read both `history_effects` views. It needs to read and insert history and archive rows,
+update checkpoints and repairs, and delete replaced and temporary rows. The reader moves the old rows into the archive
+in the same transaction that publishes the new ones. It does not need `TRUNCATE`. Rehearse this with the intended
+service role. Ordinary API queries continue to read the original tables.
 
 ### What changes during a repair
 
@@ -66,9 +68,10 @@ requires rechecking 43. The reader replays the affected blocks in batches and ve
 A second fork can change where replay must start.
 
 If the saved position is 41 and the database contains a payment from 43, startup pauses ordinary scans and starts an
-independent rebuild. It also checks payment and wallet counts by block and can find a missing earlier payment. These
-checks can read every history row. They cannot detect all damage, such as a changed amount with the same number of
-payments at the same height. Always restore one complete snapshot.
+independent rebuild. Startup and publication can read every history row. The reader checks counts and
+[checksums](../docs/adr/0027-check-payment-history-before-resuming-a-repair.md) so a changed amount or transaction can
+be detected even when the number of payments stays the same. Restore both schemas from one consistent snapshot. The
+checks cannot prove the origin of a backup or detect an omission by the original reader.
 
 The rebuild must agree on every payment, wallet and block through 41, including evidence from later blocks that
 influenced a wallet decision. If it agrees, the reader archives the rows after 41 and publishes the replayed rows. If a
@@ -102,15 +105,25 @@ WHERE module = 'l1_indexer';
 
 Run this read-only query on the history database after migrating. A pending repair keeps `stopped = true`. The visible
 scan position stays fixed while the replay height advances toward its target. A conflict requires a person. If there is
-a stop without a pending repair, preserve the database and logs for investigation.
+a stop without a pending repair, or a repair and replay with different identifiers or starting heights, preserve the
+database and logs for investigation. A replay has no position until the reader has prepared its first batch.
 
 ```sql
 SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_from,
-       r.last_indexer_l1_block AS replay_height, p.target, p.conflict, p.started_at
+       r.last_indexer_l1_block AS replay_height, p.target, p.conflict, p.started_at,
+       m.stopped AND p.repair_token = m.repair_token AS stop_matches,
+       p.repair_token = r.repair_token AND p.replay_from = r.replay_from AS replay_matches
 FROM history_repairs p
+LEFT JOIN indexer_metadata m USING (module)
 LEFT JOIN via_history_rebuild.indexer_metadata r USING (module)
 WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
 ```
+
+### Startup or scanning reports `Bitcoin history stop unconfirmed`
+
+Hold automatic restarts. A write failure can leave no stop in the database even though the reader saw a replacement. A
+lost commit reply can also leave a committed stop. Preserve the logs, check the saved position and repair together, and
+reconcile the affected branch before restarting. Seeing the original block again is insufficient.
 
 ### A saved block was replaced
 

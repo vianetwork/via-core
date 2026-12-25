@@ -1,6 +1,8 @@
 use super::*;
 use crate::withdrawal_restart::payment;
 
+mod restores;
+
 impl Fixture {
     async fn two_deposits() -> anyhow::Result<(Self, Arc<std::sync::Mutex<Chain>>, Transaction)> {
         let old = fixture_wallets();
@@ -117,7 +119,7 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
     let Some(History::Repair(repair)) = dal.history(module).await? else {
         panic!("missing pending repair")
     };
-    let next = dal.replay_position(module).await?;
+    let next = dal.replay_position(&repair).await?;
     dal.publish_replay(&repair, next).await?;
     assert_eq!(fixture.deposits().await?, [old]);
     let mut other = fixture.pool.connection().await?;
@@ -328,10 +330,9 @@ async fn verified_restore_replaces_only_after_checking_the_saved_payments() -> a
 #[tokio::test]
 async fn mixed_restore_archives_an_abandoned_wallet_and_both_later_outputs() -> anyhow::Result<()> {
     let old = fixture_wallets();
-    let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
+    let (mut chain, genesis, approval) = mined_bridge_proposal(&old);
     let start = chain.checkpoint(1);
     let outputs = payment(&mut chain, &old.bridge, &[1, 2]);
-    chain.block(2, 0, vec![proposal]);
     chain.block(3, 0, vec![approval, outputs]);
     let (fixture, source) = Fixture::switchable(chain, genesis).await?;
     fixture.scan(&[3]).await?;
@@ -433,5 +434,31 @@ async fn a_missing_earlier_deposit_keeps_both_histories_for_inspection() -> anyh
             .await?;
     assert_eq!(copy, id);
     assert!(fixture.initializer(false).indexer_wallets().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wallet_read_failure_keeps_a_proved_stop_across_restart() -> anyhow::Result<()> {
+    let (fixture, source, _) = Fixture::two_deposits().await?;
+    let original = source.lock().unwrap().canonical.clone();
+    let mut storage = fixture.pool.connection().await?;
+    let bridge = fixture_wallets().bridge.to_string();
+    fixture.initializer(false).indexer_wallets().await?;
+    assert!(!fixture.stopped().await?);
+    sqlx::query("UPDATE via_wallets SET address = 'invalid' WHERE address = $1")
+        .bind(&bridge)
+        .execute(storage.conn())
+        .await?;
+    source.lock().unwrap().block(3, 21, vec![]);
+    fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(fixture.stopped().await?);
+    source.lock().unwrap().canonical = original;
+    sqlx::query("UPDATE via_wallets SET address = $1 WHERE address = 'invalid'")
+        .bind(bridge)
+        .execute(storage.conn())
+        .await?;
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("original branch returned"), "{error:#}");
+    assert!(fixture.stopped().await?);
     Ok(())
 }

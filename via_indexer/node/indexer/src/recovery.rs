@@ -15,14 +15,13 @@ impl L1Indexer {
         mut transaction: Connection<'_, Indexer>,
         repair: Repair,
     ) -> anyhow::Result<()> {
-        let module = Self::module_name();
         let mut dal = transaction.via_indexer_dal();
         if repair.replay_from.is_none() {
             ensure!(!repair.rebuild, "Waiting for history bootstrap before rebuilding");
             return self.prepare_fork(transaction, &repair, repair.original).await;
         }
 
-        let saved = dal.replay_position(module).await?;
+        let saved = dal.replay_position(&repair).await?;
         let CheckpointStatus::Active(start) = self.indexer.client().check_checkpoint(saved).await?
         else {
             return self.prepare_fork(transaction, &repair, saved).await;
@@ -85,6 +84,10 @@ impl L1Indexer {
         staged: ScanCheckpoint,
     ) -> anyhow::Result<()> {
         let mut dal = transaction.via_indexer_dal();
+        dal.check_original(repair).await?;
+        if repair.replay_from.is_some() {
+            dal.check_replay(repair, staged).await?;
+        }
         let previous = if repair.rebuild {
             dal.use_rebuild().await?;
             staged

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH saved AS (\n                 SELECT * FROM indexer_metadata WHERE module = $1 AND NOT stopped FOR UPDATE\n             ), repair AS (\n                 INSERT INTO history_repairs\n                     (module, last_indexer_l1_block, updated_at, last_indexer_l1_hash,\n                      required_l1_block, required_l1_hash, stopped, rebuild, target, repair_token)\n                 SELECT module, last_indexer_l1_block, updated_at, last_indexer_l1_hash,\n                        required_l1_block, required_l1_hash, stopped, $2::bigint IS NOT NULL,\n                        coalesce($2, last_indexer_l1_block), gen_random_uuid()\n                 FROM saved RETURNING id, repair_token\n             )\n             UPDATE indexer_metadata SET stopped = TRUE, repair_token = repair.repair_token\n             FROM repair WHERE module = $1 RETURNING repair.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "32fd0e4b0f3b8c0b46ba13d517e88e9eee499dc179b0abe633fe70e2937278ec"
+}

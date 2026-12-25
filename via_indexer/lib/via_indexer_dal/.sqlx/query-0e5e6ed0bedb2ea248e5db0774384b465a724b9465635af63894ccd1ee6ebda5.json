@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE via_history_rebuild.indexer_metadata c\n             SET repair_token = p.repair_token, replay_from = p.replay_from\n             FROM public.history_repairs p\n             WHERE p.id = $1 AND c.module = p.module AND p.published_at IS NULL\n               AND p.repair_token IS NOT NULL AND p.replay_from IS NOT NULL\n               AND c.repair_token IS NULL AND c.replay_from IS NULL RETURNING c.module",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "module",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0e5e6ed0bedb2ea248e5db0774384b465a724b9465635af63894ccd1ee6ebda5"
+}

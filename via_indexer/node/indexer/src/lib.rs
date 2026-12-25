@@ -18,11 +18,11 @@ use via_btc_client::{
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
 use via_indexer_dal::{
-    via_indexer_dal::{History, HISTORY_OWNER},
+    via_indexer_dal::{History, ViaIndexerDal, HISTORY_OWNER},
     Connection, ConnectionPool, Indexer, IndexerDal,
 };
 use zksync_config::ViaBtcWatchConfig;
-use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
+use zksync_types::btc_block::{ReplacedBlock, ScanCheckpoint};
 
 #[derive(Debug, thiserror::Error)]
 #[error("Bitcoin history paused for replay")]
@@ -94,7 +94,7 @@ impl L1Indexer {
         let start = match self.indexer.client().check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
-                Self::stop(transaction, block).await?;
+                ViaIndexerDal::commit_displacement(transaction, module, block).await?;
                 return Err(block.replaced().context(ReplayPending));
             }
         };
@@ -110,7 +110,7 @@ impl L1Indexer {
             Ok(next) => next.block.height,
             Err(error) => {
                 let Some(ReplacedBlock(block)) = error.downcast_ref() else { return Err(error) };
-                Self::stop(transaction, *block).await?;
+                ViaIndexerDal::commit_displacement(transaction, module, *block).await?;
                 return Err(error.context(ReplayPending));
             }
         };
@@ -139,19 +139,6 @@ impl L1Indexer {
         self.indexer.client().confirm_progress(Some(saved), scan.checkpoint, 0).await?;
         effects.commit().await?;
         Ok(scan.checkpoint)
-    }
-
-    // Failed stop writes must end indexing before Bitcoin switches back.
-    async fn stop(
-        mut transaction: Connection<'_, Indexer>,
-        block: BitcoinBlock,
-    ) -> anyhow::Result<()> {
-        transaction
-            .via_indexer_dal()
-            .pause_history(Self::module_name(), None)
-            .await
-            .context(ReplacedBlock(block))?;
-        transaction.commit().await.context(ReplacedBlock(block))
     }
 
     pub fn module_name() -> &'static str {

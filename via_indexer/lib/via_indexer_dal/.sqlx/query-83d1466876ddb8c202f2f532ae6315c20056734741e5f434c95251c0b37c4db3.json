@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH retained AS (\n                   SELECT DISTINCT ON (role) role, address, tx_hash, l1_block_number FROM via_wallets\n                   WHERE NOT $2 AND l1_block_number < $1 ORDER BY role, l1_block_number DESC, id DESC\n               ), seed AS (\n                   SELECT * FROM via_history_rebuild.via_wallets WHERE l1_block_number < $1\n               )\n               SELECT EXISTS(SELECT 1 FROM retained a FULL JOIN seed b USING (role, address, tx_hash, l1_block_number)\n                             WHERE a.role IS NULL OR b.role IS NULL)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.deposits WHERE block_number < $1)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.withdrawals WHERE block_number < $1)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.history_blocks WHERE height < $1)\n                   OR (NOT $2 AND EXISTS (\n                       SELECT 1 FROM via_history_rebuild.history_blocks h\n                       WHERE height = $1 AND NOT EXISTS (\n                           SELECT 1 FROM history_blocks WHERE height = $1 - 1 AND hash = h.parent_hash\n                       )\n                   )) AS \"mismatch!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mismatch!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "83d1466876ddb8c202f2f532ae6315c20056734741e5f434c95251c0b37c4db3"
+}
