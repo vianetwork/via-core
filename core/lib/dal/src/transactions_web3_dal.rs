@@ -544,7 +544,7 @@ mod tests {
                 &tx_results,
                 U256::from(1),
                 ProtocolVersionId::latest(),
-                false,
+                crate::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();
@@ -798,7 +798,7 @@ mod tests {
                 &executed_txs,
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                crate::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();

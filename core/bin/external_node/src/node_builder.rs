@@ -209,16 +209,17 @@ impl ExternalNodeBuilder {
             Some(l2_shared_bridge_addr)
         };
 
+        let source = zksync_dal::transactions_dal::TransactionSource::External;
         let persistence_layer = OutputHandlerLayer::new(
             l2_legacy_shared_bridge_addr,
             self.config.optional.l2_block_seal_queue_capacity,
         )
-        .with_pre_insert_txs(true) // EN requires txs to be pre-inserted.
+        .with_transaction_source(source)
         .with_protective_reads_persistence_enabled(
             self.config.optional.protective_reads_persistence_enabled,
         );
 
-        let io_layer = ExternalIOLayer::new(self.config.required.l2_chain_id);
+        let io_layer = ExternalIOLayer::new(self.config.required.l2_chain_id, source);
 
         // We only need call traces on the external node if the `debug_` namespace is enabled.
         let save_call_traces = self

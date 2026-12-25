@@ -587,7 +587,7 @@ impl StateKeeperRunner {
                     ZkSyncStateKeeper::new(
                         Box::new(io),
                         Box::new(executor_factory),
-                        OutputHandler::new(Box::new(persistence.with_tx_insertion()))
+                        OutputHandler::new(Box::new(persistence.with_transaction_source(zksync_dal::transactions_dal::TransactionSource::External)))
                             .with_handler(Box::new(self.sync_state.clone())),
                         Arc::new(NoopSealer),
                         Arc::new(async_cache),
@@ -667,7 +667,7 @@ impl StateKeeperRunner {
                     ZkSyncStateKeeper::new(
                         Box::new(io),
                         Box::new(MockBatchExecutor),
-                        OutputHandler::new(Box::new(persistence.with_tx_insertion()))
+                        OutputHandler::new(Box::new(persistence.with_transaction_source(zksync_dal::transactions_dal::TransactionSource::External)))
                             .with_handler(Box::new(tree_writes_persistence))
                             .with_handler(Box::new(self.sync_state.clone())),
                         Arc::new(NoopSealer),
