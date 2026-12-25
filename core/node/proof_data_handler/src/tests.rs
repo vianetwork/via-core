@@ -128,25 +128,23 @@ async fn submit_tee_proof() {
 
     assert!(oldest_batch_number.is_none());
 
-    // there should be one SGX proof in the db now
+    for tee_type in [Some(TeeType::Sgx), None] {
+        let proofs = proof_db_conn
+            .tee_proof_generation_dal()
+            .get_tee_proofs(batch_number, tee_type)
+            .await
+            .unwrap();
 
-    let proofs = proof_db_conn
-        .tee_proof_generation_dal()
-        .get_tee_proofs(batch_number, Some(TeeType::Sgx))
-        .await
-        .unwrap();
-
-    assert_eq!(proofs.len(), 1);
-
-    let proof = &proofs[0];
-
-    assert_eq!(proof.proof.as_ref().unwrap(), &tee_proof_request.0.proof);
-    assert_eq!(proof.attestation.as_ref().unwrap(), &attestation);
-    assert_eq!(
-        proof.signature.as_ref().unwrap(),
-        &tee_proof_request.0.signature
-    );
-    assert_eq!(proof.pubkey.as_ref().unwrap(), &tee_proof_request.0.pubkey);
+        assert_eq!(proofs.len(), 1);
+        let proof = &proofs[0];
+        assert_eq!(proof.proof.as_ref().unwrap(), &tee_proof_request.0.proof);
+        assert_eq!(proof.attestation.as_ref().unwrap(), &attestation);
+        assert_eq!(
+            proof.signature.as_ref().unwrap(),
+            &tee_proof_request.0.signature
+        );
+        assert_eq!(proof.pubkey.as_ref().unwrap(), &tee_proof_request.0.pubkey);
+    }
 }
 
 // Mock SQL db with information about the status of the TEE proof generation
