@@ -27,5 +27,7 @@ sqlx.workspace = true
 
 via_indexer_dal.workspace = true
 
-
 [dev-dependencies]
+bitcoin.workspace = true
+serde_json.workspace = true
+via_test_utils.workspace = true

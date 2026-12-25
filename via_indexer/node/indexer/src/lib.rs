@@ -1,5 +1,7 @@
 mod message_processors;
 mod metrics;
+#[cfg(test)]
+mod withdrawal_restart;
 
 use std::sync::Arc;
 
@@ -56,7 +58,7 @@ impl L1Indexer {
 
         Ok(Self {
             config,
-            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::BestEffort),
+            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Required),
             pool,
             system_wallet_processor,
             message_processors,
@@ -125,6 +127,9 @@ impl L1Indexer {
             .await? as u32;
 
         let current_l1_block_number = self.indexer.fetch_block_height().await? as u32;
+        // Set both before scan: deferred scan shows as lag, restart does not.
+        METRICS.current_block_number.set(current_l1_block_number as usize);
+        METRICS.last_indexed_block_number.set(last_processed_bitcoin_block as usize);
         if current_l1_block_number <= last_processed_bitcoin_block {
             return Ok(());
         }
@@ -163,9 +168,6 @@ impl L1Indexer {
             .update_last_processed_l1_block(L1Indexer::module_name(), to_block)
             .await?;
 
-        METRICS
-            .current_block_number
-            .set(current_l1_block_number as usize);
         METRICS.last_indexed_block_number.set(to_block as usize);
 
         tracing::info!(
