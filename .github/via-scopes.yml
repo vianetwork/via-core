@@ -12,7 +12,7 @@ scopes:
   via-btc:       Bitcoin client, sender, watcher, checkpoint initialization and inscriptions
   via-da:        Data Availability (Celestia, etc.)
   via-verifier:  Verifier-specific logic and components
-  via-indexer:   Indexer-specific logic
+  via-indexer:   Payment history, indexer startup and recovery
   via-prover:    Prover-specific logic
   via-structural: Structural rules and linting (ast-grep)
   via-fmt:       Via formatting profiles and changed-line checks
