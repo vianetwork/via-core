@@ -89,9 +89,10 @@ height records admission. The node may have crashed before sending either transa
 work can wait indefinitely. Preserve the history even when neither transaction is visible to the local Bitcoin node. An
 earlier submission may still confirm.
 
-The verifier withholds a vote when its proof is replaced. Its signed bytes and funding inputs stay reserved. A new vote
-needs other funds. Before upgrading, reconcile any sends the previous version may have broadcast without recording, and
-investigate multiple attempts for a single unconfirmed request. Never delete an attempt to force a new signature.
+The verifier checks the proof again after sending the commit. If a replacement removed the vote, the verifier withholds
+the reveal. Its signed bytes and funding inputs stay reserved. A new vote needs other funds. Before upgrading, reconcile
+any sends the previous version may have broadcast without recording, and investigate multiple attempts for a single
+unconfirmed request. Never delete an attempt to force a new signature.
 
 ## Read-only checks
 
@@ -164,10 +165,11 @@ payment observations and holds. The temporary `via_btc_withdrawals` row records 
 exists, the verifier pauses voting, signing, submission and payment reconciliation. A wallet mismatch or unavailable
 Bitcoin evidence can also stop observation.
 
-Alert on `via_verifier_btc_watch_proof_continuity_blocked == 1`. Check the two rows above even if HTTP health is green.
-Preserve both positions, their required blocks, payment evidence and signing history. Keep Bitcoin block bodies
-available from the earlier position. A shorter local chain pauses recovery. A confirmed replacement affecting either
-position or its dependencies requires reconciliation.
+Alert on `via_verifier_btc_watch_proof_continuity_blocked == 1`. The gauge stays set while proofs catch up, even after
+the missing proof is restored. Check the two rows above even if HTTP health is green. Preserve both positions, their
+required blocks, payment evidence and signing history. Keep Bitcoin block bodies available from the earlier position. A
+shorter local chain pauses recovery. A confirmed replacement affecting either position or its dependencies requires
+reconciliation.
 
 Find out which proof is missing and why. A restart retries proof history in groups of up to 50 blocks, using the wallets
 at the start of each group. A persistent gap leaves the payment position intact and observation can continue. When both

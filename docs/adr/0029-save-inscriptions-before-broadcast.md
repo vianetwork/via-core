@@ -19,8 +19,14 @@ history row alone cannot establish that the node sent anything.
 
 Wait while the reveal is in the mempool or has too few confirmations. Confirmation requires an active Bitcoin block even
 at a configured depth of zero. If the lookup fails, repeat admission before any retry. Check the stored pair against its
-transaction IDs, wallet and message. Retry the same commit and reveal in order, even if the commit response is missing.
-A retry may be the first publication. Never reprice or replace a pair automatically.
+transaction IDs, wallet and message. A retry may be the first publication. Never reprice or replace a pair
+automatically.
+
+The commit funds the inscription. Only the reveal publishes the message. Let the reader advance while Bitcoin handles
+the commit. Even if that reply is lost, check the wallet, position, request and saved attempt again before the reveal. A
+proof replacement during the commit can therefore withhold the vote. The sender holds the reader lock through the reveal
+request so a local change cannot overtake publication. A slow reply can delay scanning. A later change cannot recall a
+transaction already handed to Bitcoin.
 
 The sender spends all available inputs. A positive `max_txs_in_flight` permits one unresolved request at a time. Zero
 disables dispatch. If a replacement proof removes the vote link, retain the signed pair and withhold it. Exclude its

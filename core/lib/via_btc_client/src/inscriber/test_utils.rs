@@ -31,6 +31,8 @@ pub struct MockBitcoinOpsConfig {
     pub fee_history: Vec<u64>,
     pub broadcasts: Option<Arc<MockBroadcasts>>,
     pub reveal_missing: bool,
+    /// Tests can inspect the database between Bitcoin accepting a transaction and replying.
+    pub reply_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 /// Keep the mock wallet and Bitcoin's receipts across sender restarts.
@@ -89,6 +91,10 @@ impl BitcoinOps for MockBitcoinOps {
             if broadcasts.lost_replies.contains(&sent.len()) {
                 return Err(types::BitcoinError::Rpc("Bitcoin reply lost".into()));
             }
+        }
+        if let Some(gate) = &self.config.reply_gate {
+            gate.wait().await;
+            gate.wait().await;
         }
         Ok(txid)
     }

@@ -196,10 +196,11 @@ admission. The reverter preserves votes, proofs, observations, signed attempts a
 beyond all consumed evidence when no batch is affected and the saved chain still matches. See the
 [read-only checks](../docs/via_guides/reorg.md#read-only-checks).
 
-The signer rechecks the scan position and wallets before submitting a nonce or share. The voter checks the Bitcoin chain
-and revalidates the scan position and wallets under the reader lock after preparing its inscription. Both use the last
-eligible block, `tip - block_confirmations`. A rotation can still be waiting for confirmations. A rotation or recovery
-marker cannot recall a message already handed to the network.
+The signer rechecks the scan position and wallets before submitting a nonce or share. The voter checks the Bitcoin
+chain, scan position, wallets and proof link before sending the commit and again before revealing its vote. A proof
+replacement can stop the reveal even after the commit is mined. The voter holds the reader lock through the reveal
+request. Both roles use the last eligible block, `tip - block_confirmations`. A rotation can still be waiting for
+confirmations. A rotation or recovery marker cannot recall a message already handed to the network.
 
 When a proof is missing, the reader can still record payments and hold the funds. While the
 [temporary payment position](../docs/via_guides/reorg.md#verifier-progress-and-proof-gap-pause) exists, the verifier
