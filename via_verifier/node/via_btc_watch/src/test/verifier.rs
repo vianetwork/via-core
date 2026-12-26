@@ -70,12 +70,25 @@ async fn vote(storage: &mut Connection<'_, Verifier>, accepted: bool) -> anyhow:
     Ok(())
 }
 
-async fn verify_chain(storage: &mut Connection<'_, Verifier>, expected: u32) -> anyhow::Result<()> {
-    let status = storage.via_votes_dal().verify_canonical_chain().await?;
-    assert!(status.is_valid && status.has_genesis && status.missing_batches.is_empty());
-    assert_eq!(status.max_batch_number, Some(expected));
-    assert_eq!(status.total_canonical_batches, i64::from(expected));
-    assert_eq!(status.min_batch_number, Some(1));
+async fn assert_proofs(
+    storage: &mut Connection<'_, Verifier>,
+    hashes: &[u8],
+) -> anyhow::Result<()> {
+    // A legacy rejection leaves the rejected branch beside its replacement.
+    let stored: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT l1_batch_number, prev_l1_batch_hash, l1_batch_hash
+         FROM via_votable_transactions
+         WHERE l1_batch_number = 1 OR l1_batch_status IS NOT FALSE
+         ORDER BY l1_batch_number",
+    )
+    .fetch_all(storage.conn())
+    .await?;
+    // The first hash is the parent of batch one.
+    let expected: Vec<_> = (1_i64..)
+        .zip(hashes.windows(2))
+        .map(|(number, pair)| (number, vec![pair[0]; 32], vec![pair[1]; 32]))
+        .collect();
+    assert_eq!(stored, expected);
     Ok(())
 }
 
@@ -92,7 +105,7 @@ async fn zero_is_skipped_and_replaying_genesis_does_not_duplicate_it() -> anyhow
             .await?,
         Some(1)
     );
-    verify_chain(&mut storage, 1).await
+    assert_proofs(&mut storage, &[0, 1]).await
 }
 
 #[tokio::test]
@@ -102,9 +115,9 @@ async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Resu
         proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1), (3, 3, 0), (4, 4, 3)], false).await;
     assert!(matches!(result, Err(MessageProcessorError::ProofContinuityGap(_))));
     assert!(!storage.via_votes_dal().batch_exists(3).await?);
-    verify_chain(&mut storage, 2).await?;
+    assert_proofs(&mut storage, &[0, 1, 2]).await?;
     proofs(&fixture, &mut storage, &[(3, 3, 2), (4, 4, 3), (5, 5, 4)], false).await?;
-    verify_chain(&mut storage, 5).await?;
+    assert_proofs(&mut storage, &[0, 1, 2, 3, 4, 5]).await?;
     for _ in 1..=5 {
         vote(&mut storage, true).await?;
     }
@@ -119,7 +132,7 @@ async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Resu
     let result = proofs(&fixture, &mut storage, &[(6, 6, 0), (7, 7, 6)], false).await;
     assert!(matches!(result, Err(MessageProcessorError::ProofContinuityGap(_))));
     assert!(!storage.via_votes_dal().batch_exists(6).await?);
-    verify_chain(&mut storage, 5).await
+    assert_proofs(&mut storage, &[0, 1, 2, 3, 4, 5]).await
 }
 
 #[tokio::test]
@@ -141,7 +154,7 @@ async fn replacing_a_verified_batch_cannot_orphan_an_executed_upgrade() -> anyho
     assert_eq!(storage.via_votes_dal().get_last_finalized_l1_batch().await?, Some(2));
     // Unverified descendants could not have executed that upgrade.
     proofs(&fixture, &mut storage, &[(3, 3, 2), (3, 13, 2)], false).await?;
-    verify_chain(&mut storage, 3).await
+    assert_proofs(&mut storage, &[0, 1, 2, 13]).await
 }
 
 #[tokio::test]
@@ -158,14 +171,14 @@ async fn either_parent_rejection_blocks_an_earlier_replacement() -> anyhow::Resu
         if finalized == Some(true) {
             result?;
             assert!(!storage.via_votes_dal().batch_exists(3).await?);
-            return verify_chain(&mut storage, 2).await;
+            return assert_proofs(&mut storage, &[0, 1, 12]).await;
         }
         assert!(matches!(
             result,
             Err(MessageProcessorError::ProofContinuityGap(gap))
                 if (gap.expected_batch, gap.observed_batch) == (4, 2)
         ));
-        assert!(storage.via_votes_dal().batch_exists(3).await?);
+        assert_proofs(&mut storage, &[0, 1, 2, 3]).await?;
     }
     Ok(())
 }
@@ -177,7 +190,7 @@ async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sib
     for count in [3, 4] {
         let (fixture, mut storage) = proof_store().await?;
         proofs(&fixture, &mut storage, &original[..count], false).await?;
-        verify_chain(&mut storage, count as u32).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 3, 4][..=count]).await?;
         for accepted in [true, true, false] {
             vote(&mut storage, accepted).await?;
         }
@@ -187,9 +200,10 @@ async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sib
         };
         assert_eq!((gap.expected_batch, gap.observed_batch), (3, 4));
         assert_eq!(gap.observed_parent, H256::repeat_byte(3));
-        verify_chain(&mut storage, 2).await?;
+        assert_eq!(gap.canonical_parent, Some(H256::repeat_byte(2)));
+        assert_proofs(&mut storage, &[0, 1, 2]).await?;
         proofs(&fixture, &mut storage, &[(3, 13, 2), (4, 14, 13), (5, 15, 14)], false).await?;
-        verify_chain(&mut storage, 5).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 14, 15]).await?;
 
         let result = proofs(&fixture, &mut storage, &[(4, 24, 3)], false).await;
         assert!(matches!(
@@ -197,9 +211,9 @@ async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sib
             Err(MessageProcessorError::ProofContinuityGap(gap))
                 if (gap.expected_batch, gap.observed_batch) == (6, 4)
         ));
-        verify_chain(&mut storage, 5).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 14, 15]).await?;
         proofs(&fixture, &mut storage, &[(4, 24, 13)], false).await?;
-        verify_chain(&mut storage, 4).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 24]).await?;
     }
     Ok(())
 }
