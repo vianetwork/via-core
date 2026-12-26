@@ -664,14 +664,14 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     // A retry can still use the parents of block 5 after its successor changes.
     let mut earlier = saved;
     earlier.required = Some(middle);
-    state.lock().unwrap().0.block(6, 11, vec![]);
+    let successor = state.lock().unwrap().0.block(6, 11, vec![]);
     state.lock().unwrap().1.clear();
     let CheckpointStatus::Active(start) = client.check_history_checkpoint(earlier).await? else {
         anyhow::bail!("The saved endpoint did not change");
     };
     assert_eq!(state.lock().unwrap().1, [2, 5]);
     assert_eq!(start.opening_path()?.last(), earlier.required.as_ref());
-    start.check_saved_headers(vec![(6, canonical[&6].to_string())])?;
+    start.check_saved_headers(vec![(6, successor.to_string())])?;
 
     state.lock().unwrap().0.canonical.remove(&6);
     let error = client.verified_tip(saved).await.unwrap_err();
@@ -679,15 +679,19 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     state.lock().unwrap().0.canonical = canonical.clone();
     assert_eq!(client.verified_tip(saved).await?, 6);
     for fork in [2, 3, 5, 6] {
-        {
+        let current = {
             let mut state = state.lock().unwrap();
             for h in fork..=6 {
                 state.0.block(h, 11, vec![]);
             }
-        }
+            let mut current = state.0.checkpoint(2);
+            current.required = Some(state.0.checkpoint(6).block);
+            current
+        };
         let error = client.verified_tip(saved).await.unwrap_err();
         let lost = error.downcast::<ReplacedBlock>()?.0;
         assert_eq!(lost, if fork == 2 { saved.block } else { late });
+        assert_eq!(client.verified_tip(current).await?, 6);
         state.lock().unwrap().0.canonical = canonical.clone();
     }
     Ok(())
