@@ -11,7 +11,7 @@ use crate::{metrics::METRICS, L1Indexer, ReplayPending, L1_BLOCKS_CHUNK, MODULE}
 impl L1Indexer {
     /// Each poll commits one bounded batch to the isolated copy or publishes the whole repair.
     pub(super) async fn repair(
-        &mut self,
+        &self,
         mut transaction: Connection<'_, Indexer>,
         repair: Repair,
     ) -> anyhow::Result<()> {
@@ -22,8 +22,7 @@ impl L1Indexer {
         }
 
         let saved = dal.replay_position(&repair).await?;
-        let CheckpointStatus::Active(start) = self.indexer.client().check_checkpoint(saved).await?
-        else {
+        let CheckpointStatus::Active(start) = self.client.check_checkpoint(saved).await? else {
             return self.prepare_fork(transaction, &repair, saved).await;
         };
         METRICS.current_block_number.set(start.tip as usize);
@@ -54,7 +53,7 @@ impl L1Indexer {
                 transaction.commit().await?;
                 anyhow::bail!("{reason}. Preserve both copies and reconcile.");
             }
-            Publication::Staged => self.indexer.client().confirm_checkpoint(saved).await?,
+            Publication::Staged => self.client.confirm_checkpoint(saved).await?,
         }
         transaction.commit().await?;
         METRICS.last_indexed_block_number.set(saved.block.height as usize);
@@ -69,7 +68,6 @@ impl L1Indexer {
         staged: ScanCheckpoint,
     ) -> anyhow::Result<()> {
         let mut dal = transaction.via_indexer_dal();
-        let client = self.indexer.client();
         let last = if repair.rebuild {
             dal.use_rebuild().await?;
             staged.through()
@@ -77,35 +75,32 @@ impl L1Indexer {
             repair.original.through()
         };
         let stored = dal.stored_path(last, ROLLBACK_SEARCH_LIMIT).await?;
-        let walk = client.fork_point(last, &stored).await;
-        // A returned branch leaves the reader stopped until another change.
-        // Avoid hashing the entire history on each poll while there is nothing to replay.
-        ensure!(
-            !matches!(walk, Ok(fork) if fork == last),
-            "Saved Bitcoin branch returned after replacement. Preserve history and reconcile."
-        );
+        // Avoid hashing the entire history while Bitcoin is unavailable or the old branch is back.
+        let walk = match self.client.fork_point(last, &stored).await {
+            Ok(fork) if fork == last => anyhow::bail!(
+                "Saved Bitcoin branch returned after replacement. Preserve history and reconcile."
+            ),
+            Ok(fork) => Ok(fork),
+            Err(ForkError::Source(error)) => {
+                return Err(error.context("Checking active Bitcoin ancestry"))
+            }
+            Err(ForkError::BeyondLimit) => Err("Bitcoin fork exceeds the history repair limit"),
+            Err(ForkError::MissingHistory) => Err("Incomplete stored Bitcoin ancestry"),
+        };
         dal.check_original(repair).await?;
         if repair.replay_from.is_some() {
             dal.check_replay(repair, staged).await?;
         }
         let fork = match walk {
             Ok(fork) => fork,
-            Err(ForkError::Source(error)) => {
-                return Err(error.context("Checking active Bitcoin ancestry"))
-            }
-            Err(gap) => {
-                let reason = IncompleteHistory(if matches!(gap, ForkError::BeyondLimit) {
-                    "Bitcoin fork exceeds the history repair limit"
-                } else {
-                    "Incomplete stored Bitcoin ancestry"
-                });
-                dal.dispute(repair.id, &reason.to_string()).await?;
+            Err(reason) => {
+                dal.dispute(repair.id, reason).await?;
                 transaction.commit().await?;
-                return Err(reason.into());
+                return Err(IncompleteHistory(reason).into());
             }
         };
         let anchor = dal.replay_anchor(fork).await?;
-        let active = client
+        let active = self.client
             .check_checkpoint(anchor)
             .await
             .context("Checking the retained Bitcoin history")?;

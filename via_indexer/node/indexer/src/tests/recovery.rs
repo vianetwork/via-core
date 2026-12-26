@@ -212,7 +212,7 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
             chain.block(2, 2, vec![]);
             chain.block(3, 2, vec![]);
         })?;
-        let mut running = reader(&fixture.pool, &server.url("walk"));
+        let running = reader(&fixture.pool, &server.url("walk"));
         let error = running.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert!(fixture.stopped().await?);
@@ -244,7 +244,7 @@ async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::R
         }
         chain.answer(&request)
     })?;
-    let mut running = reader(&fixture.pool, &server.url("publication"));
+    let running = reader(&fixture.pool, &server.url("publication"));
     assert!(running.loop_iteration(fixture.pool.connection().await?).await.is_err());
     assert!(fixture.stopped().await?);
     assert_eq!(fixture.deposits().await?, original);

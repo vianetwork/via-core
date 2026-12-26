@@ -38,7 +38,7 @@ pub const L1_BLOCKS_CHUNK: u32 = 100;
 #[derive(Debug)]
 pub struct L1Indexer {
     poll_interval: Duration,
-    indexer: BitcoinInscriptionIndexer,
+    client: Arc<BitcoinClient>,
     pool: ConnectionPool<Indexer>,
 }
 
@@ -49,24 +49,11 @@ impl L1Indexer {
         client: Arc<BitcoinClient>,
         pool: ConnectionPool<Indexer>,
     ) -> anyhow::Result<Self> {
-        let wallets = startup::indexer_wallets(&pool, &bootstrap, config.restart_indexing).await?;
-        let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
-        Ok(Self::from_scanner(config, scanner, pool))
+        startup::initialize(&pool, &bootstrap, config.restart_indexing).await?;
+        Ok(Self { poll_interval: config.poll_interval(), client, pool })
     }
 
-    fn from_scanner(
-        config: ViaBtcWatchConfig,
-        indexer: BitcoinInscriptionIndexer,
-        pool: ConnectionPool<Indexer>,
-    ) -> Self {
-        Self {
-            poll_interval: config.poll_interval(),
-            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Required),
-            pool,
-        }
-    }
-
-    pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
+    pub async fn run(self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(self.poll_interval);
 
         while !*stop_receiver.borrow_and_update() {
@@ -94,7 +81,7 @@ impl L1Indexer {
     }
 
     // Returning the connection flushes a failed transaction's rollback and releases the history lock.
-    async fn loop_iteration(&mut self, mut storage: Connection<'_, Indexer>) -> anyhow::Result<()> {
+    async fn loop_iteration(&self, mut storage: Connection<'_, Indexer>) -> anyhow::Result<()> {
         let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
         let history = transaction
             .via_indexer_dal()
@@ -105,7 +92,7 @@ impl L1Indexer {
             History::Repair(repair) => return self.repair(transaction, repair).await,
             History::Ready(saved) => saved,
         };
-        let start = match self.indexer.client().check_checkpoint(saved).await? {
+        let start = match self.client.check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
                 ViaIndexerDal::commit_displacement(transaction, MODULE, block).await?;
@@ -135,22 +122,24 @@ impl L1Indexer {
     }
 
     async fn scan_into(
-        &mut self,
+        &self,
         transaction: &mut Connection<'_, Indexer>,
         saved: ScanCheckpoint,
         start: ActiveCheckpoint,
         end: u32,
     ) -> anyhow::Result<ScanCheckpoint> {
         let wallets = transaction.via_indexer_dal().wallets_at(saved.block.height).await?;
-        self.indexer.update_system_wallets(wallets);
-        let scan = self.indexer.scan(start.for_history(), end).await?;
+        let scan = BitcoinInscriptionIndexer::new(self.client.clone(), wallets.into())
+            .with_withdrawal_mode(WithdrawalScanMode::Required)
+            .scan(start.for_history(), end)
+            .await?;
         let mut effects = transaction.start_transaction().await?;
         effects
             .via_indexer_dal()
             .advance_checkpoint(MODULE, scan.checkpoint, &scan.wallets)
             .await?;
         message_processors::store_payments(&mut effects, saved, &scan).await?;
-        self.indexer.client().confirm_progress(Some(saved), scan.checkpoint, 0).await?;
+        self.client.confirm_progress(Some(saved), scan.checkpoint, 0).await?;
         effects.commit().await?;
         Ok(scan.checkpoint)
     }

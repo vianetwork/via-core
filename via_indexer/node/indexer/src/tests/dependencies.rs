@@ -3,6 +3,37 @@ use bitcoin::hashes::Hash;
 use super::*;
 
 #[tokio::test]
+async fn a_conflicting_last_header_rolls_back_the_whole_extension() -> anyhow::Result<()> {
+    use via_indexer_dal::via_indexer_dal::{PaymentCounts, HISTORY_OWNER};
+
+    let mut chain = Chain::default();
+    for height in 0..=1025 {
+        chain.block(height, 0, vec![]);
+    }
+    let path: Vec<_> = (1..=1025).map(|height| chain.checkpoint(height).block).collect();
+    let next = ScanCheckpoint { block: path[0], required: path.last().copied() };
+    let pool = ConnectionPool::<Indexer>::test_pool().await;
+    let mut storage = pool.connection().await?;
+    // The second page has the right hash but the wrong parent.
+    sqlx::query("INSERT INTO history_blocks (height, hash, parent_hash) VALUES (1025, $1, $1)")
+        .bind(next.through().hash.to_byte_array().to_vec())
+        .execute(storage.conn())
+        .await?;
+    let mut tx = HISTORY_OWNER.begin(&mut storage).await?;
+    let error = tx
+        .via_indexer_dal()
+        .record_path(chain.checkpoint(0), next, &path, &[PaymentCounts::default()])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("conflicts with verified history"), "{error:#}");
+    tx.rollback().await?;
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT height FROM history_blocks").fetch_all(storage.conn()).await?;
+    assert_eq!(remaining, [1025]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
 ) -> anyhow::Result<()> {
     let old = fixture_wallets();
@@ -31,7 +62,7 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
     }
     assert_eq!(fixture.position().await?.through().hash, canonical[&12]);
     fixture.scan(&[12]).await?;
-    assert_eq!(fixture.open(false).await?, old);
+    assert_eq!(fixture.reopen_wallets().await?, old);
     assert!(!fixture.stopped().await?);
     Ok(())
 }
@@ -92,6 +123,12 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
             }
             chain.block(104, 2, vec![proposal])
         };
+        // Restart with the approval replayed but the payments still in the original history.
+        fixture.poll().await?;
+        let progress: i64 = sqlx::query_scalar("SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata")
+            .fetch_one(fixture.pool.connection().await?.conn()).await?;
+        assert_eq!(progress, 2);
+        assert_eq!(fixture.deposits().await?, original);
         if displaced == 100 {
             fixture.recover().await?;
             assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, replacement));

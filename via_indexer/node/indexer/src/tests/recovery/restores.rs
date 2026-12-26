@@ -37,7 +37,7 @@ async fn a_missing_or_substituted_replayed_deposit_cannot_replace_the_original(
         next.bootstrap(&fixture_wallets());
         next.block(2, 2, vec![]);
         let alternate = server(next)?;
-        let mut running = reader(&fixture.pool, &alternate.url("second-fork"));
+        let running = reader(&fixture.pool, &alternate.url("second-fork"));
         assert!(running.loop_iteration(fixture.pool.connection().await?).await.is_err());
         fixture.assert_held(&[original]).await?;
         assert_eq!(fixture.deposit_ids("via_history_rebuild.deposits").await?, staged);
@@ -348,7 +348,7 @@ async fn configuring_another_mined_bootstrap_does_not_stop_the_saved_branch() ->
     assert!(format!("{error:#}").contains("bootstrap transaction"), "{error:#}");
     assert!(!fixture.stopped().await?);
     fixture.genesis.bootstrap_txids[0] = old;
-    assert_eq!(fixture.open(false).await?, fixture_wallets());
+    assert_eq!(fixture.reopen_wallets().await?, fixture_wallets());
     Ok(())
 }
 
@@ -370,13 +370,13 @@ async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Re
     chain.block(1, 0, vec![bootstrap]);
     chain.block(2, 0, vec![deposit(&wallets.bridge, 12)]);
     let (mut fixture, source) = Fixture::switchable(chain, genesis).await?;
-    assert_eq!(fixture.open(false).await?, wallets);
+    assert_eq!(fixture.reopen_wallets().await?, wallets);
     fixture.scan(&[2]).await?;
     assert_eq!(fixture.deposits().await?.len(), 1);
     source.lock().unwrap().block(2, 1, vec![]);
     fixture.recover().await?;
     assert!(fixture.deposits().await?.is_empty());
-    assert_eq!(fixture.open(false).await?, wallets);
+    assert_eq!(fixture.reopen_wallets().await?, wallets);
     // The normalized ID alone cannot locate this transaction on Bitcoin.
     fixture.genesis.bootstrap_txids[0] = normalized;
     assert!(fixture.open(false).await.is_err());

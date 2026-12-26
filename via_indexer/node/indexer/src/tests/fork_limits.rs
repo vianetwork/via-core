@@ -8,7 +8,7 @@ const COMMON: u32 = 2;
 impl Fixture {
     /// Poll until `tip` is saved, however many blocks one poll reads.
     async fn scan_to(&self, tip: BitcoinBlock) -> anyhow::Result<()> {
-        let mut reader = reader(&self.pool, &self.server.url("catch-up"));
+        let reader = reader(&self.pool, &self.server.url("catch-up"));
         for _ in 0..10 {
             reader.loop_iteration(self.pool.connection().await?).await?;
             if self.saved_block().await? == tip {
@@ -79,7 +79,7 @@ impl Fork {
     async fn assert_refused(&self) -> anyhow::Result<()> {
         // A running reader meets the fork before any restart.
         // It may pause first and report the refusal later.
-        let mut running = reader(&self.fixture.pool, &self.fixture.server.url("running"));
+        let running = reader(&self.fixture.pool, &self.fixture.server.url("running"));
         let _ = running.loop_iteration(self.fixture.pool.connection().await?).await;
         // Another restart must not get past the refusal.
         for _ in 0..2 {
