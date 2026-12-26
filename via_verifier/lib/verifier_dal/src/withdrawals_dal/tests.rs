@@ -306,6 +306,31 @@ async fn admission_observes_committed_payments_reorgs_and_rotations() -> anyhow:
 }
 
 #[tokio::test]
+async fn another_payment_blocks_shares_but_leaves_the_original_request_readable(
+) -> anyhow::Result<()> {
+    let (pool, batch, _) = imported(vec![request(1)]).await;
+    let mut storage = pool.connection().await?;
+    let mut withdrawals = storage.via_withdrawal_dal();
+    let bridge = wallet();
+    let payment = observation(&request(1), 4, None);
+    let txid = payment.transaction.compute_txid();
+    withdrawals.record_withdrawal_observation(bridge.as_bytes(), &payment).await?;
+    withdrawals.recheck_withdrawal_sources(bridge.as_bytes(), &batch.withdrawals, txid).await?;
+    let other = observation(&request(1), 5, None);
+    withdrawals.record_withdrawal_observation(bridge.as_bytes(), &other).await?;
+    let error = withdrawals
+        .recheck_withdrawal_sources(bridge.as_bytes(), &batch.withdrawals, txid)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("another payment"), "{error:#}");
+    assert_eq!(
+        withdrawals.load_expected_withdrawals(bridge.as_bytes(), &[request(1).id]).await?,
+        batch.withdrawals,
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn import_and_observation_orders_converge_without_overwriting_gross() {
     for observed_first in [false, true] {
         let pool = ConnectionPool::<Verifier>::test_pool().await;

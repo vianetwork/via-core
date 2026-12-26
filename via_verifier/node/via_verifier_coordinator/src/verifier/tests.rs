@@ -57,12 +57,26 @@ fn a_missing_input_cannot_hide_a_changed_share() {
     assert!(present(&transcript).unwrap());
 }
 
+async fn assert_submission_locked(probe: &Mutex<Option<ConnectionPool<Verifier>>>) {
+    let pool = probe.lock().take();
+    if let Some(pool) = pool {
+        let mut observer = pool.connection().await.unwrap();
+        let can_invalidate: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(via_verifier_dal::WITHDRAWAL_INVALIDATION_LOCK_KEY)
+            .fetch_one(observer.conn())
+            .await
+            .unwrap();
+        assert!(!can_invalidate, "Submission escaped the invalidation lock");
+    }
+}
+
 // Only the Bitcoin boundary is simulated. All authorization, HTTP authentication,
 // nonce handling, PostgreSQL commits, and signature aggregation are production code.
 struct RecordingBitcoin {
     inner: MockBitcoinOps,
     tip_replies: Mutex<std::collections::VecDeque<anyhow::Result<u64>>>,
     broadcasts: Mutex<Vec<Vec<u8>>>,
+    check_broadcast_lock: Mutex<Option<ConnectionPool<Verifier>>>,
     parent_fault: std::sync::atomic::AtomicU8,
     parent_fetches: std::sync::atomic::AtomicUsize,
 }
@@ -73,6 +87,7 @@ impl BitcoinOps for RecordingBitcoin {
         self.inner.get_balance(a).await
     }
     async fn broadcast_signed_transaction(&self, hex: &str) -> BitcoinClientResult<Txid> {
+        assert_submission_locked(&self.check_broadcast_lock).await;
         let bytes = hex::decode(hex).unwrap();
         let tx: Transaction = bitcoin::consensus::deserialize(&bytes).unwrap();
         self.broadcasts.lock().push(bytes);
@@ -293,6 +308,7 @@ async fn run_actual_iterations(
             ..Default::default()
         }),
         broadcasts: Mutex::new(Vec::new()),
+        check_broadcast_lock: Default::default(),
         parent_fault: std::sync::atomic::AtomicU8::new(0),
         parent_fetches: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -491,9 +507,11 @@ async fn run_actual_iterations(
     if lose_acks {
         use std::sync::atomic::Ordering;
         coordinator.faults.mask.store(3, Ordering::SeqCst);
+        *coordinator.faults.check_submission_lock.lock() = Some(pools[0].clone());
         let posts = coordinator.faults.nonces.load(Ordering::SeqCst);
         assert!(first.iteration(&mut owner_a, &wallet).await.is_err());
         assert_eq!(coordinator.faults.nonces.load(Ordering::SeqCst), posts + 1);
+        assert!(coordinator.faults.check_submission_lock.lock().is_none());
         assert_eq!(first.live.as_ref().unwrap().public_nonces, pending_a);
         assert!(!first.snapshot().await.unwrap().nonces.is_empty());
     }
@@ -665,7 +683,7 @@ async fn run_actual_iterations(
     second.iteration(&mut owner_b, &wallet).await.unwrap();
     if lose_acks {
         assert_eq!(second.share_source_check.get(), 1);
-        assert!(coordinator.faults.check_share_lock.lock().is_none());
+        assert!(coordinator.faults.check_submission_lock.lock().is_none());
     }
     for owner in [&mut owner_a, &mut owner_b] {
         let record = owner
@@ -731,10 +749,14 @@ async fn run_actual_iterations(
     first.iteration(&mut owner_a, &wallet).await.unwrap();
     if lose_acks {
         assert_eq!(first.share_source_check.get(), 1);
-        assert!(coordinator.faults.check_share_lock.lock().is_none());
+        assert!(coordinator.faults.check_submission_lock.lock().is_none());
     }
     second.iteration(&mut owner_b, &wallet).await.unwrap();
+    if lose_acks {
+        *btc.check_broadcast_lock.lock() = Some(pools[0].clone());
+    }
     first.iteration(&mut owner_a, &wallet).await.unwrap();
+    assert!(btc.check_broadcast_lock.lock().is_none());
     assert!(first.live.is_none());
     assert!(second.live.is_none());
     let finalized = owner_a
@@ -903,9 +925,19 @@ async fn assert_share_waits_for_source(
             assert_eq!(withdrawal_reservation_counts(owner).await, (1, 1, 2));
         }
     }
+    // Keep the original request intact but give another payment the same reference.
+    let mut competing = owner.start_transaction().await?;
+    sqlx::query("INSERT INTO via_withdrawal_holds(wallet,reference,reason,source) VALUES($1,$2,'observation',$3)")
+        .bind(wallet).bind(&original.id).bind(&[23u8; 32][..]).execute(competing.conn()).await?;
+    let error = signer.iteration(&mut competing, wallet).await.unwrap_err();
+    assert!(format!("{error:#}").contains("another payment"), "{error:#}");
+    assert_eq!(coordinator.faults.shares.load(Ordering::SeqCst), posts);
+    assert_eq!(signer.share_source_check.get(), -1);
+    assert_eq!(withdrawal_reservation_counts(&mut competing).await, (1, 1, 2));
+    competing.rollback().await?;
     let after = owner.via_withdrawal_dal().list_recoverable_withdrawal_attempts(wallet).await?;
     assert!(before == after);
-    *coordinator.faults.check_share_lock.lock() = Some(signer.master_connection_pool.clone());
+    *coordinator.faults.check_submission_lock.lock() = Some(signer.master_connection_pool.clone());
     Ok(())
 }
 
@@ -1270,18 +1302,13 @@ impl TestCoordinator {
                         }
                         "/session/signature" => {
                             faults.shares.fetch_add(1, Ordering::SeqCst);
-                            let probe = faults.check_share_lock.lock().take();
-                            if let Some(pool) = probe {
-                                let mut observer = pool.connection().await.unwrap();
-                                let can_invalidate: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-                                    .bind(via_verifier_dal::WITHDRAWAL_INVALIDATION_LOCK_KEY)
-                                    .fetch_one(observer.conn()).await.unwrap();
-                                assert!(!can_invalidate, "Share reached HTTP outside the source check lock");
-                            }
                             2
                         }
                         _ => 0,
                     };
+                    if bit != 0 {
+                        assert_submission_locked(&faults.check_submission_lock).await;
+                    }
                     let response = next.run(request).await;
                     if response.status().is_success()
                         && faults.mask.fetch_and(!bit, Ordering::SeqCst) & bit != 0
@@ -1532,7 +1559,7 @@ async fn bounded_signing_fitting_historical_round_serves_by_actual_size_over_htt
 
 #[derive(Default)]
 struct ReplyFaults {
-    check_share_lock: Mutex<Option<ConnectionPool<Verifier>>>,
+    check_submission_lock: Mutex<Option<ConnectionPool<Verifier>>>,
     mask: std::sync::atomic::AtomicU8,
     nonces: std::sync::atomic::AtomicUsize,
     shares: std::sync::atomic::AtomicUsize,
@@ -1963,6 +1990,7 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
         inner: MockBitcoinOps::new(MockBitcoinOpsConfig { block_height: 1, ..Default::default() }),
         tip_replies: Default::default(),
         broadcasts: Default::default(),
+        check_broadcast_lock: Default::default(),
         parent_fault: Default::default(),
         parent_fetches: Default::default(),
     });
@@ -1976,7 +2004,7 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
     let mut lock = watcher.start_transaction().await?;
     lock.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await?;
     let result = {
-        let submission = client.admit_submission(&mut owner, &wallet, None);
+        let submission = client.submit(&mut owner, &wallet, Submission::Broadcast(&[]));
         tokio::pin!(submission);
         let blocked = async {
             loop {
@@ -2037,7 +2065,7 @@ async fn signer_cannot_submit_after_a_rotation_even_if_the_old_wallet_is_still_p
     assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await.unwrap());
     owner.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await.unwrap();
     rotate_bridge(&mut owner, &network.wallets).await;
-    let error = client.admit_submission(&mut owner, &wallet, None).await.unwrap_err();
+    let error = client.submit(&mut owner, &wallet, Submission::Broadcast(&[])).await.unwrap_err();
     assert!(error.to_string().contains("bridge address mismatch"), "{error:#}");
     let mut observer = network.pool.connection().await.unwrap();
     let mut scan = observer.start_transaction().await.unwrap();

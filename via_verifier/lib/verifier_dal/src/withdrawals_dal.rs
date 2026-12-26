@@ -497,6 +497,37 @@ impl ViaWithdrawalDal<'_, '_> {
         Ok(result)
     }
 
+    /// An observed payment must remain readable for reconciliation even when it blocks sharing.
+    pub async fn recheck_withdrawal_sources(
+        &mut self,
+        wallet: &[u8],
+        admitted: &[WithdrawalRequest],
+        txid: bitcoin::Txid,
+    ) -> anyhow::Result<()> {
+        ensure!(!admitted.is_empty(), "Missing admitted withdrawals");
+        let references: Vec<_> = admitted.iter().map(|request| request.id.clone()).collect();
+        let mut tx = self.storage.start_transaction().await?;
+        lock_for_admission(&mut tx, wallet).await?;
+        ensure!(
+            expected(&mut tx, wallet, &references).await? == admitted,
+            "Withdrawal requests changed before sending shares"
+        );
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM via_withdrawal_holds
+             WHERE wallet=$1 AND reference=ANY($2) AND (reason<>'observation' OR source<>$3))
+             OR EXISTS(SELECT 1 FROM via_withdrawal_legacy_holds WHERE reference=ANY($2))",
+        )
+        .bind(wallet)
+        .bind(&references)
+        .bind(txid.as_byte_array().as_slice())
+        .instrument("withdrawal_share_holds")
+        .fetch_one(&mut tx)
+        .await?;
+        ensure!(!blocked, "Withdrawal held for another payment or reconciliation");
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get_finalized_block_and_non_processed_withdrawal(
         &mut self,
         wallet: &[u8],

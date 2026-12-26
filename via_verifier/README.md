@@ -293,7 +293,8 @@ reservations and observed inputs. Nonces and shares are persisted as complete pu
 
 Before each share submission, including a retry after restart, the signer
 [checks every original request again](../docs/adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md). An
-invalidated batch, an unreadable source or any changed request pauses that submission. The coordinator restores an
+invalidated batch, an unreadable source, a competing payment hold or any changed request pauses that submission. An
+observation of the exact transaction for this round does not count as a competing payment. The coordinator restores an
 unfinished round's public nonces and waits for its own signer to pass the same check. Preserve the saved shares and
 reservations. The same shares can be sent once the original requests and all other checks pass. An earlier submission
 may already have reached a peer.
