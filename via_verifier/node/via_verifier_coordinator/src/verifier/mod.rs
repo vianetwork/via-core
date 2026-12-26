@@ -354,6 +354,10 @@ impl ViaWithdrawalVerifier {
                 }
                 .await;
                 if let Err(error) = recovered {
+                    // Retry a failed stop write even if Bitcoin switches back before the next poll.
+                    if error.is::<zksync_types::btc_block::ReplacedBlock>() {
+                        return Err(error);
+                    }
                     Self::check_owner(owner, wallet).await?;
                     crate::metrics::METRICS.errors.inc();
                     tracing::error!(round = %hex::encode(&record.round_id), "Withdrawal recovery deferred: {error:#}");

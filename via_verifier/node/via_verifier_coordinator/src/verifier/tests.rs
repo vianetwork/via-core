@@ -45,7 +45,7 @@ fn substituted_own_nonce_is_not_retried_as_missing() {
 // nonce handling, PostgreSQL commits, and signature aggregation are production code.
 struct RecordingBitcoin {
     inner: MockBitcoinOps,
-    new_blocks: std::sync::atomic::AtomicU64,
+    tip_replies: Mutex<std::collections::VecDeque<anyhow::Result<u64>>>,
     broadcasts: Mutex<Vec<Vec<u8>>>,
     parent_fault: std::sync::atomic::AtomicU8,
     parent_fetches: std::sync::atomic::AtomicUsize,
@@ -69,8 +69,10 @@ impl BitcoinOps for RecordingBitcoin {
         self.inner.check_tx_confirmation(id, n).await
     }
     async fn verified_tip(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<u64> {
-        let tip = self.inner.verified_tip(checkpoint).await?;
-        Ok(tip + self.new_blocks.load(std::sync::atomic::Ordering::SeqCst))
+        if let Some(reply) = self.tip_replies.lock().pop_front() {
+            return reply;
+        }
+        self.inner.verified_tip(checkpoint).await
     }
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
         self.inner.fetch_block_height().await
@@ -266,7 +268,7 @@ async fn run_actual_iterations(
     };
     let funding_parent = parent.clone();
     let btc = Arc::new(RecordingBitcoin {
-        new_blocks: Default::default(),
+        tip_replies: Default::default(),
         inner: MockBitcoinOps::new(MockBitcoinOpsConfig {
             utxos: parent_utxos(&parent),
             transaction: Some(parent),
@@ -620,6 +622,26 @@ async fn run_actual_iterations(
     } else {
         first.iteration(&mut owner_a, &wallet).await.unwrap();
     }
+    if lose_acks {
+        // The second signer loses synchronization after persisting its shares but before posting them.
+        use std::sync::atomic::Ordering;
+        let posts = coordinator.faults.shares.load(Ordering::SeqCst);
+        btc.tip_replies.lock().extend([Ok(1), Ok(2)]);
+        let error = second.iteration(&mut owner_b, &wallet).await.unwrap_err();
+        assert!(error.to_string().contains("fell behind"), "{error:#}");
+        let signed = owner_b
+            .via_withdrawal_dal()
+            .get_withdrawal_attempt(&wallet, &round)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signed.state, WithdrawalAttemptState::Signed);
+        assert!(signed.public_signatures.is_some());
+        assert_eq!(coordinator.faults.shares.load(Ordering::SeqCst), posts);
+        assert!(!complete(&first.snapshot().await.unwrap().signatures, 2, 2));
+        drop(second);
+        second = make_verifier(1);
+    }
     second.iteration(&mut owner_b, &wallet).await.unwrap();
     for owner in [&mut owner_a, &mut owner_b] {
         let record = owner
@@ -761,6 +783,25 @@ async fn run_actual_iterations(
         .unwrap()
         .unwrap();
     assert_eq!(other.finalized_transaction.as_ref(), Some(&bytes));
+    if lose_acks {
+        assert_recovery_retries_failed_stop(&mut first, &mut owner_a, &wallet, &btc).await.unwrap();
+
+        let reservations = withdrawal_reservation_counts(&mut owner_b).await;
+        let sent = btc.broadcasts.lock().len();
+        rotate_bridge(&mut owner_b, &wallets).await;
+        btc.tip_replies.lock().push_back(Ok(2));
+        let error = second.iteration(&mut owner_b, &wallet).await.unwrap_err();
+        assert!(error.to_string().contains("bridge address mismatch"), "{error:#}");
+        assert_eq!(btc.broadcasts.lock().len(), sent);
+        assert_eq!(withdrawal_reservation_counts(&mut owner_b).await, reservations);
+        let held = owner_b
+            .via_withdrawal_dal()
+            .get_withdrawal_attempt(&wallet, &round)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.finalized_transaction, Some(bytes));
+    }
     owner_a
         .via_withdrawal_dal()
         .release_withdrawal_signer_lock(&wallet)
@@ -771,6 +812,44 @@ async fn run_actual_iterations(
         .release_withdrawal_signer_lock(&wallet)
         .await
         .unwrap();
+}
+
+async fn assert_recovery_retries_failed_stop(
+    signer: &mut ViaWithdrawalVerifier,
+    owner: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+    btc: &RecordingBitcoin,
+) -> anyhow::Result<()> {
+    let before = withdrawal_reservation_counts(owner).await;
+    let sent = btc.broadcasts.lock().len();
+    let saved = owner.via_indexer_dal().watch_checkpoint().await?;
+    // The branch changes only during rebroadcast admission and returns before the next poll.
+    btc.tip_replies.lock().extend([Ok(1), Err(saved.block.replaced())]);
+    sqlx::query("ALTER TABLE via_l1_reorg ADD CONSTRAINT reject_stop CHECK (false)")
+        .execute(owner.conn())
+        .await?;
+    let error = signer.iteration(owner, wallet).await.unwrap_err();
+    assert!(error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
+    assert!(error.is::<via_verifier_dal::DalError>(), "{error:#}");
+    assert_eq!(owner.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    sqlx::query("ALTER TABLE via_l1_reorg DROP CONSTRAINT reject_stop")
+        .execute(owner.conn())
+        .await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ViaIndexerDal::retry_displacement(
+            &signer.master_connection_pool,
+            error,
+            signer.verifier_config.polling_interval(),
+            std::future::pending::<()>(),
+        ),
+    )
+    .await??;
+    signer.iteration(owner, wallet).await?;
+    assert_eq!(owner.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
+    assert_eq!(withdrawal_reservation_counts(owner).await, before);
+    assert_eq!(btc.broadcasts.lock().len(), sent);
+    Ok(())
 }
 
 // TaprootBuilder supplies real commitment and control block.
@@ -1778,7 +1857,7 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
     let mut client = network.writer(&server);
     let btc = Arc::new(RecordingBitcoin {
         inner: MockBitcoinOps::new(MockBitcoinOpsConfig { block_height: 1, ..Default::default() }),
-        new_blocks: Default::default(),
+        tip_replies: Default::default(),
         broadcasts: Default::default(),
         parent_fault: Default::default(),
         parent_fetches: Default::default(),
@@ -1812,7 +1891,7 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
             result = &mut submission => panic!("Submission skipped the wallet lock: {result:?}"),
             result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => result??,
         }
-        btc.new_blocks.store(1, std::sync::atomic::Ordering::SeqCst);
+        btc.tip_replies.lock().push_back(Ok(2));
         lock.commit().await?;
         submission.await
     };
@@ -1820,6 +1899,23 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
     assert!(error.to_string().contains("fell behind"), "{error:#}");
     owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await?;
     Ok(())
+}
+
+async fn rotate_bridge(owner: &mut Connection<'_, Verifier>, wallets: &SystemWallets) {
+    let mut scan = via_verifier_dal::via_indexer_dal::BTC_WATCH_OWNER.begin(owner).await.unwrap();
+    scan.via_indexer_dal().lock_withdrawal_invalidation().await.unwrap();
+    let mut rotated = wallets.clone();
+    rotated.bridge = fixture_wallets(3).2.bridge;
+    let saved = ScanCheckpoint::at(2, BlockHash::from_byte_array([6; 32]));
+    scan.via_indexer_dal()
+        .advance_checkpoint(
+            "via_btc_watch",
+            saved,
+            &SystemWalletsDetails::try_from(rotated).unwrap(),
+        )
+        .await
+        .unwrap();
+    scan.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -1836,21 +1932,7 @@ async fn signer_cannot_submit_after_a_rotation_even_if_the_old_wallet_is_still_p
     let wallet = network.wallets.bridge.script_pubkey().into_bytes();
     assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await.unwrap());
     owner.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await.unwrap();
-
-    let mut scan = owner.start_transaction().await.unwrap();
-    let mut rotated = network.wallets.clone();
-    rotated.bridge = fixture_wallets(3).2.bridge;
-    let saved = ScanCheckpoint::at(2, BlockHash::from_byte_array([6; 32]));
-    scan.via_indexer_dal()
-        .advance_checkpoint(
-            "via_btc_watch",
-            saved,
-            &SystemWalletsDetails::try_from(rotated).unwrap(),
-        )
-        .await
-        .unwrap();
-    scan.commit().await.unwrap();
-
+    rotate_bridge(&mut owner, &network.wallets).await;
     let error = client.check_submission(&mut owner, &wallet).await.unwrap_err();
     assert!(error.to_string().contains("bridge address mismatch"), "{error:#}");
     let mut observer = network.pool.connection().await.unwrap();

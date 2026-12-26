@@ -486,13 +486,14 @@ async fn lifecycle_fixture_with_genesis(
     };
     storage
         .via_indexer_dal()
-        .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
+        .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 0)
         .await
         .unwrap();
     let genesis = bitcoin::blockdata::constants::genesis_block(genesis_network);
     let mut chain = Chain::default();
     chain.canonical.insert(0, genesis.block_hash());
-    chain.block(1, 0, vec![batch_tx.clone(), proof_tx.clone()]);
+    let included = chain.block(1, 0, vec![batch_tx.clone(), proof_tx.clone()]);
+    storage.via_l1_block_dal().insert_l1_block(1, included.to_string()).await.unwrap();
     storage.via_indexer_dal().init_checkpoint("via_btc_watch", chain.checkpoint(1)).await.unwrap();
     let version = v28_patches(&[0])[0];
     storage
@@ -505,9 +506,12 @@ async fn lifecycle_fixture_with_genesis(
         .await
         .unwrap();
     let proof_hash = H256::from_str(&proof_tx.compute_txid().to_string()).unwrap();
-    sqlx::query("UPDATE via_votable_transactions SET l1_batch_number = $1, l1_batch_hash = $2, prev_l1_batch_hash = $3, proof_reveal_tx_id = $4")
+    sqlx::query("UPDATE via_votable_transactions SET l1_batch_number = $1, l1_batch_hash = $2,
+                 prev_l1_batch_hash = $3, proof_reveal_tx_id = $4,
+                 proof_l1_block_number = 1, proof_l1_block_hash = $5")
         .bind(i64::from(batch)).bind(input.l1_batch_hash.as_bytes())
         .bind(input.prev_l1_batch_hash.as_bytes()).bind(proof_hash.as_bytes())
+        .bind(included.to_string())
         .execute(storage.conn()).await.unwrap();
     storage
         .via_votes_dal()
@@ -629,6 +633,18 @@ async fn the_same_height_on_a_different_branch_cannot_authorize_a_vote() {
     }
 }
 
+async fn assert_verdict_blocked(
+    fixture: &mut LifecycleFixture,
+    db: &mut Connection<'_, Verifier>,
+    reason: &str,
+) {
+    let before = durable_effects(db).await;
+    let error = fixture.verifier.loop_iteration(db).await.unwrap_err();
+    assert!(format!("{error:#}").contains(reason), "{error:#}");
+    assert_eq!(lifecycle_state(fixture).await, (None, false, None, 1));
+    assert_eq!(durable_effects(db).await, before);
+}
+
 #[tokio::test]
 async fn membership_of_the_local_signer_does_not_authorize_a_stale_verifier_set() {
     let mut fixture = lifecycle_fixture(true, false).await;
@@ -636,12 +652,71 @@ async fn membership_of_the_local_signer_does_not_authorize_a_stale_verifier_set(
     let mut stale = db.via_indexer_dal().watch_wallets().await.unwrap();
     stale.verifiers.push(via_test_utils::bitcoin_chain::p2wpkh(9));
     fixture.verifier.indexer.update_system_wallets(stale);
-    let before = durable_effects(&mut db).await;
-    let result = fixture.verifier.loop_iteration(&mut db).await;
-    assert_eq!(lifecycle_state(&fixture).await, (None, false, None, 1));
-    let error = result.unwrap_err();
-    assert!(error.to_string().contains("verifier set changed"), "{error:#}");
-    assert_eq!(durable_effects(&mut db).await, before);
+    assert_verdict_blocked(&mut fixture, &mut db, "verifier set changed").await;
+}
+
+#[tokio::test]
+async fn restart_cannot_authorize_an_earlier_proof_with_a_new_verifier_set() -> anyhow::Result<()> {
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let pool = fixture.verifier.pool.clone();
+    let mut db = pool.connection().await?;
+    let mut rotated = db.via_indexer_dal().watch_wallets().await?;
+    rotated.verifiers.push(via_test_utils::bitcoin_chain::p2wpkh(9));
+    rotated.bridge = via_test_utils::bitcoin_chain::p2wpkh(10);
+    let saved = {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.block(2, 0, vec![]);
+        chain.checkpoint(2)
+    };
+    let mut scan = BTC_WATCH_OWNER.begin(&mut db).await?;
+    scan.via_l1_block_dal().insert_l1_block(2, saved.block.hash.to_string()).await?;
+    scan.via_indexer_dal()
+        .advance_checkpoint("via_btc_watch", saved, &rotated.clone().try_into()?)
+        .await?;
+    scan.commit().await?;
+
+    let wallets = initialize(pool, fixture.client.clone(), true).await?;
+    assert_eq!(wallets, rotated);
+    fixture.verifier.indexer =
+        BitcoinInscriptionIndexer::new(fixture.client.clone(), Arc::new(wallets));
+    for height in [1, 2] {
+        // A rotation at the proof height also takes effect only in the following block.
+        let hash = fixture.chain.lock().unwrap().canonical[&height].to_string();
+        sqlx::query("UPDATE via_votable_transactions SET proof_l1_block_number=$1, proof_l1_block_hash=$2 WHERE l1_batch_number=9")
+            .bind(i64::from(height))
+            .bind(hash)
+            .execute(db.conn())
+            .await?;
+        assert_verdict_blocked(&mut fixture, &mut db, "verifier set changed").await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_proof_evidence_cannot_authorize_a_verdict() -> anyhow::Result<()> {
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let mut db = fixture.verifier.pool.connection().await?;
+    // The detector may already know a header the reader has not reached.
+    db.via_l1_block_dal().insert_l1_block(2, "0".repeat(64)).await?;
+    for (change, reason) in [
+        ("proof_l1_block_hash=repeat('0', 64)", "uncovered proof inclusion"),
+        (
+            "proof_l1_block_number=2, proof_l1_block_hash=repeat('0', 64)",
+            "uncovered proof inclusion",
+        ),
+        ("proof_l1_block_number=NULL, proof_l1_block_hash=NULL", "uncovered proof inclusion"),
+        ("proof_reveal_tx_id=''", "proof transaction ID length"),
+    ] {
+        let mut attempt = db.start_transaction().await?;
+        sqlx::query(&format!(
+            "UPDATE via_votable_transactions SET {change} WHERE l1_batch_number=9"
+        ))
+        .execute(attempt.conn())
+        .await?;
+        assert_verdict_blocked(&mut fixture, &mut attempt, reason).await;
+        attempt.rollback().await?;
+    }
+    Ok(())
 }
 
 async fn lifecycle_state(fixture: &LifecycleFixture) -> (Option<bool>, bool, Option<bool>, i64) {

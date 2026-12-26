@@ -130,6 +130,39 @@ async fn unknown_vote_does_not_block_the_verifier() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn vote_eligibility_follows_proof_order_in_the_same_block_across_restart(
+) -> anyhow::Result<()> {
+    for proof_first in [false, true] {
+        let fixture = BitcoinFixture::new()?;
+        let txid = {
+            let mut chain = fixture.chain.lock().unwrap();
+            let proof = batch_proof(&mut chain, 1, H256::repeat_byte(1), H256::zero(), 2);
+            let txid = proof.compute_txid();
+            chain.transactions.insert(txid.to_string(), proof.clone());
+            let vote = bitcoin_chain::vote_for(txid);
+            let messages = if proof_first { vec![proof, vote] } else { vec![vote, proof] };
+            chain.block(2, 0, messages);
+            txid
+        };
+        let (pool, mut storage) = fixture.seeded_store(1).await?;
+        for height in [2, 3] {
+            if height == 3 {
+                fixture.add_block(3, None);
+                fixture.sync_headers(&mut storage).await?;
+            }
+            fixture.watcher(pool.clone())?.loop_iteration(&mut storage).await?;
+            assert_progress(&mut storage, height, Some((1, 1))).await?;
+            let mut votes = storage.via_votes_dal();
+            let proof = via_verifier_types::utils::convert_txid_to_h256(txid);
+            let id = votes.get_votable_transaction_id(proof.as_bytes()).await?.unwrap();
+            let expected = i64::from(proof_first);
+            assert_eq!(votes.get_vote_count(id).await?, (0, expected, expected));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_restart(
 ) -> anyhow::Result<()> {
     let mut wallets = bitcoin_chain::fixture_wallets();

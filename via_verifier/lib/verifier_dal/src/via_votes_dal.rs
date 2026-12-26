@@ -504,7 +504,9 @@ impl ViaVotesDal<'_, '_> {
 
     pub async fn get_first_not_verified_l1_batch_in_canonical_inscription_chain(
         &mut self,
-    ) -> DalResult<Option<(i64, Vec<u8>)>> {
+    ) -> DalResult<Option<(i64, Vec<u8>, Option<i64>)>> {
+        // Keep the pending proof visible even if its local header is missing or disagrees.
+        // Skipping it could let a later proof advance across the gap.
         let row = sqlx::query!(
             r#"
             WITH
@@ -521,13 +523,15 @@ impl ViaVotesDal<'_, '_> {
                 LIMIT
                     1
             )
-            
             SELECT
                 v.l1_batch_number,
-                v.proof_reveal_tx_id
+                v.proof_reveal_tx_id,
+                included.number AS "proof_l1_block_number?"
             FROM
                 via_votable_transactions v
             LEFT JOIN last_verified lv ON v.prev_l1_batch_hash = lv.l1_batch_hash
+            LEFT JOIN via_l1_blocks included ON included.number = v.proof_l1_block_number
+                AND included.hash = v.proof_l1_block_hash
             WHERE
                 v.l1_batch_status IS NULL
                 AND (
@@ -547,13 +551,7 @@ impl ViaVotesDal<'_, '_> {
         .fetch_optional(self.storage)
         .await?;
 
-        let result = row.map(|r| {
-            let l1_batch_number = r.l1_batch_number;
-            let proof_reveal_tx_id = r.proof_reveal_tx_id;
-            (l1_batch_number, proof_reveal_tx_id)
-        });
-
-        Ok(result)
+        Ok(row.map(|r| (r.l1_batch_number, r.proof_reveal_tx_id, r.proof_l1_block_number)))
     }
 
     /// Delete all the votable_transactions that are invalid and behind the last finalized valid l1_batch

@@ -147,17 +147,29 @@ impl ViaVerifier {
             _ = &mut stop => return Ok(()),
             result = pending => result?,
         };
-        if let Some((l1_batch_number, mut raw_tx_id)) = batch {
-            // A signer can belong to both sets. Its membership alone cannot validate a cached tally.
-            anyhow::ensure!(
-                self.indexer.get_state().verifiers == wallets.verifiers,
-                "Bitcoin verifier set changed. Reconcile pending proofs before voting."
-            );
+        if let Some((l1_batch_number, mut raw_tx_id, proof_height)) = batch {
             let latency = METRICS.verification_time.start();
-            let db_raw_tx_id = H256::from_slice(&raw_tx_id);
+            let db_raw_tx_id = H256(raw_tx_id.as_slice().try_into().with_context(|| {
+                format!("Invalid proof transaction ID length for L1 batch {l1_batch_number}")
+            })?);
             tracing::info!("New non executed l1_batch {l1_batch_number}, ready to be processed");
 
             let work = async {
+                // A restart refreshes the cached set, even when the proof predates a rotation.
+                // The wallets at the end of the preceding block authorized this proof.
+                let opening_height = proof_height
+                    .and_then(|height| u32::try_from(height).ok())
+                    .filter(|&height| height <= checkpoint.block.height)
+                    .and_then(|height| height.checked_sub(1))
+                    .with_context(|| {
+                        format!("Missing, mismatched or uncovered proof inclusion for L1 batch {l1_batch_number}")
+                    })?;
+                let opening = storage.via_indexer_dal().wallets_at(opening_height).await?;
+                anyhow::ensure!(
+                    opening.verifiers == wallets.verifiers
+                        && self.indexer.get_state().verifiers == wallets.verifiers,
+                    "Bitcoin verifier set changed. Reconcile pending proofs before voting."
+                );
                 let proof = self.check_proof(storage, l1_batch_number, &mut raw_tx_id).await?;
                 let owner = BTC_WATCH_OWNER.begin(storage).await?;
                 Ok::<_, anyhow::Error>((proof, owner))
