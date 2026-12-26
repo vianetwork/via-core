@@ -29,7 +29,7 @@ impl ViaIndexerDal<'_, '_> {
                 -- A later restore can add work beyond the planned replay.
                 -- A proposal header alone does not mean the reader processed that block.
                 WHEN EXISTS (SELECT 1 FROM history_effects WHERE height > $5)
-                  OR EXISTS (SELECT 1 FROM history_blocks WHERE height > $5 AND deposits IS NOT NULL)
+                  OR (SELECT max(height) FROM history_blocks WHERE deposits IS NOT NULL) > $5
                     THEN 'history beyond the replay target'
                 WHEN NOT EXISTS (
                     SELECT 1 FROM via_history_rebuild.history_blocks
