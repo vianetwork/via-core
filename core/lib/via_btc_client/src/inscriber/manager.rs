@@ -102,18 +102,10 @@ impl Inscriber {
         Ok(SignedInscription { commit, reveal, fees: saved.actual_fees })
     }
 
-    pub async fn broadcast_pair(&self, pair: &SignedInscription) -> anyhow::Result<()> {
-        // A lost response or an already mined commit must not prevent the reveal.
-        let commit = self.client.broadcast_signed_transaction(&pair.commit.raw_hex()).await;
-        let reveal = self.client.broadcast_signed_transaction(&pair.reveal.raw_hex()).await;
-        let expected = pair.reveal.compute_txid();
-        let reply = reveal.with_context(|| {
-            format!(
-                "Bitcoin reveal {expected} unacknowledged (commit acknowledged: {})",
-                commit.is_ok()
-            )
-        })?;
-        ensure!(reply == expected, "Bitcoin acknowledged a different reveal for {expected}");
+    pub async fn broadcast_signed(&self, tx: &Transaction) -> anyhow::Result<()> {
+        let expected = tx.compute_txid();
+        let reply = self.client.broadcast_signed_transaction(&tx.raw_hex()).await?;
+        ensure!(reply == expected, "Bitcoin acknowledged a different transaction for {expected}");
         Ok(())
     }
 }
@@ -205,14 +197,16 @@ macro_rules! inscription_manager {
                     saved, &wallets, self.watch_confirmations, self.inscriber.verified_tip(saved),
                 ).await?;
                 // A competing sender may have saved a pair, or a proof replacement removed this vote.
-                let current = tx.$dal().next_inscription().await?;
-                if !current.as_ref().is_some_and(|(r, h)| r == request && h.as_ref() == history) {
+                if !matches!(tx.$dal().next_inscription().await?,
+                    Some((r, h)) if r == *request && h.as_ref() == history
+                ) {
                     // A queued rollback keeps the reader lock until this connection is used again.
                     tx.rollback().await?;
                     anyhow::bail!("Inscription request {} changed before broadcast", request.id);
                 }
-                if history.is_none() {
-                    tx.$dal().insert_inscription_request_history(
+                let attempt = match history {
+                    Some(row) => row.id,
+                    None => tx.$dal().insert_inscription_request_history(
                         Self::stored_id(&pair.commit.compute_txid()),
                         Self::stored_id(&pair.reveal.compute_txid()),
                         request.id,
@@ -220,13 +214,33 @@ macro_rules! inscription_manager {
                         &bincode::serialize(&pair.reveal)?,
                         pair.fees,
                         height,
-                    ).await?;
-                }
+                    ).await?,
+                };
                 tx.commit().await?;
+
                 let latency = METRICS.broadcast_time.start();
-                let result = self.inscriber.broadcast_pair(&pair).await;
+                // A lost commit reply does not tell us whether Bitcoin accepted it.
+                let commit = self.inscriber.broadcast_signed(&pair.commit).await;
+
+                // The proof can be replaced while Bitcoin handles the commit.
+                // Recheck before publishing the reveal and keep the lock through the handoff.
+                let (mut tx, _) = indexer.admit_inscription(
+                    saved, &wallets, self.watch_confirmations, self.inscriber.verified_tip(saved),
+                ).await?;
+                if !matches!(tx.$dal().next_inscription().await?,
+                    Some((r, Some(row))) if r == *request && row.id == attempt
+                ) {
+                    tx.rollback().await?;
+                    anyhow::bail!("Inscription request {} changed before reveal", request.id);
+                }
+                let result = self.inscriber.broadcast_signed(&pair.reveal).await;
                 latency.observe();
-                result.inspect_err(|_| { METRICS.l1_transient_errors.inc(); })?;
+                tx.commit().await?;
+                result.inspect_err(|_| { METRICS.l1_transient_errors.inc(); })
+                    .with_context(|| format!(
+                        "Bitcoin reveal {} unacknowledged (commit acknowledged: {})",
+                        pair.reveal.compute_txid(), commit.is_ok()
+                    ))?;
                 Ok(pair.reveal)
             }
         }

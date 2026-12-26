@@ -461,3 +461,57 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     assert_eq!(storage.via_block_dal().pending_inscriptions(11).await?, (0, Some(0), 0));
     Ok(())
 }
+
+#[tokio::test]
+async fn replacement_during_commit_withholds_the_reveal() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    for replace in [true, false] {
+        let (mut wallet, mut db, mut creator) = VoteWallet::new(vec![]).await?;
+        creator.loop_iteration(&mut db).await?;
+        let gate = Arc::new(Barrier::new(2));
+        wallet.source.reply_gate = Some(gate.clone());
+        let mut sender = wallet.restart();
+        let mut reader = wallet.pool.connection().await?;
+
+        let inspect = async {
+            // The signed pair is durable, and the reader can replace a proof during the commit RPC.
+            gate.wait().await;
+            let mut tx = BTC_WATCH_OWNER.begin(&mut reader).await?;
+            let (request, history) = tx.via_btc_sender_dal().next_inscription().await?.unwrap();
+            let saved = history.unwrap();
+            if replace {
+                tx.via_indexer_dal().lock_withdrawal_invalidation().await?;
+                tx.via_votes_dal().delete_votable_transactions(0).await?;
+            }
+            tx.commit().await?;
+            gate.wait().await;
+            if !replace {
+                // A reader cannot invalidate this vote during the reveal RPC.
+                gate.wait().await;
+                let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                    .bind(via_verifier_dal::BTC_WATCH_OWNER_LOCK_KEY)
+                    .fetch_one(reader.conn())
+                    .await?;
+                assert!(!available);
+                gate.wait().await;
+            }
+            anyhow::Ok((request.id, saved))
+        };
+        let (sent, inspected) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(sender.loop_iteration(&mut db), inspect)
+        })
+        .await?;
+        let (request, saved) = inspected?;
+        if replace {
+            assert!(sent.unwrap_err().to_string().contains("changed before reveal"));
+        } else {
+            sent?;
+        }
+        assert_eq!(wallet.network.sent.lock().unwrap().len(), if replace { 1 } else { 2 });
+        assert_eq!(db.via_btc_sender_dal().next_inscription().await?.is_none(), replace);
+        assert!(db.via_btc_sender_dal().saved_inscription(request).await? == Some(saved));
+    }
+    Ok(())
+}

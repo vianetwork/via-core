@@ -87,9 +87,10 @@ height records admission. The node may have crashed before sending either transa
 work can wait indefinitely. Preserve the history even when neither transaction is visible to the local Bitcoin node. An
 earlier submission may still confirm.
 
-The verifier withholds a vote when its proof is replaced. Its signed bytes and funding inputs stay reserved. A new vote
-needs other funds. Before upgrading, reconcile any sends the previous version may have broadcast without recording, and
-investigate multiple attempts for a single unconfirmed request. Never delete an attempt to force a new signature.
+The verifier checks the proof again after sending the commit. If a replacement removed the vote, the verifier withholds
+the reveal. Its signed bytes and funding inputs stay reserved. A new vote needs other funds. Before upgrading, reconcile
+any sends the previous version may have broadcast without recording, and investigate multiple attempts for a single
+unconfirmed request. Never delete an attempt to force a new signature.
 
 ## Read-only checks
 
