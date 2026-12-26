@@ -704,7 +704,12 @@ async fn a_proof_gap_on_a_branch_the_detector_rejected_does_not_pause_retries() 
     let mut watcher = fixture.watcher(pool)?;
     fixture.add_block(2, Some((3, H256::repeat_byte(3), H256::repeat_byte(2))));
     let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(!watcher.proofs_paused, "{error:#}");
+    assert!(
+        matches!(&error, MessageProcessorError::Internal(err) if format!("{err:#}").contains("disagree at block 2")),
+        "{error:#}"
+    );
+    assert!(!watcher.proofs_paused);
+    assert_eq!(storage.via_indexer_dal().watch_positions().await?.unwrap().payments, None);
     assert_progress(&mut storage, 1, None).await?;
     fixture.chain.lock().unwrap().canonical.insert(2, original);
     watcher.loop_iteration(&mut storage).await?;
@@ -732,7 +737,12 @@ async fn a_discarded_proof_gap_does_not_pause_the_next_scan() -> anyhow::Result<
     fixture.client = bitcoin_chain::regtest_client(&server.url("watcher"));
     let mut watcher = fixture.watcher(pool)?;
     let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(!watcher.proofs_paused, "{error:#}");
+    assert!(
+        matches!(&error, MessageProcessorError::Internal(err) if format!("{err:#}").contains(&format!("Bitcoin block {fork} replaced"))),
+        "{error:#}"
+    );
+    assert!(!watcher.proofs_paused);
+    assert_eq!(storage.via_indexer_dal().watch_positions().await?.unwrap().payments, None);
     assert_progress(&mut storage, 1, None).await?;
     storage.via_l1_block_dal().delete_l1_blocks(4).await?;
     fixture.sync_headers(&mut storage).await?;
@@ -812,12 +822,7 @@ async fn proof_gap_retains_payments_in_the_gap_scan_and_later_scans_across_resta
         restarted.loop_iteration(&mut storage).await?;
         fixture.assert_withdrawal_state(&mut storage, 1, Some(4)).await?;
         assert_eq!(storage.via_indexer_dal().ready_watch_checkpoint().await?, None);
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM via_withdrawal_fulfillments")
-                .fetch_one(storage.conn())
-                .await?,
-            0
-        );
+        assert_eq!(storage.via_indexer_dal().watch_positions().await?, Some(positions));
     }
     Ok(())
 }
@@ -831,19 +836,35 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
     let bridge = &fixture.wallets.bridge;
     let source = fixture.chain.lock().unwrap().canonical[&1];
     import_payment_source(&mut db, bridge, source).await?;
-    fixture.add_block(3, Some((4, H256::repeat_byte(4), H256::repeat_byte(3))));
-    fixture.add_block(4, None);
-    fixture.sync_headers(&mut db).await?;
     let restart = || {
         fixture
             .watcher(pool.clone())?
             .with_withdrawal_fulfillment(TransactionBuilderConfig::withdrawal(bridge.clone()), 3)
     };
+    let accepted = "SELECT accepted_tip FROM via_withdrawal_fulfillments WHERE active";
+    // Without a gap the payment at height two matures at four, with three confirmations.
+    let mut control = db.start_transaction().await?;
+    let mut healthy = restart()?;
+    for (tip, expected) in [(3, None), (4, Some(4_i64))] {
+        fixture.add_block(tip, None);
+        fixture.sync_headers(&mut control).await?;
+        healthy.loop_iteration(&mut control).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(accepted).fetch_optional(control.conn()).await?,
+            expected
+        );
+    }
+    control.rollback().await?;
+
+    fixture.add_block(3, Some((4, H256::repeat_byte(4), H256::repeat_byte(3))));
+    fixture.add_block(4, None);
+    fixture.sync_headers(&mut db).await?;
     let mut reader = restart()?;
     assert!(matches!(
         reader.loop_iteration(&mut db).await,
         Err(MessageProcessorError::ProofContinuityGap(_))
     ));
+    assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_optional(db.conn()).await?, None);
     fixture.add_block(5, None);
     fixture.sync_headers(&mut db).await?;
     reader.loop_iteration(&mut db).await?;
@@ -877,7 +898,6 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
     restart()?.loop_iteration(&mut db).await?;
     assert_eq!(db.via_indexer_dal().ready_watch_checkpoint().await?, Some(paid));
     assert_progress(&mut db, 5, Some((4, 4))).await?;
-    let accepted = "SELECT accepted_tip FROM via_withdrawal_fulfillments WHERE active";
     assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_optional(db.conn()).await?, None);
     restart()?.loop_iteration(&mut db).await?;
     assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_all(db.conn()).await?, [5]);
@@ -1015,7 +1035,13 @@ async fn rejoin_keeps_the_furthest_proposal_from_either_position() -> anyhow::Re
         reader.loop_iteration(&mut db).await?;
         assert_eq!(db.via_indexer_dal().ready_watch_checkpoint().await?, Some(joined));
         fixture.chain.lock().unwrap().block(6, 1, vec![]);
-        assert!(fixture.watcher(pool)?.loop_iteration(&mut db).await.is_err());
+        let error = fixture.watcher(pool)?.loop_iteration(&mut db).await.unwrap_err();
+        assert!(
+            matches!(&error, MessageProcessorError::Internal(err)
+            if err.downcast_ref::<zksync_types::btc_block::ReplacedBlock>()
+                .is_some_and(|replaced| replaced.0 == joined.through())),
+            "{error:#}"
+        );
         assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, Some((6, 0)));
         assert_eq!(db.via_indexer_dal().watch_checkpoint().await?, joined);
     }

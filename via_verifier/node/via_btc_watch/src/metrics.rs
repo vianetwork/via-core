@@ -30,7 +30,7 @@ pub struct ViaVerifierBtcWatcherMetrics {
     /// Errors
     pub errors: Counter,
 
-    /// 1 while proofs are behind payment observations because a parent batch is missing, otherwise 0.
+    /// 1 while the payment position is ahead of proofs, including during replay, otherwise 0.
     pub proof_continuity_blocked: Gauge,
 }
 
