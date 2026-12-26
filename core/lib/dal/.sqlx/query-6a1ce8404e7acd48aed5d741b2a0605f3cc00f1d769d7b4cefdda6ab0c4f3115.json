@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                tp.pubkey,\n                tp.signature,\n                tp.proof,\n                tp.updated_at,\n                tp.status,\n                ta.attestation\n            FROM\n                tee_proof_generation_details tp\n            LEFT JOIN\n                tee_attestations ta ON tp.pubkey = ta.pubkey\n            WHERE\n                tp.l1_batch_number = $1\n            ORDER BY tp.l1_batch_number ASC, tp.tee_type ASC",
+  "query": "\n            SELECT\n                tp.pubkey,\n                tp.signature,\n                tp.proof,\n                tp.updated_at,\n                tp.status,\n                ta.attestation\n            FROM\n                tee_proof_generation_details tp\n            LEFT JOIN\n                tee_attestations ta ON tp.pubkey = ta.pubkey\n            WHERE\n                tp.l1_batch_number = $1\n             ORDER BY tp.l1_batch_number ASC, tp.tee_type ASC",
   "describe": {
     "columns": [
       {
@@ -48,5 +48,5 @@
       true
     ]
   },
-  "hash": "8065f779631edb7ba30229485ff5e419ffae1fece87427c6571713047d44f015"
+  "hash": "6a1ce8404e7acd48aed5d741b2a0605f3cc00f1d769d7b4cefdda6ab0c4f3115"
 }

@@ -3,9 +3,9 @@
 Status: research with one recorded maintainer decision, made on 2026-10-20. The latest zksync-era
 `main` is no longer a refork target. ZKsync OS is the likely eventual target. The refork has not
 started and waits for the exit conditions below. No implementation, migration, regenesis, or
-deployment is approved by this note. Evidence accessed 2026-10-20.
+deployment is approved by this note. Evidence accessed 2026-10-20 and re-checked 2026-12-26.
 
-Last verified: 2026-10-20. Before acting on a fact bound to a revision or date, re-check it as
+Last verified: 2026-12-26. Before acting on a fact bound to a revision or date, re-check it as
 [How to re-check this note](#how-to-re-check-this-note) describes.
 
 ## Question
@@ -21,16 +21,22 @@ is the port, and what should current via-core work do in the meantime?
 | via-core `main` (Celestia comparison) | `eec4bb8f59fff0c23ddc9cdfa21910882ca36be6` |
 | via-core `main` (line counts, duplication classification) | `5e837ac2911b489d953d7c96e31cd85dc23577f4` |
 | Via fork point in zksync-era | `f37b84ac75de8606382943bb10b8d064c475b5a0`, 2024-08-28 |
-| zksync-era `main` | `ff5f519b11cff863edcfa0f75af10fea113806b0`, 2026-08-25 |
-| zksync-os `v0.5.x-private`, the active line on 2026-10-20 | `5610fb622832acbdf4feeb0ae458a5c3436b2b6c`, 2026-10-19 |
-| zksync-os `main`, historical comparison only | `f91897ce4ff4ede1f8d338411d023645684d0fb7`, 2026-08-19 |
+| zksync-era `main`, inspected source | `ff5f519b11cff863edcfa0f75af10fea113806b0`, 2026-08-25 |
+| zksync-era `main`, tip on 2026-12-26 | `438a5e2fda4e53b2c7fb3809e6a88b4b6aef86c8`, v34, 2026-11-10 |
+| zksync-os `public-0.6.0`, the newest public line on 2026-12-26 | `d6fa306b366d0e6501f7251a2ba0abc0e74a157a`, 2026-11-30 |
+| zksync-os `v0.5.x-private`, inspected source, unchanged since 2026-10-19 | `5610fb622832acbdf4feeb0ae458a5c3436b2b6c`, 2026-10-19 |
+| zksync-os `main`, historical comparison only | `f91897ce4ff4ede1f8d338411d023645684d0fb7`, 2026-08-19. Tip on 2026-12-26: `8b784a3e0d56b8ea1d9f37b30635e62cc173d5cd` |
 | zksync-os-server `di/fix/87680-fri-fix`, the public 0.5-family branch | `66ba2731bc8d6ebce1c85dd0fa67054ca2855a40`, 2026-08-25 |
-| zksync-os-server `main` | `e29a2c0a584b7f3f985e9a414bfbe179456c093d`, 2026-08-24 |
+| zksync-os-server `main` | `e29a2c0a584b7f3f985e9a414bfbe179456c093d`, 2026-08-24. Only a CI file changed by 2026-12-26 |
 | zksync-os-interface `main`, release v0.2.0 | `c0f70563ddf78c3be2655b1c698ac8fc80a3d64e`, 2026-10-19 |
 | airbender-platform `di/fix/87680-fri-fix` | `322e96becb75ef46953d4a8d6dc015a665ba894d` |
+| airbender-platform `main` | `2bdb973591cd06cb766e4cb37c597686a2f5c9c6`, 2026-12-21 |
+| zksync-airbender `main`, Airbender V2 | `0decdcdb515e3db01178bf20aac20c18ea6168e2`, 2026-11-04 |
+| zksync-airbender `v0.7.0`, Airbender v3 | `aab6843928803511ab8034e1119a8ec85083825f`, 2026-12-16 |
 | zksync-docs `main` | `14de8d0a8a5470f6d7210f3e7d5f6bc2844b0948` |
 
-Forum posts, blog posts, and the rendered ZKsync docs are moving documents, accessed 2026-10-20.
+Forum posts, blog posts, and the rendered ZKsync docs are moving documents, accessed 2026-10-20 and
+2026-12-26.
 Sources for the refork-method findings are pinned in their own section. The duplication
 classification used below is in
 [Duplication paydown and the refork](duplication-paydown-and-refork.md).
@@ -67,10 +73,16 @@ calls ZIP-18 "likely to be the final feature upgrade for EraVM". The checked off
 no general procedure for moving an existing Era chain, with its contracts, state, and history, onto
 ZKsync OS.
 
-The zksync-era repository matches that state. `main` has had no commits since `ff5f519b1` on
-2026-08-25, and no pull request in the repository has merged since 2026-09-01. The latest release is
-`core-v31.5.0`, from 2026-08-08. The repository is not archived. Inference: Era is in security
-maintenance until EraVM retires. Because of the publication delay, public Era source can also lag
+EraVM still received an upgrade after that report.
+[ZIP-20](https://forum.zknation.io/t/zip-20-zksync-v34-upgrade-for-eravm-chains/1331) introduced dual
+proofs by default in v34. On 2026-12-22 ZKsync Era briefly disabled Airbender, upgraded to v0.34.2
+and [enabled Airbender Prime alongside Boojum](https://forum.zknation.io/t/zksync-era-proof-system-changes-zip-20/1437).
+No migration procedure for EraVM chains was found in the re-check.
+
+Between 2026-08-25 and 2026-12-26, zksync-era `main` gained two commits. A node guide update and
+[v34](https://github.com/matter-labs/zksync-era/pull/4955) both landed on 2026-11-10. The latest
+release remains `core-v31.5.0`, from 2026-08-08. The repository remains unarchived. This activity is
+consistent with security maintenance until EraVM retires. Public Era source can also lag
 production by design.
 
 ### What ZKsync OS is, and what is public
@@ -90,44 +102,48 @@ those mainnets are public or which source revisions they run.
 ZKsync OS ships with a separate server, `zksync-os-server`. It is a new node with its own pipeline,
 not the Era server with a different VM.
 
-Development continues off the default branches:
+The active branches differed across repositories on 2026-12-26.
 
-- zksync-os `main` has had no commits since 2026-08-19. The `v0.5.x-private` branch is 219 commits
-  ahead of `main` and 0 behind. Its tip, from 2026-10-19, implements zksync-os-interface 0.2.0,
-  which was released the same day. The repository also has the tags `v0.5.1-private` through
-  `v0.5.4-private`. The three zksync-os pull requests merged since 2026-09-01 all went into other
-  branches: [#747](https://github.com/matter-labs/zksync-os/pull/747) into `v0.5.x-private`,
-  [#748](https://github.com/matter-labs/zksync-os/pull/748) into `draft-0.5.0`, and
-  [#751](https://github.com/matter-labs/zksync-os/pull/751) into `av_integrate_v3`.
-- `zksync-airbender` merged 74 pull requests between 2026-09-01 and 2026-10-20, while its `main`
-  stayed at an April commit.
-- A quiet default branch is therefore not a quiet project. Which branch carries current work is a
-  dated fact: on 2026-10-20 it was `v0.5.x-private`, and the findings below are based on it. Work can
-  move back to `main` or to another branch, so identify the active line again at each re-check before
-  reusing these findings.
+- **zksync-os `main` trails the public release line.** Since 2026-08-19 it gained two audit reports
+  and a CI edit. It still pins
+  [interface 0.0.15 and Airbender v0.5.2](https://github.com/matter-labs/zksync-os/blob/8b784a3e0d56b8ea1d9f37b30635e62cc173d5cd/Cargo.toml#L66-L75).
+  An automated `latest` release rebuilds from it, so the repository page looks more current than the
+  code is.
+- **The newest public release line is `public-0.6.0`**, from 2026-11-30. It is 292 commits ahead of
+  `main` and implements interface 0.2.0. It shares the `v0.5.0` commit as merge base with
+  `v0.5.x-private`, which has not moved since 2026-10-19. Other branches run up to 2026-12-17. The
+  ones inspected use local paths to Airbender v3 or still pin the private Airbender repository.
+- **The release history suggests private development.** The history of `public-0.6.0` merges pull
+  requests numbered 38 to 40 in late November, and those numbers belong to unrelated older pull
+  requests in the public repository.
+- **airbender-platform releases from `main` again.** Its `v0.4.0` uses Airbender v3.
+- **zksync-airbender `main` received Airbender V2** on 2026-11-04. Version 3 is developed on
+  `av_gkr_compiler` and tagged `v0.7.0`. Its proofs and keys are
+  [not compatible with V2](https://github.com/matter-labs/zksync-airbender/releases/tag/v0.7.0).
 
-The public source has three limits that matter for an independent chain:
+Identify the active line again at each re-check before reusing these findings.
 
-- **The current OS line is not buildable from public source.** The
-  [`v0.5.x-private` manifest](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/Cargo.toml#L107-L126)
-  takes the transpiler, prover, verifier and related crates from `matter-labs/zksync-airbender-private`,
-  which the GitHub API does not return. The gap is wider than an optional GPU prover: OS
-  `forward_system` depends on airbender-platform's `airbender-crypto`, which has a non-optional
-  dependency on the same private repository
-  ([forward_system manifest](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/forward_system/Cargo.toml#L14-L34),
-  [airbender-crypto manifest](https://github.com/matter-labs/airbender-platform/blob/322e96becb75ef46953d4a8d6dc015a665ba894d/crates/airbender-crypto/Cargo.toml#L14-L22)).
-  The host code, interface, DA commitment generator and public-input construction are readable.
-  The prover circuits, verifier internals and proof-artifact compatibility are not.
-- **No inspected public server pairs with the current OS tip.** The public server branch
+An independent chain still needs a reproducible build and a compatible server.
+
+- **Public source for the 0.6.0 line exists, but no complete build is shown.** The
+  [`public-0.6.0` manifest](https://github.com/matter-labs/zksync-os/blob/d6fa306b366d0e6501f7251a2ba0abc0e74a157a/Cargo.toml#L109-L127)
+  takes its prover and verifier crates from public zksync-airbender and airbender-platform commits,
+  and its four lockfiles name no private repository. On 2026-10-20 the newest line,
+  [`v0.5.x-private`](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/Cargo.toml#L107-L126),
+  took them from `matter-labs/zksync-airbender-private`, which the GitHub API still does not return.
+  This note did not build either line. `public-0.6.0` has no release tag, and it uses Airbender V2
+  while Airbender has moved to v3.
+- **The review found no matching public server.** The public server branch
   [`di/fix/87680-fri-fix`](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/Cargo.toml#L119-L199)
-  integrates OS `v0.5.1-private` with interface 0.1.3. A sweep of all 187 public server branch heads
-  on 2026-10-20 found none whose declared dependencies require interface 0.2.0 or name
-  `v0.5.x-private`. No build was attempted, so an unadvertised pairing is not ruled out. The latest
-  server release is v0.23.0, from 2026-08-24. Which source produced the v33 production server is
-  not established.
-- **Server architecture is stable across the public branches.** The 0.5-family branch and the
-  server `main` have byte-identical `PipelineComponent`, `SendToL1`, `PubdataMode`, database
-  documentation and root configuration. The findings below about the server therefore hold for both.
+  integrates OS `v0.5.1-private` with interface 0.1.3. A sweep of all public server branch heads on
+  2026-12-26 found none whose root manifest requires interface 0.2.0. Server `main` has had no source
+  change since 2026-08-24, and the latest server release is still v0.23.0 from that day. No build was
+  attempted, so an unadvertised pairing is not ruled out. Which source produced the v33 production
+  server is not established.
+
+Server architecture is stable across the public branches. The 0.5-family branch and the server `main`
+have byte-identical `PipelineComponent`, `SendToL1`, `PubdataMode`, database documentation and root
+configuration. The findings below about the server therefore hold for both.
 
 ### Source publication
 
@@ -148,16 +164,18 @@ adds that "no Security Patch Reports will be published at this time". No governa
 publication delay was found in the sources checked. Repository licenses have not changed: the inspected zksync-era, era-contracts, zksync-os,
 zksync-os-server and zksync-airbender repositories remain Apache-2.0 or MIT.
 
-The private dependencies of the current OS line have no published explanation. One public,
-unmerged pull request,
+The private dependencies of the 0.5 line have no published explanation. One public, unmerged pull
+request,
 [zksync-airbender-prover #157](https://github.com/matter-labs/zksync-airbender-prover/pull/157),
 repoints the Airbender, wrapper and crypto dependencies "to the private branches carrying the FRI
-batch degree-lift fix". Inference: at least part of the private code carries an embargoed security
-fix. Whether it will be published, and when, is unknown.
+batch degree-lift fix". The change suggests an embargoed fix. In November,
+[Airbender V2](https://github.com/matter-labs/zksync-airbender/pull/587) reached public `main`, and
+airbender-platform moved to
+[public Airbender](https://github.com/matter-labs/airbender-platform/pull/100). Neither says whether
+that fix is included.
 
-Consequence for Via: today the newest ZKsync OS line cannot be built or fully reviewed from public
-source, and covered Era protocol code reaches the public at least three months after it ships. Both bear directly on
-exit conditions 1 and 3 below.
+Via can again review recent prover, verifier and OS source together. Publication still lags private
+work and the delay can change without notice. Both findings bear on exit conditions 1 and 3 below.
 
 ### What stays Via-owned on any target
 
@@ -171,8 +189,8 @@ its [priority watcher](https://github.com/matter-labs/zksync-os-server/blob/66ba
 watches Ethereum mailbox events. Via owns Bitcoin settlement on either target.
 
 Via built its own Celestia client because Era had none at the fork point. Upstream added one on
-2024-10-29 ([PR #2983](https://github.com/matter-labs/zksync-era/pull/2983)), and current Era `main`
-has it in [`core/node/da_clients/src/celestia/client.rs`](https://github.com/matter-labs/zksync-era/blob/ff5f519b11cff863edcfa0f75af10fea113806b0/core/node/da_clients/src/celestia/client.rs#L48-L102).
+2024-10-29 ([PR #2983](https://github.com/matter-labs/zksync-era/pull/2983)), and the inspected Era
+revision has it in [`core/node/da_clients/src/celestia/client.rs`](https://github.com/matter-labs/zksync-era/blob/ff5f519b11cff863edcfa0f75af10fea113806b0/core/node/da_clients/src/celestia/client.rs#L48-L102).
 It is not a drop-in replacement. It encodes the blob ID as hex of a bincode
 `BlobId { commitment, height }` and returns empty inclusion data.
 [Via's client](https://github.com/vianetwork/via-core/blob/eec4bb8f59fff0c23ddc9cdfa21910882ca36be6/core/lib/via_da_clients/src/celestia/client.rs#L94-L159)
@@ -182,10 +200,12 @@ wire format and retrieval semantics therefore stay Via-owned on either target.
 
 ZKsync OS also changes the DA model, so the old server's modes are not the whole picture. The server
 has three [pubdata modes](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/lib/types/src/pubdata_mode.rs#L4-L11):
-`Blobs`, `Calldata`, and `Validium`. The current OS line separately defines a
+`Blobs`, `Calldata`, and `Validium`. The 0.5 OS line separately defines a
 [commitment scheme and pubdata content](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/zk_ee/src/common_structs/da_commitment_scheme.rs#L11-L83),
 and its [DA documentation](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/docs/da_commitment_schemes.md#L12-L53)
 describes version-3 full and logs-only streams. Neither has a Celestia client or a Bitcoin adapter.
+The 0.6.0 line reserves a scheme for third-party DA layers such as Celestia and marks it
+[currently not supported](https://github.com/matter-labs/zksync-os/blob/d6fa306b366d0e6501f7251a2ba0abc0e74a157a/docs/da_commitment_schemes.md#L48-L53).
 Via's Celestia transport can survive, but its payload and commitment boundary must adapt, and old
 Era pubdata decoders cannot read version-3 payloads.
 
@@ -194,7 +214,7 @@ The targets differ in four places:
 | Area | zksync-era | ZKsync OS |
 | --- | --- | --- |
 | VM | EraVM, with native account abstraction | EVM only in the initial version |
-| Proofs | Boojum, EraVM proof statement. EraBender, an Airbender-based second EraVM prover, is planned alongside Boojum. The [Q3 report](https://forum.zknation.io/t/matter-labs-q3-2026-deliverables-report/1172) says its contract audit started and that end-to-end validation and production rollout are still ahead. | Airbender proofs of the RISC-V program |
+| Proofs | EraVM proof statement. From v34, [dual proofs by default](https://forum.zknation.io/t/zip-20-zksync-v34-upgrade-for-eravm-chains/1331). Era enabled Boojum and Airbender Prime on v0.34.2. | Airbender proofs of the RISC-V program |
 | Server | Era node framework, state keeper, PostgreSQL plus RocksDB | New `zksync-os-server` pipeline, RocksDB only ([database design](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/docs/src/design/db.md#L1-L10)) |
 | History | Closer execution ancestry. Preserving Via state, proofs, history, and pending obligations still needs a compatibility and cutover plan. | A changed execution, account, and proof model. Preserving or migrating the same Via obligations needs an explicit plan. |
 
@@ -223,14 +243,14 @@ The difficult parts are protocol decisions, not code volume:
 1. **Execution model.** ZKsync OS is EVM-only today. Via's EraVM contracts, accounts and state must
    be migrated, or the chain restarts from a new genesis. Either choice affects users and funds.
 2. **Proof statement.** The Bitcoin verifier network must verify Airbender proofs instead of Boojum
-   proofs, with a new program, key and public-input binding. The native verifier backend is private
-   today.
+   proofs, with a new program, key and public-input binding. Verifier source is public, but V2 and v3
+   proofs and keys are incompatible, so the version matters.
 3. **Settlement adapter.** Bitcoin inscriptions, confirmations and payouts replace the
    Ethereum-shaped sender and watcher.
 4. **DA payload.** The Celestia transport is reused, and the payload and commitment adapt to version-3
    pubdata.
 5. **Upstream availability.** A supported, fully public, buildable server, OS and prover set
-   matching the current OS line has not been established.
+   matching the newest OS line has not been established.
 
 Inference: items 1 to 4 are comparable to completed migrations by funded teams. Celo moved to the
 OP Stack with a new client and preserved history, reporting that it removed a 365,000-line diff
@@ -244,7 +264,7 @@ outside Via's control and is why the refork waits.
 | Option | For | Against |
 | --- | --- | --- |
 | Refork onto the last Era `main` | Closest to today's code. Existing interface research applies. | Builds on a VM its owner is retiring. Via would carry a second end-of-life alone. |
-| Refork onto ZKsync OS | Where upstream development continues. | EVM-only today. The current line depends on private source. No inspected public server pairs with it. Migration of contracts and history is undefined. |
+| Refork onto ZKsync OS | Where upstream development continues. | EVM-only today. A compatible public server remains unverified. Migration of contracts and history is undefined. |
 | Era now, ZKsync OS later | Could relieve near-term constraints. | Pays the integration cost twice and can require two cutovers. |
 | Wait, with defined exit conditions | Avoids committing to a retiring stack or to an incomplete public stack. | Today's fork keeps its divergence. Waiting needs explicit triggers to stay bounded. |
 
@@ -253,9 +273,8 @@ moves Via onto a stack in security maintenance. ZKsync OS has the strongest evid
 upstream alignment, but a refork needs a complete, public, buildable stack, and that is not
 established today.
 
-If the private dependencies stay private for many months, or the publication delay is extended to
-ZKsync OS without an end date, ZKsync OS stops being a realistic target. The target question would
-then reopen, including staying on Via's own Era fork.
+If public exports stop, or the publication delay is extended to ZKsync OS without an end date,
+reconsider the target, including the option of staying on Via's own Era fork.
 
 ### Exit conditions before a refork starts
 
@@ -269,35 +288,53 @@ The refork stays deferred until all three conditions hold:
    history, and pending obligations such as withdrawals not yet paid.
 3. Upstream source-publication and support arrangements are workable for an independent chain.
 
-Then a bounded vertical spike comes first: Bitcoin ingestion, execution, Celestia publication, and
-proof verification, including one restart and one Bitcoin reorg. A full refork commitment follows
-only if that spike succeeds.
+As of 2026-12-26, all three conditions remain open. The public OS manifest now pins public interface
+and prover revisions. The review found no matching server, did not check matching contracts and did
+not establish a reproducible build with proof verification. Via can document its own compatibility
+requirements now. The review found no new statement from Matter Labs on future source
+publication.
+
+Once these conditions hold, first test Bitcoin ingestion, execution, Celestia publication and proof
+verification together, including one restart and one Bitcoin reorg. A full refork commitment follows
+only if that trial succeeds.
 
 ### What current via-core work does meanwhile
 
 See [Refork preparation prior art](refork-preparation-prior-art.md) for preparation examples and
 their limits.
 
-Fixes continue on today's via-core. This work is target-neutral: it pays off today, on ZKsync OS,
-and on Via's own Era fork. Each fix should leave something a future target can reuse:
+Keep Via behavior easy to find on the current fork. The [port estimate](#how-large-a-zksync-os-port-is)
+assumes `via_*` directories carry over while inherited code gets replaced. Via already uses the
+`via_` prefix for components and files alongside inherited code, and its own binaries assemble them.
+A rule embedded in an inherited file is easy to overlook during a port.
 
-- A behavior contract: what Via must do, in observable terms, apart from the code that does it.
-- Regression evidence: a test or fixture that fails if the behavior breaks.
-- Preserved golden bytes, proof statements, signing rules, and restart and reorg cases.
-- Consolidation of shared Via behavior where correctness risk, repeated maintenance cost, or the port
+- Extend the existing Via owner. Where inherited code must change, keep the change to a small hook that
+  calls it.
+- Keep Via rules separate from the node framework, state keeper, database access and configuration
+  loading. Those integrations would change with the base.
+- Do not clone an upstream component to avoid a small hook, and do not add abstractions for a target
+  without a working consumer. The [prior art](refork-preparation-prior-art.md#mozilla-used-a-seam-with-a-running-second-implementation)
+  shows a benefit only where a second implementation actually ran.
+- Check dependencies even in clearly named Via components. Several `via_*` crates still
+  [depend on Era crates](refork-preparation-prior-art.md#dependency-reachability-is-separate-from-shared-ownership).
+
+Give the next implementation a way to verify the behavior.
+
+- Describe the result Via must produce and provide a test or fixture that detects a change.
+- Preserve golden bytes, proof statements, signing rules, and restart and reorg cases.
+- Consolidate shared Via behavior where correctness risk, repeated maintenance cost, or the port
   boundary justifies it. Prioritize Bitcoin ingestion, wallet and authority history, inscription
   delivery, and reorg and restart contracts, which stay Via-owned on any execution target. Keep
-  role-specific scheduling and Era adapters outside those shared owners. Current work touching a
-  duplicate is one trigger, not the limit. Defer cleanup of code with an evidenced replacement, such
-  as the Era binary bootstrap. Preserve versioned historical formats and their regression evidence
-  until their removal is explicitly justified. See
+  role-specific scheduling and Era adapters outside those shared owners. Defer cleanup of code
+  with a known replacement, such as the Era binary bootstrap. Preserve versioned historical formats
+  and their regression evidence until their removal is explicitly justified. See
   [Duplication paydown and the refork](duplication-paydown-and-refork.md) for the evidence, and
   [issue #382](https://github.com/vianetwork/via-core/issues/382) for the refork's no-sibling-trees
   requirement.
 
 Do not start ZKsync OS-specific work, such as adapting to its interfaces or writing a Bitcoin
-settlement adapter, before the exit conditions hold. The public code trails the current line, and
-the target can still change.
+settlement adapter, before the exit conditions hold. Public code can trail private work, and the
+target can still change.
 
 ### Refork-method findings that hold for any target
 
@@ -340,15 +377,14 @@ forks. They do not depend on which upstream Via picks.
 The decision and the method findings are stable. The facts below are bound to revisions and dates,
 and they go stale as upstream moves:
 
-- Which branch of each repository carries current work. On 2026-10-20 it was zksync-os
-  `v0.5.x-private` and, for the server, the 0.5-family branches; it can move back to `main` or on to
-  another branch.
+- Which branch of each repository carries current work. On 2026-12-26 it was `public-0.6.0` for
+  zksync-os, `main` for airbender-platform and `av_gkr_compiler` for zksync-airbender. The review
+  found no active public server branch for that OS line.
 - Repository tips and dates for zksync-era, zksync-os, zksync-os-server and zksync-os-interface,
   on both the default branch and the active line.
-- Merged pull-request counts since 2026-09-01, and the branches they merged into.
-- Whether `zksync-airbender-private` is publicly reachable, and whether the `-private` tags have
-  public equivalents.
-- Whether any public server branch pairs with the current OS line.
+- Pull requests merged since the last check, and the branches they merged into.
+- Whether the newest OS line pins public dependencies, builds from them and has a release tag.
+- Whether any public server branch pairs with the newest OS line.
 - The scope and end date of the publication delay, and whether it covers ZKsync OS or Airbender.
 - The ZKsync OS pubdata modes, the DA commitment scheme, and the Ethereum-shaped `SendToL1` command.
 - The ZKsync OS FAQ wording on execution environments and mainnet status.
@@ -362,11 +398,11 @@ To re-check them:
    `gh api repos/<repo>/pulls/<number>`. Check which branch implements the newest
    zksync-os-interface release. Compare candidates with
    `gh api repos/<repo>/compare/main...<branch>` for the ahead and behind counts. A quiet default
-   branch alone does not show that a project stopped, and an active `main` can replace a release
-   branch again.
+   branch can coexist with active work elsewhere. Read the actual changes and check which
+   dependencies the manifest pins.
 2. Resolve the tip SHA of the default branch and of the active line.
-3. Check `gh api repos/matter-labs/zksync-airbender-private`. A 404 means the dependency is still
-   unavailable. Also check whether the active line's manifest still names private repositories.
+3. Check the dependencies in the manifest and lockfiles. If `gh api repos/<repo>` returns 404, record
+   that the caller could not access the repository. That response alone cannot establish why.
 4. Repeat the source checks at the new SHAs: the manifest, `SendToL1`, `PubdataMode`, the DA
    commitment scheme, and a search for Celestia or Bitcoin support.
 5. Re-read the ZKsync OS FAQ, the newest Matter Labs deliverables report, the EraVM security update,
@@ -395,7 +431,8 @@ once.
 
 1. Which complete source cohort does Matter Labs support for new independent ZKsync OS chains,
    including the production server and prover dependencies?
-2. Will the private dependencies of the current OS line be published, and when?
+2. Will Matter Labs keep publishing the OS, server and prover for each release, and how long after it
+   ships?
 3. What does "covered Era protocol code" include, does the delay end, and does it extend to ZKsync OS?
 4. Will ZKsync OS execute EraVM bytecode or support native account abstraction, and when?
 5. Which Via contracts, accounts, state, history, and pending obligations must survive a

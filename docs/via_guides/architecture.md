@@ -5,10 +5,12 @@ structure of the physical architecture of the Via project.
 
 ## High-Level Overview
 
-This repository is the fork of the [zksync-era](https://github.com/matter-labs/zksync-era) repository. In contrast to
-ZKsync Era, Via is the Bitcoin rollup that uses Celestia as a data availability layer and dedicated Verifier Network for
-settlement. Considerring this it inherits only certain parts of the ZKsync protocol. Our coding convention is not to
-modify a source file/folder, but to clone it with the `via_` prefix. Here are the sections relevant to Via Protocol:
+Via is a Bitcoin rollup forked from [zkSync Era](https://github.com/matter-labs/zksync-era). It uses Celestia for data
+availability and a dedicated verifier network for settlement.
+
+Via binaries such as `via_server` assemble the components. Use the `via_` prefix for Via components and modules
+alongside inherited code. Extend the component that already owns the behavior. When an inherited component needs to call
+Via code, keep the hook small. Cloning the whole component adds a second copy to maintain and port.
 
 <ins>**Smart Contracts:**</ins> All the smart contracts in charge of the protocols on the L2, including L2 and system
 contracts.
