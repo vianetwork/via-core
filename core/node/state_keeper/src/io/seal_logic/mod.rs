@@ -236,6 +236,7 @@ impl UpdatesManager {
         let progress = L1_BATCH_METRICS.start(L1BatchSealStage::CommitL1Batch);
         transaction.commit().await?;
         progress.observe(None);
+        l2_block_command.report_l2_block_metrics(started_at, true);
 
         let writes_metrics = self.storage_writes_deduplicator.metrics();
         // Sanity check metrics.
@@ -337,12 +338,14 @@ impl L2BlockSealCommand {
         } else {
             SealStrategy::Parallel(&pool)
         };
+        let started_at = Instant::now();
         self.seal_inner(&mut strategy, false)
             .await
             .with_context(|| format!("failed sealing L2 block #{l2_block_number}"))?;
         if let SealStrategy::Sequential(tx) = strategy {
             tx.commit().await?;
         }
+        self.report_l2_block_metrics(started_at, false);
         Ok(())
     }
 
@@ -358,7 +361,6 @@ impl L2BlockSealCommand {
         strategy: &mut SealStrategy<'_>,
         is_fictive: bool,
     ) -> anyhow::Result<()> {
-        let started_at = Instant::now();
         self.ensure_valid_l2_block(is_fictive)
             .context("L2 block is invalid")?;
 
@@ -418,12 +420,6 @@ impl L2BlockSealCommand {
             .await?;
         progress.observe(None);
 
-        // Report metrics.
-        let progress = L2_BLOCK_METRICS.start(L2BlockSealStage::ReportTxMetrics, is_fictive);
-        self.report_transaction_metrics();
-        progress.observe(Some(self.l2_block.executed_transactions.len()));
-
-        self.report_l2_block_metrics(started_at);
         Ok(())
     }
 
@@ -550,7 +546,11 @@ impl L2BlockSealCommand {
         }
     }
 
-    fn report_l2_block_metrics(&self, started_at: Instant) {
+    fn report_l2_block_metrics(&self, started_at: Instant, is_fictive: bool) {
+        let progress = L2_BLOCK_METRICS.start(L2BlockSealStage::ReportTxMetrics, is_fictive);
+        self.report_transaction_metrics();
+        progress.observe(Some(self.l2_block.executed_transactions.len()));
+
         let l2_block_number = self.l2_block.number;
 
         L2_BLOCK_METRICS

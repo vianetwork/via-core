@@ -123,7 +123,7 @@ impl ViaTransactionsDal<'_, '_> {
         tx: &L1Tx,
         l1_block_number: L1BlockNumber,
         tx_id: H256,
-    ) -> DalResult<()> {
+    ) -> DalResult<bool> {
         let contract_address = tx.execute.contract_address.unwrap_or_default().0.to_vec();
 
         let tx_hash = tx.hash();
@@ -151,7 +151,7 @@ impl ViaTransactionsDal<'_, '_> {
 
         let signature = tx_id.as_bytes();
 
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             INSERT INTO
             transactions (
@@ -228,9 +228,19 @@ impl ViaTransactionsDal<'_, '_> {
         .instrument("insert_transaction_l1")
         .report_latency()
         .with_arg("tx_hash", &tx_hash)
-        .fetch_optional(self.storage)
+        .execute(self.storage)
         .await?;
-        Ok(())
+        if result.rows_affected() == 1 {
+            return Ok(true);
+        }
+        // An imported L2 transaction can already occupy this hash.
+        // Only a Bitcoin receipt makes the conflict a replay.
+        if self.recorded_deposits(&[tx_id]).await?.is_empty() {
+            return Err(Instrumented::new("insert_transaction_l1").constraint_error(
+                anyhow::anyhow!("Conflicting Bitcoin deposit {tx_id} at transaction {tx_hash}"),
+            ));
+        }
+        Ok(false)
     }
 
     pub async fn recorded_deposits(&mut self, tx_ids: &[H256]) -> DalResult<HashSet<H256>> {
@@ -239,7 +249,8 @@ impl ViaTransactionsDal<'_, '_> {
         let recorded = sqlx::query!(
             r#"
             SELECT DISTINCT signature AS "txid!" FROM transactions
-            WHERE octet_length(signature) = 32 AND signature = ANY($1)
+            WHERE is_priority AND priority_op_id IS NOT NULL
+              AND octet_length(signature) = 32 AND signature = ANY($1)
             "#,
             &ids as &[&[u8]],
         )
@@ -305,8 +316,7 @@ mod tests {
             .await
     }
 
-    #[tokio::test]
-    async fn via_import_preserves_deposits_and_mixed_block_order_on_replay() -> anyhow::Result<()> {
+    async fn execution_store() -> anyhow::Result<Connection<'static, Core>> {
         let pool = ConnectionPool::<Core>::test_pool().await;
         let mut store = pool.connection().await?;
         store
@@ -321,6 +331,55 @@ mod tests {
             .via_indexer_dal()
             .init_checkpoint("via_btc_watch", checkpoint(44))
             .await?;
+        Ok(store)
+    }
+
+    #[tokio::test]
+    async fn via_import_cannot_replace_a_watched_deposit_with_an_l2_transaction() -> anyhow::Result<()> {
+        let mut store = execution_store().await?;
+        let tx = deposit(1);
+        store.via_transactions_dal()
+            .insert_transaction_l1(&tx, tx.eth_block(), H256::repeat_byte(8)).await?;
+        let mut other = mock_l2_transaction();
+        other.set_input(vec![1], tx.hash());
+        assert!(execute(&mut store, &[mock_execution_result(other)]).await.is_err());
+        execute(&mut store, &[mock_execution_result(tx)]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_prior_l2_import_cannot_silently_discard_a_later_deposit() -> anyhow::Result<()> {
+        let mut store = execution_store().await?;
+        let tx = deposit(1);
+        let mut other = mock_l2_transaction();
+        other.set_input(vec![1], tx.hash());
+        execute(&mut store, &[mock_execution_result(other)]).await?;
+        let id = H256::repeat_byte(8);
+        let mut deposits = store.via_transactions_dal();
+        let error = deposits.insert_transaction_l1(&tx, tx.eth_block(), id).await.unwrap_err().generalize();
+        assert!(error.root_cause().to_string().contains("Conflicting Bitcoin deposit"), "{error:#}");
+        assert!(deposits.recorded_deposits(&[id]).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn via_import_l2_signature_is_not_a_deposit_receipt() -> anyhow::Result<()> {
+        let mut store = execution_store().await?;
+        let txid = H256::repeat_byte(8);
+        let mut other = mock_l2_transaction();
+        other.common_data.signature = txid.as_bytes().to_vec();
+        execute(&mut store, &[mock_execution_result(other)]).await?;
+        let mut deposits = store.via_transactions_dal();
+        assert!(deposits.recorded_deposits(&[txid]).await?.is_empty());
+        let tx = deposit(1);
+        deposits.insert_transaction_l1(&tx, tx.eth_block(), txid).await?;
+        assert!(deposits.recorded_deposits(&[txid]).await?.contains(&txid));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn via_import_preserves_deposits_and_mixed_block_order_on_replay() -> anyhow::Result<()> {
+        let mut store = execution_store().await?;
         let mut first = deposit(1);
         let last = deposit(2);
         let ids = [H256::from_low_u64_be(9), H256::from_low_u64_be(10)];
