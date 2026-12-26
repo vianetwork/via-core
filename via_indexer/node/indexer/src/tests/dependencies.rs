@@ -1,4 +1,4 @@
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{sha256, Hash};
 
 use super::*;
 
@@ -41,6 +41,13 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
     let canonical = chain.canonical.clone();
     let fixture = Fixture::start(server(chain)?, genesis).await?;
     fixture.scan(&[2]).await?;
+    // The approval in block 2 depends on block 9 even though it changes no payments or wallets.
+    let bytes =
+        [2_i64.to_be_bytes().as_slice(), &9_i64.to_be_bytes(), canonical[&9].as_byte_array()]
+            .concat();
+    let (digest,): (Vec<u8>,) =
+        fixture.row("SELECT effect_hash FROM history_blocks WHERE height = 2").await?;
+    assert_eq!(digest, sha256::Hash::hash(&bytes).to_byte_array());
     let mut storage = fixture.pool.connection().await?;
     let middle = "SELECT height, xmin::text FROM history_blocks WHERE height BETWEEN 4 AND 9 ORDER BY height";
     let before: Vec<(i64, String)> = sqlx::query_as(middle).fetch_all(storage.conn()).await?;
@@ -155,6 +162,36 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
             assert_eq!(fixture.saved_block().await?, old.block);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_displaced_proposal_rolls_back_the_replay_batch() -> anyhow::Result<()> {
+    let (fixture, source) = Fixture::late_proposal(3).await?;
+    let saved = fixture.position().await?;
+    fixture.scan(&[3]).await?;
+    let old = fixture.deposits().await?;
+    fixture.rewind_position(saved).await?;
+    fixture.open(false).await?;
+    fixture.poll().await?;
+    // The final check sees a different block after the scanner wrote the deposit.
+    let server = BitcoinRpcServer::new(None, false, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        if request["method"] == "getblockhash" && request["params"][0] == 3 {
+            let replacement = chain.block(3, 1, vec![]);
+            chain.canonical.insert(3, saved.through().hash);
+            return serde_json::json!(replacement);
+        }
+        chain.answer(&request)
+    })?;
+    assert_replay_pending(fixture.poll_at(&server.url("replay")).await, saved.through());
+    let progress = "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata";
+    assert_eq!(fixture.row::<(i64,)>(progress).await?, (2,));
+    assert!(fixture.deposit_ids("via_history_rebuild.deposits").await?.is_empty());
+    assert!(fixture.stopped().await?);
+    assert_eq!(fixture.deposits().await?, old);
+    fixture.recover().await?;
+    assert_eq!(fixture.deposits().await?, old);
     Ok(())
 }
 

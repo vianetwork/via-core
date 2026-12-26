@@ -89,18 +89,24 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
         panic!("missing pending repair")
     };
     let next = dal.replay_position(&repair).await?;
-    // The opening wallets can change after the first read, while the reader checks Bitcoin.
-    let mut changed = transaction.start_transaction().await?;
-    sqlx::query(
-        "UPDATE via_history_rebuild.via_wallets SET tx_hash = repeat('f', 64) WHERE role = 'Bridge'",
-    )
-        .execute(changed.conn())
-        .await?;
-    assert_error(
-        changed.via_indexer_dal().publish_replay(&repair, next, ROLLBACK_SEARCH_LIMIT).await,
-        "opening does not match the retained branch",
-    );
-    changed.rollback().await?;
+    // Publication must recheck the plan and opening wallets after the Bitcoin request.
+    let plan = "replay does not match the stopped repair";
+    for (update, reason) in [
+        ("UPDATE history_repairs SET stopped = TRUE", plan),
+        ("UPDATE history_repairs SET target = target + 1", plan),
+        (
+            "UPDATE via_history_rebuild.via_wallets SET tx_hash = repeat('f', 64) WHERE role = 'Bridge'",
+            "opening does not match the retained branch",
+        ),
+    ] {
+        let mut changed = transaction.start_transaction().await?;
+        assert_eq!(sqlx::query(update).execute(changed.conn()).await?.rows_affected(), 1);
+        assert_error(
+            changed.via_indexer_dal().publish_replay(&repair, next, ROLLBACK_SEARCH_LIMIT).await,
+            reason,
+        );
+        changed.rollback().await?;
+    }
     let published =
         transaction.via_indexer_dal().publish_replay(&repair, next, ROLLBACK_SEARCH_LIMIT).await?;
     assert!(matches!(published, Publication::Staged));
