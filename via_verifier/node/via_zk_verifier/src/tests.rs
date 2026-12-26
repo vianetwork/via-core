@@ -930,6 +930,14 @@ async fn a_later_database_error_rolls_back_the_development_marker_and_effects() 
             .await
             .unwrap();
     assert!(finalized);
+    let batch: Option<i64> = sqlx::query_scalar(
+        "SELECT executed_l1_batch_number FROM protocol_versions WHERE upgrade_tx_hash = $1",
+    )
+    .bind(upgrade.as_bytes())
+    .fetch_one(storage.conn())
+    .await
+    .unwrap();
+    assert_eq!(batch, Some(BATCH));
     assert_eq!(
         storage.via_protocol_versions_dal().get_in_progress_upgrade_tx_hash().await.unwrap(),
         None

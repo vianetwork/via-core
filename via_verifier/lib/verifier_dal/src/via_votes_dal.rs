@@ -718,10 +718,11 @@ impl ViaVotesDal<'_, '_> {
     }
 
     pub async fn delete_votable_transactions(&mut self, l1_batch_number: i64) -> DalResult<()> {
-        // Only bootstrap has a zero upgrade hash. The store does not say which verified
-        // batch executed a later upgrade, so deleting one could leave the wrong rules active.
+        // A legacy upgrade may have executed in the verified suffix we are about to replace.
+        // Bootstrap has a zero upgrade hash and always precedes the first batch.
         let ambiguous: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM protocol_versions WHERE executed AND upgrade_tx_hash <> $1)
+            "SELECT EXISTS (SELECT 1 FROM protocol_versions
+                            WHERE executed AND executed_l1_batch_number IS NULL AND upgrade_tx_hash <> $1)
                 AND EXISTS (SELECT 1 FROM via_votable_transactions
                             WHERE l1_batch_number > $2 AND l1_batch_status IS TRUE)",
         )
@@ -735,9 +736,14 @@ impl ViaVotesDal<'_, '_> {
                 anyhow::anyhow!("Cannot locate the executed protocol upgrade relative to batch {l1_batch_number}. Preserve the store and reconcile."),
             ));
         }
-        sqlx::query_scalar!(
+        sqlx::query!(
             r#"
-            DELETE FROM via_votable_transactions 
+            WITH reset_upgrades AS (
+                UPDATE protocol_versions
+                SET executed = FALSE, executed_l1_batch_number = NULL
+                WHERE executed_l1_batch_number > $1
+            )
+            DELETE FROM via_votable_transactions
             WHERE l1_batch_number > $1
             "#,
             l1_batch_number
@@ -754,6 +760,8 @@ impl ViaVotesDal<'_, '_> {
         l1_batch_number: i64,
         parent_hash: &[u8],
     ) -> DalResult<bool> {
+        // A legacy rejection leaves its sibling in the same store.
+        // The timing of the local tally must not decide which replacement the reader sees.
         let exists = sqlx::query_scalar!(
             r#"
             SELECT EXISTS (
@@ -765,7 +773,6 @@ impl ViaVotesDal<'_, '_> {
                 WHERE child.l1_batch_number = $1
                   AND child.prev_l1_batch_hash = $2
                   AND parent.l1_batch_status IS NOT FALSE
-                  AND parent.is_finalized IS NOT FALSE
             )
             "#,
             l1_batch_number,

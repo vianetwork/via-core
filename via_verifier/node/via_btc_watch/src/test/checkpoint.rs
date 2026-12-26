@@ -55,7 +55,7 @@ async fn upgrade_approval_preserves_the_executed_version_through_restart() -> an
         versions
             .save_protocol_version(current, &[2; 32], &[3; 32], original.as_bytes(), &[4; 32])
             .await?;
-        versions.mark_upgrade_as_executed(original.as_bytes()).await?;
+        versions.mark_upgrade_as_executed(original, 1).await?;
         let gauge = &METRICS.inscriptions_processed[&crate::metrics::InscriptionStage::Upgrade];
         if current == previous {
             let before = gauge.get();

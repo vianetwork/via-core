@@ -89,7 +89,7 @@ async fn resume_or_bootstrap(
             state.snark_wrapper_vk_hash.as_bytes(),
         )
         .await?;
-    tx.via_protocol_versions_dal().mark_upgrade_as_executed(H256::zero().as_bytes()).await?;
+    tx.via_protocol_versions_dal().mark_upgrade_as_executed(H256::zero(), 0).await?;
     tx.via_indexer_dal().init_from_bootstrap(MODULE, &state, position).await?;
     bootstrap.client.confirm_checkpoint(position).await?;
     tx.commit().await?;

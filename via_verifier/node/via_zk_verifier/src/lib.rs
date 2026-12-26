@@ -526,7 +526,7 @@ async fn record_approval(
     if let Some(upgrade_tx_hash) = upgrade_tx_hash {
         transaction
             .via_protocol_versions_dal()
-            .mark_upgrade_as_executed(upgrade_tx_hash.as_bytes())
+            .mark_upgrade_as_executed(upgrade_tx_hash, l1_batch_number)
             .await?;
     }
 

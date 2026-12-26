@@ -155,3 +155,10 @@ obligations and signing risk as they are. A restart clears only the in-memory pr
 reader again. A durable recovery marker survives. Re-reading old history needs a separately approved procedure and a
 rehearsal on a copy of the database. Never mark batches final by hand, and never move the position forward to get past
 the pause. [ADR 0007](../adr/0007-serialize-verifier-scans-and-cap-recovery.md) explains the decision.
+
+If the verifier reports that it cannot locate an executed protocol upgrade, a replacement would remove verified batches
+and an older execution has no recorded batch. Keep the database and batch data intact. Check the first upgrade log
+against the registered transaction hash and the accepted proof history. Arrange a reviewed repair before resuming. Do
+not clear the execution flag or guess a batch number.
+[ADR 0026](../adr/0026-pause-new-patches-of-registered-protocol-versions.md) describes which execution records the
+verifier can safely rewind.

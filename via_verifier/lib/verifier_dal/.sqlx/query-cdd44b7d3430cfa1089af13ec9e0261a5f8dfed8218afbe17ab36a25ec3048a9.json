@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH reset_upgrades AS (\n                UPDATE protocol_versions\n                SET executed = FALSE, executed_l1_batch_number = NULL\n                WHERE executed_l1_batch_number > $1\n            )\n            DELETE FROM via_votable_transactions\n            WHERE l1_batch_number > $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cdd44b7d3430cfa1089af13ec9e0261a5f8dfed8218afbe17ab36a25ec3048a9"
+}
