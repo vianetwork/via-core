@@ -112,6 +112,36 @@ async fn a_stopped_fork_cannot_hide_a_mixed_original_by_archiving_it() -> anyhow
 }
 
 #[tokio::test]
+async fn a_later_restore_cannot_push_a_payment_beyond_the_rebuild_target() -> anyhow::Result<()> {
+    let (fixture, source, _) = Fixture::two_deposits().await?;
+    let original = fixture.deposits().await?;
+    let saved = source.lock().unwrap().checkpoint(2);
+    fixture.rewind_position(saved).await?;
+    let mut store = fixture.pool.connection().await?;
+    // A store without a ledger starts an independent rebuild through block 2.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE later AS SELECT * FROM deposits WHERE block_number = 3;
+         DELETE FROM deposits WHERE block_number = 3;
+         DELETE FROM history_blocks;",
+    )
+    .execute(store.conn())
+    .await?;
+    fixture.initializer(false).indexer_wallets().await?;
+    fixture.poll().await?;
+    // Restoring a newer payment table must not let publication archive a block it never replayed.
+    let restored =
+        sqlx::query("INSERT INTO deposits SELECT * FROM later").execute(store.conn()).await?;
+    assert_eq!(restored.rows_affected(), 1);
+    fixture.assert_dispute("history beyond the replay target").await?;
+    fixture.assert_held(&original).await?;
+    let staged: i64 = sqlx::query_scalar("SELECT count(*) FROM via_history_rebuild.deposits")
+        .fetch_one(store.conn())
+        .await?;
+    assert_eq!(staged, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_cutoff_from_a_different_plan_cannot_publish() -> anyhow::Result<()> {
     let (fixture, source) = Fixture::late_proposal(3).await?;
     let required = fixture.position().await?.through();

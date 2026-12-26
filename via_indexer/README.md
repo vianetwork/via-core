@@ -87,7 +87,9 @@ checks cannot prove the origin of a backup or detect an omission by the original
 
 The rebuild must agree on every payment, wallet and block through 41, including evidence from later blocks that
 influenced a wallet decision. If it agrees, the reader archives the rows after 41 and publishes the replayed rows. If a
-deposit from 39 is missing, both copies stay available for comparison. An operator must resolve that difference.
+deposit from 39 is missing, both copies stay available for comparison. The same applies if a second restore adds
+payments, wallets or processed blocks beyond the planned replay. A header saved for a later proposal can extend past
+that target without counting as a processed block. An operator must resolve any disagreement.
 
 During replay, users can still see the previous history. Successful publication switches the affected rows, wallets and
 checkpoint together. It changes no balance, vote, signature or Bitcoin payout.

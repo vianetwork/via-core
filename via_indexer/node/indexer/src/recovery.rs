@@ -50,8 +50,11 @@ impl L1Indexer {
         }
 
         let conflict = if repair.rebuild {
-            dal.restore_conflict(repair.original).await?.map(|table| {
-                format!("Rebuilt {table} disagree through block {}", repair.original.block.height)
+            dal.restore_conflict(&repair).await?.map(|reason| {
+                format!(
+                    "History rebuild conflict ({reason}). Saved block {}, replay target {}",
+                    repair.original.block.height, repair.target
+                )
             })
         } else {
             // A wallet decision can move the replay start below the search limit.

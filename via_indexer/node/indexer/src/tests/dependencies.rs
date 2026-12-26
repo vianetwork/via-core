@@ -145,6 +145,36 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
 }
 
 #[tokio::test]
+async fn a_later_header_only_blocks_publication_if_it_was_processed() -> anyhow::Result<()> {
+    for processed in [false, true] {
+        let (fixture, _) = Fixture::late_proposal(5).await?;
+        let saved = fixture.position().await?;
+        let mut store = fixture.pool.connection().await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE headers AS SELECT * FROM history_blocks;
+             DELETE FROM history_blocks;",
+        )
+        .execute(store.conn())
+        .await?;
+        fixture.initializer(false).indexer_wallets().await?;
+        sqlx::query("INSERT INTO history_blocks SELECT * FROM headers")
+            .execute(store.conn())
+            .await?;
+        if processed {
+            // Even a scan of an empty block would put the restored ledger ahead of this plan.
+            sqlx::query("UPDATE history_blocks SET deposits = 0, withdrawals = 0, wallets = 0 WHERE height = 3")
+                .execute(store.conn())
+                .await?;
+            fixture.assert_dispute("history beyond the replay target").await?;
+        } else {
+            fixture.recover().await?;
+            assert_eq!(fixture.position().await?, saved);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn restoring_a_checkpoint_also_compares_its_later_wallet_evidence() -> anyhow::Result<()> {
     let (fixture, _) = Fixture::late_proposal(5).await?;
     let saved = fixture.position().await?;

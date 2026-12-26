@@ -20,14 +20,17 @@ impl ViaIndexerDal<'_, '_> {
 
     /// Compare Bitcoin-derived fields only. Wallet row IDs and database insert times differ on replay.
     /// The timestamp in deposits is Bitcoin block time and is part of the payment.
-    pub async fn restore_conflict(
-        &mut self,
-        saved: ScanCheckpoint,
-    ) -> anyhow::Result<Option<String>> {
+    pub async fn restore_conflict(&mut self, repair: &Repair) -> anyhow::Result<Option<String>> {
         use super::ancestry::hash_bytes;
+        let saved = repair.original;
         Ok(sqlx::query_scalar!(
             r#"
             SELECT CASE
+                -- A later restore can add work beyond the planned replay.
+                -- A proposal header alone does not mean the reader processed that block.
+                WHEN EXISTS (SELECT 1 FROM history_effects WHERE height > $5)
+                  OR EXISTS (SELECT 1 FROM history_blocks WHERE height > $5 AND deposits IS NOT NULL)
+                    THEN 'history beyond the replay target'
                 WHEN NOT EXISTS (
                     SELECT 1 FROM via_history_rebuild.history_blocks
                     WHERE height = $1 AND hash = $2 AND deposits IS NOT NULL
@@ -67,7 +70,8 @@ impl ViaIndexerDal<'_, '_> {
             END AS "conflict?"
             "#,
             i64::from(saved.block.height), hash_bytes(&saved.block),
-            saved.required.map(|b| i64::from(b.height)), saved.required.as_ref().map(hash_bytes)
+            saved.required.map(|b| i64::from(b.height)), saved.required.as_ref().map(hash_bytes),
+            i64::from(repair.target)
         )
         .instrument("compare_restored_history")
         .fetch_one(self.storage)
