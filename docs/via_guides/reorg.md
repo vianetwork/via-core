@@ -26,8 +26,8 @@ confirmations.
   and external nodes, any executed deposit above the scan position or at an unknown Bitcoin height blocks cleanup, even
   before it belongs to a batch. For example, an external node may have executed a deposit from block 44 while its reader
   is at 43. If only 45 changes, the Bitcoin reader stays paused until an operator reconciles the payment. The external
-  node's L2 sync and API can continue. A matching header for 44 alone cannot prove that the payment was in that block.
-  Preserve the marker.
+  node can serve its API, but sync waits at the first L2 block that needs an unconfirmed deposit. A matching header for
+  44 alone cannot prove that the payment was in that block. Preserve the marker.
 - If the fork reaches saved work, the reader stops advancing. The nodes keep a recovery marker in `via_l1_reorg`.
   History records a stop in its own database and exits when Bitcoin confirms a replacement. A restart cannot clear that
   stop. The running main node can still execute deposits already in its queue. Reconcile those deposits along with work
@@ -39,15 +39,23 @@ confirmations.
 
 The [default external-node entrypoint](../../docker/via-external-node/entrypoint.sh) runs database migrations before
 starting the reader. Starting the new image against an older store can therefore change the schema and then fail on the
-missing scan hash. The updated schema rejects height-only writes. Switching back to an old image cannot restore the old
-database. Rehearse the upgrade and a full restore on a copy before starting that image on an existing store.
+missing scan hash. The new constraint rejects inserts and updates that leave the hash `NULL`. Once a row has a hash,
+an old writer can advance its height and leave the previous hash in place. Keep old writers stopped. Switching back to
+an old image cannot restore the database. Rehearse the upgrade and a full restore on a copy before starting the new
+image on an existing store.
 
 The main and external node migration builds two indexes on `transactions`. Allow time for two table scans while writes
 are blocked. The indexes speed up deposit replay and checks for executed deposits near a fork. A check covering the
 whole history can still read the entire table.
 
-Each database uses a transaction lock to coordinate the reader with initialization and recovery. A slow Bitcoin RPC can
+Each database uses a transaction lock to coordinate the reader with initialization and recovery. These transactions
+require `READ COMMITTED` so a reader that waited for the lock sees the previous owner's writes. A slow Bitcoin RPC can
 delay other work under that lock. The lock cannot prevent the Bitcoin chain from changing.
+
+The external node checks every deposit before queuing the L2 block. When sealing it, the node checks again under the
+reader lock and keeps the lock through commit. If the evidence has changed, the block rolls back. Reconcile the reader
+before restarting sync. Older writers could leave an execution without a sealed block. Cleanup checks pending deposits
+again before committing because startup can return one of those executions to the queue.
 
 ## A vote is waiting for Bitcoin
 
@@ -56,9 +64,15 @@ proof for voting. If a reader knows the proof and Bitcoin cannot return it or it
 scan uncommitted and tries again on the next poll. Later deposits can wait behind that vote. Check the transaction ID in
 the error, Bitcoin RPC availability and the transaction index on the reader's Bitcoin node.
 
-An unknown proof or a transaction of the wrong kind still gets skipped. The main and external nodes also skip a vote if
-the proof names a different batch from the one recorded locally. Retrying a failed read cannot recover a vote the reader
-passed before the proof became eligible.
+An unknown proof or a transaction of the wrong kind still gets skipped. The main and external nodes check local
+confirmation after the Bitcoin lookups. A confirmation that arrives during the lookup can count. A confirmation after
+the scan commits cannot recover that vote, even after restart. A vote for a different batch than the one recorded
+locally also gets skipped. The verifier processes proofs and votes in Bitcoin transaction order. A vote before its proof
+is skipped even if the proof appears later in the same block.
+
+Check outstanding proof inscriptions before retiring a sequencer. A main sender still configured with the retired
+address stops updating confirmations, even for inscriptions it already sent. The reader can keep advancing past votes
+for those proofs.
 
 ## Read-only checks
 

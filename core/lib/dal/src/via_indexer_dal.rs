@@ -54,10 +54,6 @@ impl ViaIndexerDal<'_, '_> {
     // Via retains separate tasks, so they share this transaction owner through Bitcoin fetches.
     // https://github.com/graphprotocol/graph-node/blob/6838f4e3cf3607c5bc32ef705dd05aec1eb057ab/store/postgres/src/deployment_store.rs
     pub async fn lock_btc_watch(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.storage.in_transaction(),
-            "Bitcoin watch ownership requires a transaction"
-        );
         BTC_WATCH_OWNER
             .acquire(self.storage)
             .await

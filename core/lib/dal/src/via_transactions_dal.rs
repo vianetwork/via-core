@@ -372,7 +372,9 @@ mod tests {
         Ok(())
     }
 
-    async fn watched_deposit(height: u32) -> anyhow::Result<(Connection<'static, Core>, L1Tx)> {
+    async fn watched_deposit(
+        height: u32,
+    ) -> anyhow::Result<(ConnectionPool<Core>, Connection<'static, Core>, L1Tx)> {
         let pool = ConnectionPool::<Core>::test_pool().await;
         let mut store = pool.connection().await?;
         let tx = deposit(1);
@@ -384,13 +386,13 @@ mod tests {
             .via_transactions_dal()
             .insert_transaction_l1(&tx, tx.eth_block(), H256::repeat_byte(8))
             .await?;
-        Ok((store, tx))
+        Ok((pool, store, tx))
     }
 
     #[tokio::test]
     async fn via_import_requires_a_distinct_matching_observation_for_each_deposit(
     ) -> anyhow::Result<()> {
-        let (mut store, tx) = watched_deposit(43).await?;
+        let (_, mut store, tx) = watched_deposit(43).await?;
         let observed = Transaction::from(tx.clone());
         assert!(
             !store
@@ -439,6 +441,58 @@ mod tests {
         Ok(())
     }
 
+    async fn wait_until_blocked<T>(
+        blocker: &mut Connection<'_, Core>,
+        pid: i32,
+        task: &tokio::task::JoinHandle<T>,
+    ) -> anyhow::Result<()> {
+        timeout(Duration::from_secs(8), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+            )
+            .bind(pid)
+            .fetch_one(blocker.conn())
+            .await?
+            {
+                assert!(!task.is_finished());
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_the_external_block_to_commit_or_roll_back() -> anyhow::Result<()> {
+        for commit in [false, true] {
+            let (pool, mut writer, tx) = watched_deposit(44).await?;
+            let mut reader = pool.connection().await?;
+            let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(reader.conn())
+                .await?;
+            let mut block = writer.start_transaction().await?;
+            execute(&mut block, &[mock_execution_result(tx)]).await?;
+            let cleanup = tokio::spawn(async move {
+                let mut owner = BTC_WATCH_OWNER.begin(&mut reader).await?;
+                owner
+                    .via_l1_block_dal()
+                    .list_l1_batches_with_priority_txs(44)
+                    .await
+            });
+            wait_until_blocked(&mut block, pid, &cleanup).await?;
+            if commit {
+                block.commit().await?;
+            } else {
+                block.rollback().await?;
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(8), cleanup).await???,
+                commit.then_some(0)
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn via_import_rechecks_after_a_queued_scan_or_cleanup_commits() -> anyhow::Result<()> {
         for scan in [false, true] {
@@ -483,20 +537,7 @@ mod tests {
                 tokio::spawn(
                     async move { execute(&mut writer, &[mock_execution_result(tx)]).await },
                 );
-            timeout(Duration::from_secs(8), async {
-                while !sqlx::query_scalar::<_, bool>(
-                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
-                )
-                .bind(pid)
-                .fetch_one(owner.conn())
-                .await?
-                {
-                    assert!(!write.is_finished());
-                    tokio::task::yield_now().await;
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-            .await??;
+            wait_until_blocked(&mut owner, pid, &write).await?;
             owner.commit().await?;
             let result = timeout(Duration::from_secs(8), write).await??;
             assert_eq!(result.is_ok(), scan, "{result:?}");
@@ -510,8 +551,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn via_import_rejects_a_snapshot_older_than_the_recovery_marker() -> anyhow::Result<()> {
+        let (pool, mut writer, tx) = watched_deposit(44).await?;
+        let mut block = writer
+            .transaction_builder()?
+            .set_isolation(crate::IsolationLevel::RepeatableRead)
+            .build()
+            .await?;
+        assert!(block
+            .via_indexer_dal()
+            .ready_watch_checkpoint()
+            .await?
+            .is_some());
+        let mut reader = pool.connection().await?;
+        let mut owner = BTC_WATCH_OWNER.begin(&mut reader).await?;
+        owner
+            .via_l1_block_dal()
+            .insert_reorg_metadata(44, 0)
+            .await?;
+        owner.commit().await?;
+
+        let hash = tx.hash();
+        let result = execute(&mut block, &[mock_execution_result(tx)]).await;
+        block.commit().await?;
+        let row = reader
+            .transactions_dal()
+            .get_storage_tx_by_hash(hash)
+            .await?
+            .unwrap();
+        assert_eq!(row.miniblock_number, None);
+        let error = result.unwrap_err().generalize();
+        assert!(format!("{error:#}").contains("READ COMMITTED"), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn skipped_deposit_update_rolls_back_the_entire_import() -> anyhow::Result<()> {
-        let (mut store, tx) = watched_deposit(44).await?;
+        let (_, mut store, tx) = watched_deposit(44).await?;
         sqlx::query("CREATE FUNCTION skip_update() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'")
             .execute(store.conn()).await?;
         sqlx::query("CREATE TRIGGER skip_deposit BEFORE UPDATE ON transactions FOR EACH ROW EXECUTE FUNCTION skip_update()")

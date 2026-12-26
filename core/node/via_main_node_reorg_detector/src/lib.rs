@@ -169,6 +169,8 @@ impl ViaMainNodeReorgDetector {
                 saved.block.height
             );
         }
+        // Startup can return an unfinished execution to pending between the two checks above.
+        transaction.via_indexer_dal().ensure_watch_coverage(Some(saved.block.height)).await?;
         transaction.commit().await?;
         METRICS.reorg_type[&ReorgType::Soft].set(first_removed_height as usize);
         tracing::info!("Soft reorg handled successfully");
