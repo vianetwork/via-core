@@ -53,7 +53,8 @@ catalog matches the backup. Apply all pending history migrations before taking t
   paused for manual reconciliation. A repair without a matching identifier also needs reconciliation.
 - **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
   hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
-  repair records also requires investigation.
+  repair records also requires investigation. If only completed repairs and archives remain, restore the missing active
+  history from the same backup. The reader cannot treat that database as empty.
 
 The migration owner needs permission to create a schema. Rehearse startup and publication with the intended writer role.
 Check `USAGE` on both schemas and their sequences, and `SELECT` on both `history_effects` views.
@@ -141,9 +142,11 @@ reconcile the affected branch before restarting. Seeing the original block again
 A one-block reorganization can affect history. A later proposal can also disappear while the last scanned block remains
 active. Check both saved hashes when present. If Bitcoin Core reports `confirmations: -1`, check the active hash at that
 height. The node may still be catching up. A different active hash confirms a replacement. A restart can resume a
-verified replay. The original branch returning alone cannot clear the stop. Gaps in the stored path, an unavailable
-common block or more than 100 displaced blocks prevent automatic publication. Keep the saved work and logs for
-[read-only investigation](../docs/via_guides/reorg.md). Never clear a stop by hand or guess a hash.
+verified replay. The original branch returning alone cannot clear the stop. If the bootstrap relied on a replaced block,
+there are no earlier wallets to start from. Preserve the original setup for reconciliation even if the same transaction
+is mined again. Gaps in the stored path, an unavailable common block or more than 100 displaced blocks also prevent
+automatic publication. Keep the saved work and logs for [read-only investigation](../docs/via_guides/reorg.md). Never
+clear a stop by hand or guess a hash.
 
 ### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
 

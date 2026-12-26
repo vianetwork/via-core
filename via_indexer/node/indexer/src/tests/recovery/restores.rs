@@ -148,6 +148,25 @@ async fn an_earlier_dependency_must_still_belong_to_the_saved_path() -> anyhow::
 }
 
 #[tokio::test]
+async fn an_archive_without_the_published_history_is_not_a_fresh_store() -> anyhow::Result<()> {
+    let (fixture, original, _) = Fixture::staged_fork().await?;
+    fixture.recover().await?;
+    let mut store = fixture.pool.connection().await?;
+    sqlx::raw_sql("TRUNCATE indexer_metadata, history_blocks, via_wallets, deposits, withdrawals")
+        .execute(store.conn())
+        .await?;
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("Missing or zero history checkpoint"), "{error:#}");
+    let archived: (String, bool) = sqlx::query_as(
+        "SELECT encode(tx_id, 'hex'), EXISTS(SELECT 1 FROM indexer_metadata) FROM archived_deposits",
+    )
+    .fetch_one(store.conn())
+    .await?;
+    assert_eq!(archived, (original, false));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_replay_without_its_source_is_not_an_empty_database() -> anyhow::Result<()> {
     let (fixture, original) = Fixture::with_deposit().await?;
     let mut store = fixture.pool.connection().await?;
@@ -165,6 +184,29 @@ async fn a_replay_without_its_source_is_not_an_empty_database() -> anyhow::Resul
                 .await?;
         assert_eq!(kept, original);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
+) -> anyhow::Result<()> {
+    let wallets = fixture_wallets();
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&wallets);
+    // The bootstrap covers block 1 but its transaction first appears in block 3.
+    let bootstrap = chain.transactions[&genesis.bootstrap_txids[0]].clone();
+    chain.block(1, 1, vec![]);
+    chain.block(2, 0, vec![]);
+    let original = chain.block(3, 0, vec![bootstrap.clone()]);
+    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+    assert_eq!(fixture.position().await?.through().hash, original);
+    source.lock().unwrap().block(3, 1, vec![bootstrap]);
+    fixture.assert_dispute("Saved Bitcoin position differs from the stored path").await?;
+    let error = fixture.poll().await.unwrap_err();
+    assert!(format!("{error:#}").contains("No retained history"), "{error:#}");
+    assert!(fixture.initializer(true).indexer_wallets().await.is_err());
+    fixture.assert_held(&[]).await?;
+    assert_eq!(fixture.wallets_after(1).await?, wallets);
     Ok(())
 }
 

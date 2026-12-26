@@ -33,11 +33,17 @@ impl Fixture {
         let (fixture, source) = Fixture::switchable(chain, genesis).await?;
         fixture.scan(&[2]).await?;
         source.lock().unwrap().block(2, 1, vec![next.clone()]);
-        fixture.initializer(false).indexer_wallets().await?;
-        fixture.poll().await?;
-        fixture.poll().await?;
-        assert!(fixture.stopped().await?);
+        fixture.stage_replay().await?;
         Ok((fixture, first.compute_txid().to_string(), next.compute_txid().to_string()))
+    }
+
+    /// A one-batch fork takes two polls to plan and scan before publication.
+    async fn stage_replay(&self) -> anyhow::Result<()> {
+        self.initializer(false).indexer_wallets().await?;
+        self.poll().await?;
+        self.poll().await?;
+        assert!(self.stopped().await?);
+        Ok(())
     }
 
     pub(super) async fn poll(&self) -> anyhow::Result<()> {
@@ -222,9 +228,7 @@ async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::R
     let (fixture, source, first) = Fixture::two_deposits().await?;
     let original = fixture.deposits().await?;
     source.lock().unwrap().block(3, 1, vec![]);
-    fixture.initializer(false).indexer_wallets().await?;
-    fixture.poll().await?;
-    fixture.poll().await?;
+    fixture.stage_replay().await?;
     let replacement = deposit(&fixture_wallets().bridge, 13);
     let expected = [first.compute_txid().to_string(), replacement.compute_txid().to_string()];
     let server = BitcoinRpcServer::new(None, false, move |_, request| {
@@ -254,10 +258,7 @@ async fn a_second_fork_replans_from_the_visible_branch_before_publishing() -> an
     let (fixture, source, first) = Fixture::two_deposits().await?;
     let original = fixture.deposits().await?;
     source.lock().unwrap().block(3, 1, vec![deposit(&fixture_wallets().bridge, 12)]);
-    fixture.initializer(false).indexer_wallets().await?;
-    fixture.poll().await?;
-    fixture.poll().await?;
-    assert!(fixture.stopped().await?);
+    fixture.stage_replay().await?;
     assert_eq!(fixture.deposits().await?, original);
     // The second fork also replaces the block used to seed the first replay.
     {
@@ -292,6 +293,8 @@ async fn a_second_fork_above_the_restored_checkpoint_does_not_change_the_agreed_
 
 #[tokio::test]
 async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::Result<()> {
+    use zksync_types::l1::priority_id::ViaPriorityOpId;
+
     async fn rows(fixture: &Fixture) -> anyhow::Result<Vec<(String, i64, Vec<u8>, String)>> {
         Ok(sqlx::query_as(
             "SELECT encode(tx_id, 'hex'), priority_id, canonical_tx_hash, to_jsonb(d)::text
@@ -309,6 +312,7 @@ async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::R
     let (fixture, source) = Fixture::switchable(chain, genesis).await?;
     fixture.scan(&[2]).await?;
     let original = rows(&fixture).await?;
+    let order = [b.compute_txid().to_string(), a.compute_txid().to_string()];
     source.lock().unwrap().block(2, 1, vec![b, a]);
     fixture.recover().await?;
     let replayed = rows(&fixture).await?;
@@ -319,6 +323,9 @@ async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::R
         assert_eq!(id, new_id);
         assert_ne!(priority, new_priority);
         assert_ne!(hash, new_hash);
+        let position = ViaPriorityOpId((*new_priority).try_into()?);
+        assert_eq!((position.block_number(), position.vout()), (2, 0));
+        assert_eq!(&order[position.tx_index() as usize], new_id);
     }
     let fresh = Fixture { pool: ConnectionPool::<Indexer>::test_pool().await, ..fixture };
     fresh.initializer(false).indexer_wallets().await?;

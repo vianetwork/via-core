@@ -84,7 +84,8 @@ impl ViaIndexerDal<'_, '_> {
                 SELECT *, lag(hash) OVER (ORDER BY height) AS prev FROM history_blocks
             )
             SELECT
-                EXISTS(SELECT 1 FROM indexer_metadata) AS "metadata!",
+                -- A completed repair can survive a restore that lost every active row.
+                (EXISTS(SELECT 1 FROM indexer_metadata) OR EXISTS(SELECT 1 FROM public.history_repairs)) AS "metadata!",
                 EXISTS(SELECT 1 FROM via_wallets WHERE l1_block_number <= 0) AS "undated!",
                 (SELECT newest FROM coverage) AS newest,
                 (SELECT mismatch FROM coverage) AS "mismatch!",
