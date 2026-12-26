@@ -74,7 +74,7 @@ impl ActiveCheckpoint {
                 break;
             }
             let height = u32::try_from(number)?;
-            let hash = path.at(height).context("Missing verified Bitcoin ancestor")?;
+            let hash = self.branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
             BitcoinBlock { height, hash }.check_detector(Some(recorded))?;
         }
         Ok(())
@@ -111,6 +111,8 @@ pub(crate) struct Branch {
     saved: Option<ScanCheckpoint>,
     tip: u32,
     path: Option<Arc<SavedPath>>,
+    // Links below the cache stay local to this scan.
+    uncached: Vec<BlockHash>,
     anchors: BTreeMap<u32, BlockHash>,
     // The path and anchors already record the hash at each inclusion height.
     inclusion_heights: Option<(u32, u32)>,
@@ -171,7 +173,11 @@ impl ActiveHeader {
 
 impl Branch {
     fn path_hash(&self, height: u32) -> Option<BlockHash> {
-        self.path.as_ref()?.at(height)
+        let path = self.path.as_ref()?;
+        path.at(height).or_else(|| {
+            let distance = path.earliest().height.checked_sub(height)?;
+            self.uncached.get(distance.checked_sub(1)? as usize).copied()
+        })
     }
 
     fn observe(&mut self, block: BitcoinBlock) -> anyhow::Result<()> {
@@ -278,6 +284,8 @@ impl BitcoinClient {
         end: BitcoinBlock,
         first: u32,
     ) -> anyhow::Result<()> {
+        let count = end.height.checked_sub(first).context("Invalid saved Bitcoin path")? as usize;
+        let retained = count.min(HISTORY_CACHED_HASHES);
         let mut last = if let Some(path) = &branch.path {
             let lowest = path.earliest();
             self.header(branch, HeaderSource::Block(end)).await?;
@@ -286,15 +294,20 @@ impl BitcoinClient {
             }
             lowest
         } else {
-            let count = HISTORY_CACHED_HASHES.min((end.height - first) as usize);
-            branch.path = Some(Arc::new(SavedPath { end, parents: Vec::with_capacity(count) }));
+            branch.path = Some(Arc::new(SavedPath { end, parents: Vec::with_capacity(retained) }));
             end
         };
+        branch.uncached.reserve_exact((count - retained).min(HISTORY_CACHED_HASHES));
         while last.height > first {
             let header = self.header(branch, HeaderSource::Block(last)).await?;
-            Arc::make_mut(branch.path.as_mut().expect("opening a saved path"))
-                .parents
-                .push(header.parent);
+            let path = branch.path.as_mut().expect("opening a saved path");
+            if path.parents.len() < retained {
+                let parents = &mut Arc::make_mut(path).parents;
+                parents.reserve_exact(retained - parents.len());
+                parents.push(header.parent);
+            } else {
+                branch.uncached.push(header.parent);
+            }
             branch.anchors.remove(&last.height);
             last = BitcoinBlock { height: last.height - 1, hash: header.parent };
         }
@@ -600,6 +613,10 @@ impl BitcoinClient {
             end
         };
         let scanned = branch.verified.len();
+        let added = (last.height - end.height) as usize;
+        if branch.capture == Capture::History && added <= HISTORY_CACHED_HASHES {
+            branch.verified.reserve_exact(added);
+        }
         self.walk(branch, last, end.height).await?;
         // Detector rows may arrive between scans of one saved path.
         let capture = std::mem::take(&mut branch.capture);
