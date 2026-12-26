@@ -31,8 +31,8 @@ cleans code that may get rewritten anyway". This note tests that answer.
 | celo-org/op-geth `celo-rebase-19` | `c69d62ac387bd3f90e76ce13702cf3f781ec0faa` |
 | ethereum-optimism/op-geth Bedrock squash | `c48b8aab5a7aed63710fd26d29697762f53fca52` |
 
-The upstream state of ZKsync OS, and why `v0.5.x-private` rather than `main` is the current line, is
-in [Refork target and upstream direction](refork-target-and-upstream-direction.md).
+This analysis used the then-current `v0.5.x-private` line. The
+[refork target note](refork-target-and-upstream-direction.md) tracks later public revisions.
 
 ## Findings
 
@@ -83,8 +83,8 @@ Corrected statement:
 | Configuration, health, metrics | The OS server has its [own configuration system](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/node/bin/src/config/mod.rs#L46-L89). | Adapt at the boundary. Tokio, Axum, and vise code is not Era-only. Sharing loops or metric prefixes only to lower clone counts does not help a refork. |
 | Sequencer | Era has the [state keeper, eth_watch and eth_sender](https://github.com/matter-labs/zksync-era/blob/ff5f519b11cff863edcfa0f75af10fea113806b0/docs/src/guides/architecture.md#L48-L69). The OS server has [sequencer, API and batcher subsystems](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/docs/src/design/subsystems.md#L3-L20). | The state-keeper integration is rewritten. Deposit origin, amount, ordering, idempotence, and txid byte order stay independent contracts. |
 | Settlement | [`SendToL1`](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/lib/l1_sender/src/commands/mod.rs#L73-L91) requires Solidity calldata; the [watcher](https://github.com/matter-labs/zksync-os-server/blob/66ba2731bc8d6ebce1c85dd0fa67054ca2855a40/lib/l1_watcher/src/tx_watcher.rs#L1-L29) reads mailbox events. No Bitcoin or Celestia adapter exists. | Inscriptions, confirmations, replacement, chain scanning, attestation, and payouts remain Via-owned. Replace the settlement adapter rather than force Bitcoin through Ethereum calldata. |
-| DA | The current OS line defines a [commitment scheme and pubdata content](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/zk_ee/src/common_structs/da_commitment_scheme.rs#L11-L83) with version-3 streams. | Reuse the Celestia transport and retrieval contract where compatible; adapt payload and commitment. Old Era pubdata decoders cannot read version-3 payloads. |
-| Proofs | The current OS line documents [state, config and output commitments](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/docs/l1_integration.md#L71-L111). The native verifier backend is in a private repository. | The Era and Boojum proof adapter is rewritten with a new program, key, and statement binding. Versioned historical verification stays if history requires it. |
+| DA | The 0.5 OS line defines a [commitment scheme and pubdata content](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/zk_ee/src/common_structs/da_commitment_scheme.rs#L11-L83) with version-3 streams. | Reuse the Celestia transport and retrieval contract where compatible; adapt payload and commitment. Old Era pubdata decoders cannot read version-3 payloads. |
+| Proofs | The 0.5 OS line documents [state, config and output commitments](https://github.com/matter-labs/zksync-os/blob/5610fb622832acbdf4feeb0ae458a5c3436b2b6c/docs/l1_integration.md#L71-L111). The native verifier backend is in a private repository. | The Era and Boojum proof adapter is rewritten with a new program, key, and statement binding. Versioned historical verification stays if history requires it. |
 | Log encoding | Interface 0.2.0 keeps an [`L2ToL1Log` layout](https://github.com/matter-labs/zksync-os-interface/blob/c0f70563ddf78c3be2655b1c698ac8fc80a3d64e/crates/interface/src/types.rs#L129-L159). | Some field and byte contracts survive with new owners. Matching log fields do not make batch metadata or proof statements compatible. |
 
 ### The verifier service remains a Via responsibility
@@ -186,8 +186,9 @@ demand without a committed scan baseline.
   once, such as the Celestia client pair, coordinator authentication, and production MuSig2 signing.
 - The verdicts are judgments about surviving behavior, not measured porting effort or development
   time saved.
-- The current ZKsync OS line depends on private prover code, and no inspected public server branch pairs with it. The
-  integration boundary of a future complete cohort can differ.
+- The inspected ZKsync OS line depends on private prover code. A newer line uses public dependencies.
+  The review found no matching public server branch. A future release could change the integration
+  boundary.
 - No build, prover run, or Via runtime test was used. Avalanche, Celo, and Optimism test results are
   maintainer-reported, not rerun.
 

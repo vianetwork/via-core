@@ -223,7 +223,7 @@ When a clear, high-signal syntactic smell appears, a rule can be added here.
 ## References
 
 - Via Agent Harness (primary source of truth for identities and risks)
-- AGENTS.md (Via Structural Rules section)
+- [Validation in the root agent guide](../../../../AGENTS.md#validation)
 - just via-check / via-check-strict
 
 ---

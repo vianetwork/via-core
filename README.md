@@ -24,9 +24,7 @@ The following questions are addressed in the resources below:
 | Question                                                | Resource                                           |
 | ------------------------------------------------------- | -------------------------------------------------- |
 | Via Protocol Guides                                     | [guides](docs/via_guides/)                         |
-| What do I need to develop the project locally?          | [development.md](docs/via_guides/development.md)   |
-| How can I set up my dev environment?                    | [setup-dev.md](docs/guides/setup-dev.md)           |
-| How can I run the project?                              | [launch.md](docs/guides/launch.md)                 |
+| How do I set up and run Via locally?                    | [development.md](docs/via_guides/development.md)   |
 | What is the logical project structure and architecture? | [architecture.md](docs/via_guides/architecture.md) |
 | What Is the Data Flow in the Via Protocol?              | [data-flow.md](docs/via_guides/data-flow.md)       |
 | How do Bitcoin deposits and payout signing work?        | [bridging.md](docs/via_guides/bridging.md)         |
@@ -39,7 +37,7 @@ The following questions are addressed in the resources below:
 
 ![High Level Architecture](viaArchitecture.png)
 
-This repository will contain code for the following components:
+Via Core contains these components.
 
 - Sequencer
 - Proposer
@@ -47,8 +45,8 @@ This repository will contain code for the following components:
 - Prover Gateway
 - Verifier Network Node
 
-`/core/bin` will contain the binaries for the above components with prefix `via_` e.g. `via_server` for Sequencer and
-Proposer software.
+Via binaries in [`core/bin`](core/bin/) use the `via_` prefix. For example, [`via_server`](core/bin/via_server/) runs
+the sequencer and proposer.
 
 Prover and Prover Gateway related code is in the directory `/prover`.
 
@@ -56,27 +54,19 @@ Verifier Network Node implementation can be found in the `/via_verifier` directo
 
 ## Branches
 
-- `main` is the main branch for the project. the code in this branch is the most stable and is used for production.
-- `zksync-main`: this branch is equivalent to the zksync-era repo `main` branch.
-- (feat/fix/chore)/`<branch-name>`: these branches are used for development and are merged into the `main` branch.
-- release/`<version>`: these branches are used for release based on the `main` branch.
+- `main` is the default branch. The deployment repositories control rollout.
+- Development branches such as `feat/<name>` and `fix/<name>` target `main` through pull requests.
+- Release branches use `release/<version>`.
 
-> Since we like to be updated with the latest changes in the zksync repo, we will periodically sync the `zksync-main`
-> branch with the zksync repo and then merge the changes into the `main` branch. (rebase)
+## Keeping Via code portable
 
-> We also adopt an approach to reduce the possibility of merge conflicts by adding a `via_` prefix to services and
-> components that we add to the project and also creating our own new orchestration layer (binaries) for Via project.
+Via uses its own binaries and the `via_` prefix for components and files that sit alongside inherited zkSync Era code.
+For example, [via_transactions_dal.rs](core/lib/dal/src/via_transactions_dal.rs) holds Via queries in the shared
+database crate. Keeping Via behavior together limits merge conflicts and makes it easier to carry across a re-fork.
 
-```
-git remote add upstream git@github.com:matter-labs/zksync-era.git
-git checkout zksync-main
-git pull upstream main
-git checkout main
-git rebase zksync-main
-```
-
-> This approach will change our git history, so we will need to force push to the `main` branch after the rebase. Please
-> be careful when using this approach and communicate with the team before doing so.
+Use a pull request with the `upstream-sync` scope to bring in selected upstream changes. Never rebase or force-push
+`main`. See [Refork target and upstream direction](docs/research/refork-target-and-upstream-direction.md) for why Via no
+longer tracks Era `main` and what a future move to ZKsync OS would require.
 
 ## Disclaimer
 
