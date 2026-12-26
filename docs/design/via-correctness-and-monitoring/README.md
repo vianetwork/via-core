@@ -173,6 +173,10 @@ signing outside automatically retried database closures.
 
 ## Say what verification actually established
 
+When a vote follows its proof on Bitcoin but the main sender confirms the proof later, the reader can skip the vote
+permanently. [The vote recovery study](../../research/early-vote-recovery.md) recommends preserving the evidence in
+scan order. Counting previously skipped votes requires a separate decision and an exact tally per proof.
+
 A stored approval and a newly installed verifier answer different questions. The approval is a historical fact about a
 previous process. The new binary determines future behavior. Neither alone establishes which historical proof bytes were
 checked against which batch statement and key.
