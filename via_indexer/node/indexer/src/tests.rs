@@ -69,10 +69,10 @@ fn reader(pool: &ConnectionPool<Indexer>, url: &str) -> L1Indexer {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     genesis: ViaGenesisConfig,
     server: BitcoinRpcServer,
-    pool: ConnectionPool<Indexer>,
+    pub(super) pool: ConnectionPool<Indexer>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,8 +89,12 @@ impl Fixture {
         Self::start(server(chain)?, genesis).await
     }
 
+    pub(super) async fn empty(server: BitcoinRpcServer, genesis: ViaGenesisConfig) -> Self {
+        Self { server, genesis, pool: ConnectionPool::test_pool().await }
+    }
+
     async fn start(server: BitcoinRpcServer, genesis: ViaGenesisConfig) -> anyhow::Result<Self> {
-        let fixture = Self { server, genesis, pool: ConnectionPool::test_pool().await };
+        let fixture = Self::empty(server, genesis).await;
         fixture.open(false).await?;
         Ok(fixture)
     }
@@ -123,13 +127,23 @@ impl Fixture {
         Ok((fixture, source))
     }
 
-    fn bootstrap(&self) -> ViaBootstrap {
-        let client = bitcoin_chain::regtest_client(&self.server.url("init"));
+    fn bootstrap_at(&self, path: &str) -> ViaBootstrap {
+        let client = bitcoin_chain::regtest_client(&self.server.url(path));
         ViaBootstrap::new(client, self.genesis.clone())
     }
 
     async fn open(&self, restart_indexing: bool) -> anyhow::Result<()> {
-        startup::initialize(&self.pool, &self.bootstrap(), restart_indexing).await
+        startup::initialize(&self.pool, &self.bootstrap_at("init"), restart_indexing).await
+    }
+
+    /// Restart and poll through the same endpoint, including its simulated failures.
+    pub(super) async fn restart(&self, path: &str) -> anyhow::Result<()> {
+        let bootstrap = self.bootstrap_at(path);
+        let client = bootstrap.client.clone();
+        L1Indexer::new(ViaBtcWatchConfig::for_tests(), bootstrap, client, self.pool.clone())
+            .await?
+            .loop_iteration(self.pool.connection().await?)
+            .await
     }
 
     async fn reopen_wallets(&self) -> anyhow::Result<SystemWallets> {
@@ -524,7 +538,7 @@ async fn rejected_history_stop_survives_switch_back_at_startup_and_while_polling
         .await?;
         let mut barrier = storage.start_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(762)").execute(barrier.conn()).await?;
-        let init = fixture.bootstrap();
+        let init = fixture.bootstrap_at("init");
         let running = reader(&fixture.pool, &fixture.server.url("reader"));
         let (_stop, receiver) = tokio::sync::watch::channel(false);
         let run = tokio::spawn(async move {

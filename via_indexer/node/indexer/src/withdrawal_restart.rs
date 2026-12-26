@@ -9,22 +9,18 @@ use bitcoin::{
     Transaction, TxOut, Witness,
 };
 use serde_json::{json, Value};
-use via_btc_client::{
-    bootstrap::ViaBootstrap,
-    types::{BitcoinError, IndexerError},
-};
-use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
+use via_btc_client::types::{BitcoinError, IndexerError};
+use via_indexer_dal::{Connection, Indexer, IndexerDal};
 use via_test_utils::{
-    bitcoin_chain::{fixture_wallets, push, regtest_client, transaction, Chain},
+    bitcoin_chain::{fixture_wallets, push, transaction, Chain},
     bitcoin_rpc::BitcoinRpcServer,
     utils::test_wallets,
 };
-use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWallets};
 
 use crate::{
-    tests::{assert_error, assert_retry},
-    L1Indexer, MODULE,
+    tests::{assert_error, assert_retry, Fixture},
+    MODULE,
 };
 
 pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
@@ -52,19 +48,6 @@ pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Tr
     // Storing the witness ID instead of the transaction ID must fail the test.
     tx.input[0].witness = Witness::from_slice(&[[0; 64]]);
     tx
-}
-
-async fn restart_at(
-    pool: &ConnectionPool<Indexer>,
-    genesis: &ViaGenesisConfig,
-    url: String,
-) -> anyhow::Result<()> {
-    let client = regtest_client(&url);
-    let bootstrap = ViaBootstrap::new(client.clone(), genesis.clone());
-    L1Indexer::new(ViaBtcWatchConfig::for_tests(), bootstrap, client, pool.clone())
-        .await?
-        .loop_iteration(pool.connection().await?)
-        .await
 }
 
 type OutputRow = (i64, Vec<u8>, i64, String, i64, String, i64, i64);
@@ -142,18 +125,17 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
             _ => chain.answer(&req),
         }
     })?;
-    let pool = ConnectionPool::<Indexer>::test_pool().await;
-    let restart = |path| restart_at(&pool, &genesis, rpc.url(path));
-    let mut observer = pool.connection().await?;
+    let fixture = Fixture::empty(rpc, genesis).await;
+    let mut observer = fixture.pool.connection().await?;
     for (path, reason) in
         [("at-approval", "no block inclusion"), ("stale-proposal", "not on the active chain")]
     {
-        assert_retry(restart(path).await, reason);
+        assert_retry(fixture.restart(path).await, reason);
         assert_history(&mut observer, start, &old, &[]).await?;
     }
-    restart("after").await?;
+    fixture.restart("after").await?;
     assert_history(&mut observer, approved, &old, &[]).await?;
-    restart("after").await?;
+    fixture.restart("after").await?;
     assert_history(&mut observer, tip, &old, &expected).await?;
     assert_eq!(observer.via_indexer_dal().wallets_at(44).await?, old);
     Ok(())
@@ -225,11 +207,10 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         }
     })?;
 
-    let pool = ConnectionPool::<Indexer>::test_pool().await;
-    let restart = |path| restart_at(&pool, &genesis, rpc.url(path));
-    let mut observer = pool.connection().await?;
+    let fixture = Fixture::empty(rpc, genesis).await;
+    let mut observer = fixture.pool.connection().await?;
 
-    let result = restart("missing-parent").await;
+    let result = fixture.restart("missing-parent").await;
     assert_history(&mut observer, start, &old, &[]).await?;
     let error = assert_error(result, "Failed to fetch parent");
     assert!(matches!(
@@ -237,7 +218,8 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         Some(IndexerError::BitcoinClientError(BitcoinError::Rpc(_)))
     ));
 
-    let error = assert_error(restart("missing-proposal").await, "Cannot verify bridge proposal");
+    let error =
+        assert_error(fixture.restart("missing-proposal").await, "Cannot verify bridge proposal");
     assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))), "{error:#}");
     assert_history(&mut observer, start, &old, &[]).await?;
     for (fault, reason) in [
@@ -246,7 +228,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         ("stale-proposal", "not on the active chain"),
         ("reorg", "replaced by"),
     ] {
-        assert_retry(restart(fault).await.context(fault), reason);
+        assert_retry(fixture.restart(fault).await.context(fault), reason);
         assert_history(&mut observer, start, &old, &[]).await?;
     }
 
@@ -257,21 +239,21 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
         // A restart at the saved tip must no longer need the unavailable parent.
         ("missing-parent", tip, &expected[..]),
     ] {
-        restart(node).await?;
+        fixture.restart(node).await?;
         assert_history(&mut observer, checkpoint, &rotated, outputs).await?;
         assert_eq!(observer.via_indexer_dal().wallets_at(42).await?, old);
     }
 
     // Restoring only the scan position cannot prove which branch supplied the ten outputs.
     observer.via_indexer_dal().advance_checkpoint(MODULE, start, &Default::default()).await?;
-    restart("healthy").await?;
+    fixture.restart("healthy").await?;
     let stopped: bool = sqlx::query_scalar("SELECT stopped FROM indexer_metadata")
         .fetch_one(observer.conn())
         .await?;
     assert!(stopped);
     assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
     for _ in 0..2 {
-        restart("healthy").await?;
+        fixture.restart("healthy").await?;
     }
     assert_history(&mut observer, tip, &rotated, &expected).await
 }
