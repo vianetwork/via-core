@@ -59,7 +59,8 @@ catalog matches the backup. Apply all pending history migrations before taking t
   history from the same backup. The reader cannot treat that database as empty.
 
 The migration owner needs permission to create a schema. Rehearse startup and publication with the intended writer role.
-Check `USAGE` on both schemas and their sequences, and `SELECT` on both `history_effects` views.
+Use `READ COMMITTED` so a writer waiting for the lock sees the previous writer's commit. The reader refuses other
+isolation levels. Check `USAGE` on both schemas and their sequences, and `SELECT` on both `history_effects` views.
 
 | Tables                                                       | Writer privileges                      |
 | ------------------------------------------------------------ | -------------------------------------- |

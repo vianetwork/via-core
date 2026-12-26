@@ -157,6 +157,27 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
 }
 
 #[tokio::test]
+async fn a_stale_snapshot_cannot_take_ownership_after_publication() -> anyhow::Result<()> {
+    use via_indexer_dal::via_indexer_dal::HISTORY_OWNER;
+    let (fixture, old, new) = Fixture::staged_fork().await?;
+    let mut connection = fixture.pool.connection().await?;
+    let mut stale = connection.start_transaction().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(stale.conn()).await?;
+    let query = "SELECT encode(tx_id, 'hex') FROM deposits";
+    let before: String = sqlx::query_scalar(query).fetch_one(stale.conn()).await?;
+    assert_eq!(before, old);
+
+    fixture.recover().await?;
+    assert_eq!(fixture.deposits().await?, [new]);
+    let after: String = sqlx::query_scalar(query).fetch_one(stale.conn()).await?;
+    assert_eq!(after, old);
+    let error = HISTORY_OWNER.acquire(&mut stale).await.unwrap_err().generalize();
+    assert!(format!("{error:#}").contains("READ COMMITTED"), "{error:#}");
+    stale.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cached_queries_return_to_visible_history_after_replay_rollback_and_commit(
 ) -> anyhow::Result<()> {
     use via_indexer_dal::via_indexer_dal::HISTORY_OWNER;
@@ -179,6 +200,34 @@ async fn cached_queries_return_to_visible_history_after_replay_rollback_and_comm
         assert_eq!(visible, old);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn an_inactive_proposal_proves_displacement_before_a_switch_back() -> anyhow::Result<()> {
+    let (mut fixture, source) = Fixture::late_proposal(4).await?;
+    let original = source.lock().unwrap().canonical.clone();
+    {
+        let mut chain = source.lock().unwrap();
+        chain.block(3, 1, vec![]);
+        chain.block(4, 1, vec![]);
+    }
+    // Block 2 names a new successor, but the inactive proposal still proves its original parent.
+    // Restore the branch before a lookup by height could confirm the change.
+    fixture.server = BitcoinRpcServer::new(None, false, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        let reply = chain.answer(&request);
+        if request["method"] == "getblockheader"
+            && reply["height"] == 4
+            && reply["confirmations"] == -1
+        {
+            chain.canonical.clone_from(&original);
+        }
+        reply
+    })?;
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("original branch returned"), "{error:#}");
+    assert!(fixture.stopped().await?);
+    fixture.assert_stopped_at(2).await
 }
 
 #[tokio::test]
