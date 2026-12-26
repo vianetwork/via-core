@@ -39,10 +39,10 @@ confirmations.
 
 The [default external-node entrypoint](../../docker/via-external-node/entrypoint.sh) runs database migrations before
 starting the reader. Starting the new image against an older store can therefore change the schema and then fail on the
-missing scan hash. The new constraint rejects inserts and updates that leave the hash `NULL`. Once a row has a hash,
-an old writer can advance its height and leave the previous hash in place. Keep old writers stopped. Switching back to
-an old image cannot restore the database. Rehearse the upgrade and a full restore on a copy before starting the new
-image on an existing store.
+missing scan hash. The new constraint rejects inserts and updates that leave the hash `NULL`. Once a row has a hash, an
+old writer can advance its height and leave the previous hash in place. Keep old writers stopped. Switching back to an
+old image cannot restore the database. Rehearse the upgrade and a full restore on a copy before starting the new image
+on an existing store.
 
 The main and external node migration builds two indexes on `transactions`. Allow time for two table scans while writes
 are blocked. The indexes speed up deposit replay and checks for executed deposits near a fork. A check covering the
