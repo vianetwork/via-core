@@ -327,10 +327,33 @@ impl Chain {
         id
     }
 
+    /// Approvals at 2 and 3 first find their respective proposals in 9 and 12.
+    pub fn late_approvals(old: &SystemWallets) -> (Self, ViaGenesisConfig) {
+        let mut chain = Self::default();
+        let genesis = chain.bootstrap(old);
+        let (a, first) = chain.bridge_update(&old.governance, &old.bridge, &old.verifiers);
+        let (b, second) = chain.bridge_update(&old.governance, &old.bridge, &old.verifiers);
+        chain.block(2, 0, vec![first]);
+        chain.block(3, 0, vec![second]);
+        for height in 4..=12 {
+            let body = match height {
+                9 => vec![a.clone()],
+                12 => vec![b.clone()],
+                _ => Vec::new(),
+            };
+            chain.block(height, 0, body);
+        }
+        (chain, genesis)
+    }
+
     /// Bootstrap inscription for `wallets`, starting at block 1.
     pub fn bootstrap(&mut self, wallets: &SystemWallets) -> ViaGenesisConfig {
+        self.bootstrap_at(1, wallets)
+    }
+
+    pub fn bootstrap_at(&mut self, height: u32, wallets: &SystemWallets) -> ViaGenesisConfig {
         let mut fields = vec![
-            1_u32.to_be_bytes().to_vec(),
+            height.to_be_bytes().to_vec(),
             packed_version(ProtocolSemanticVersion::new(ProtocolVersionId::Version27, 0.into())),
             vec![1; 32],
             vec![2; 32],
@@ -343,7 +366,7 @@ impl Chain {
         fields.extend(wallets.verifiers.iter().map(|address| address.to_string().into_bytes()));
         let tx = inscription(b"SystemBootstrappingMessage", fields);
         let txid = tx.compute_txid();
-        self.block(1, 0, vec![tx.clone()]);
+        self.block(height, 0, vec![tx.clone()]);
         self.transactions.insert(txid.to_string(), tx);
         ViaGenesisConfig { bootstrap_txids: vec![txid.to_string()] }
     }
@@ -520,6 +543,51 @@ async fn catch_up_checks_local_headers_and_abandons_a_stale_branch() -> anyhow::
 }
 
 #[tokio::test]
+async fn history_extends_the_saved_path_once_and_rechecks_both_endpoints() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use via_btc_client::{client::CheckpointStatus, indexer::BitcoinInscriptionIndexer};
+
+    let old = fixture_wallets();
+    let (chain, _) = Chain::late_approvals(&old);
+    let mut saved = chain.checkpoint(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let headers = calls.clone();
+    let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
+        if request["method"] == "getblockheader" {
+            headers.fetch_add(1, Ordering::SeqCst);
+        }
+        chain.answer(&request)
+    })?;
+    let client = regtest_client(&server.url("history"));
+    let mut reader = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(old));
+    for (height, expected) in
+        [(2, (2..=9).collect::<Vec<_>>()), (3, vec![3, 10, 11, 12]), (4, vec![4])]
+    {
+        calls.store(0, Ordering::SeqCst);
+        let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
+            anyhow::bail!("The saved path is still active");
+        };
+        if saved.required.is_some() {
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+        let scan = reader.scan(start.for_history(), height).await?;
+        assert_eq!(scan.verified.iter().map(|b| b.height).collect::<Vec<_>>(), expected);
+        client.confirm_checkpoint(scan.checkpoint).await?;
+        saved = scan.checkpoint;
+    }
+    let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
+        anyhow::bail!("The saved path is still active");
+    };
+    let scan = reader.scan(start.with_headers(&[], 10), 5).await?;
+    assert_eq!(
+        scan.verified.iter().map(|b| b.height).collect::<Vec<_>>(),
+        (5..=10).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyhow::Result<()> {
     use std::sync::Mutex;
 
@@ -541,8 +609,20 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
         state.0.answer(&request)
     })?;
     let client = regtest_client(&server.url("admission"));
-    assert_eq!(client.verified_tip(saved).await?, 6);
     let canonical = state.lock().unwrap().0.canonical.clone();
+    // Prime the upper links only. The lower endpoint can be on another branch.
+    let mut upper = saved;
+    upper.block = state.lock().unwrap().0.checkpoint(4).block;
+    assert_eq!(client.verified_tip(upper).await?, 6);
+    let mut other = saved;
+    other.block.hash = state.lock().unwrap().0.block(1, 11, vec![]);
+    let error = client.verified_tip(other).await.unwrap_err();
+    assert_eq!(error.downcast::<ReplacedBlock>()?.0, other.block);
+    state.lock().unwrap().0.canonical = canonical.clone();
+    state.lock().unwrap().1 = 0;
+    assert_eq!(client.verified_tip(saved).await?, 6);
+    // Check both active endpoints, walk 4 to 1, then recheck the upper endpoint.
+    assert_eq!(state.lock().unwrap().1, 6);
     saved.block = state.lock().unwrap().0.checkpoint(2).block;
     state.lock().unwrap().1 = 0;
     assert_eq!(client.verified_tip(saved).await?, 6);

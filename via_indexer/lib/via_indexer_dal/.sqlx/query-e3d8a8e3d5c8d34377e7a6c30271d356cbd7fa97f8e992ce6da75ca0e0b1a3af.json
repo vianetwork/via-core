@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT height FROM history_blocks\n             WHERE height = $1 AND hash = $2 AND deposits IS NOT NULL\n               AND (required_height, required_hash) IS NOT DISTINCT FROM ($3::bigint, $4::bytea)\n               AND ($3 IS NULL OR EXISTS (SELECT 1 FROM history_blocks WHERE height = $3 AND hash = $4))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "height",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e3d8a8e3d5c8d34377e7a6c30271d356cbd7fa97f8e992ce6da75ca0e0b1a3af"
+}

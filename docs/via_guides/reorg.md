@@ -28,10 +28,12 @@ confirmations.
   is at 43. If only 45 changes, the Bitcoin reader stays paused until an operator reconciles the payment. The external
   node can serve its API, but sync waits at the first L2 block that needs an unconfirmed deposit. A matching header for
   44 alone cannot prove that the payment was in that block. Preserve the marker.
-- If the fork reaches saved work, the reader stops advancing. The nodes keep a recovery marker in `via_l1_reorg`.
-  History records a stop in its own database and exits when Bitcoin confirms a replacement. A restart cannot clear that
-  stop. The running main node can still execute deposits already in its queue. Reconcile those deposits along with work
-  that was already signed, sent or executed.
+- If the fork reaches saved work, the nodes keep a recovery marker in `via_l1_reorg`. The running main node can still
+  execute deposits already in its queue. Reconcile those deposits along with work that was signed, sent or executed.
+- The [payment history reader](../../via_indexer/README.md#if-payment-history-stops-updating) records a stop in its own
+  database. It can replace its view after proving a fork of at most 100 stored blocks and replaying all affected wallet
+  decisions and payments. The old records remain visible until the replacement commits. A restart can resume the replay.
+  A gap, an older stop without repair evidence or a disagreement during a restore needs investigation.
 - If the main server or a default external node finds a replacement of saved work on startup, the process exits. Its API
   stays unavailable, as does the main server's sequencer. Check the recovery marker before planning a restart.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy

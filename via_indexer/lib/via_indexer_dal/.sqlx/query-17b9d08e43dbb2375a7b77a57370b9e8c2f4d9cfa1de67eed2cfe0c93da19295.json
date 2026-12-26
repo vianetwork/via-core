@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH plan AS (\n                UPDATE history_repairs SET replay_from = $2\n                WHERE id = $1 AND published_at IS NULL AND conflict IS NULL AND repair_token IS NOT NULL\n                  AND rebuild = $7 AND (replay_from IS NULL OR NOT rebuild)\n                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.indexer_metadata)\n                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.history_blocks)\n                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.via_wallets)\n                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.deposits)\n                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.withdrawals)\n                RETURNING module, repair_token, replay_from\n             )\n             INSERT INTO via_history_rebuild.indexer_metadata\n                (module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash,\n                 updated_at, repair_token, replay_from)\n             SELECT module, $3, $4, $5, $6, now(), repair_token, replay_from FROM plan\n             RETURNING module",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "module",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "17b9d08e43dbb2375a7b77a57370b9e8c2f4d9cfa1de67eed2cfe0c93da19295"
+}

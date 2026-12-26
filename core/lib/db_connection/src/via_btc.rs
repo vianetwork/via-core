@@ -228,6 +228,21 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             module: &str,
         ) -> $crate::error::DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
+            let Some((checkpoint, stopped)) = self.checkpoint_state(module).await? else {
+                return Ok(None);
+            };
+            if stopped {
+                return Err($crate::instrument::Instrumented::new("read_checkpoint").constraint_error(
+                    anyhow::anyhow!("Bitcoin history stopped after a replaced block. Preserve history and reconcile.")
+                ));
+            }
+            Ok(Some(checkpoint))
+        }
+
+        async fn checkpoint_state(
+            &mut self,
+            module: &str,
+        ) -> $crate::error::DalResult<Option<(zksync_types::btc_block::ScanCheckpoint, bool)>> {
             use $crate::instrument::{InstrumentExt, Instrumented};
 
             let row = sqlx::query!(
@@ -241,18 +256,13 @@ macro_rules! bitcoin_checkpoint_queries {
             .await?;
             let Some(row) = row else { return Ok(None) };
             let query = Instrumented::new("read_checkpoint");
-            if row.stopped {
-                return Err(query.constraint_error(anyhow::anyhow!(
-                    "Bitcoin history stopped after a replaced block. Preserve history and reconcile."
-                )));
-            }
             zksync_types::btc_block::ScanCheckpoint::from_storage(
                 row.last_indexer_l1_block,
                 row.last_indexer_l1_hash,
                 row.required_l1_block,
                 row.required_l1_hash,
             )
-            .map(Some)
+            .map(|checkpoint| Some((checkpoint, row.stopped)))
             .map_err(|error| query.constraint_error(error))
         }
 

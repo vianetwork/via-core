@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed_deposits AS (DELETE FROM deposits WHERE block_number >= $1 RETURNING *),\n                  removed_withdrawals AS (DELETE FROM withdrawals WHERE block_number >= $1 RETURNING *),\n                  removed_wallets AS (DELETE FROM via_wallets WHERE l1_block_number >= $1 RETURNING *),\n                  removed_blocks AS (DELETE FROM history_blocks WHERE height >= $1 RETURNING *),\n                  payments AS (INSERT INTO archived_deposits SELECT $2, d.* FROM removed_deposits d),\n                  payouts AS (INSERT INTO archived_withdrawals SELECT $2, w.* FROM removed_withdrawals w),\n                  wallets AS (INSERT INTO archived_wallets SELECT $2, v.* FROM removed_wallets v)\n             INSERT INTO archived_blocks SELECT $2, b.* FROM removed_blocks b",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63e3a9aea5084aaa536241873aca64ef2510e16a209d5f3811c879dd7f3278f7"
+}

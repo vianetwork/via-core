@@ -1,6 +1,6 @@
 [package]
 name = "via_indexer_dal"
-description = "Via Verifier DAL"
+description = "Via payment history storage"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -13,25 +13,8 @@ categories.workspace = true
 [dependencies]
 anyhow.workspace = true
 zksync_db_connection.workspace = true
-zksync_basic_types.workspace = true
 zksync_types.workspace = true
 thiserror.workspace = true
 
-bitcoin = { version = "0.32.2" }
-strum = { workspace = true, features = ["derive"] }
-sqlx = { workspace = true, features = [
-    "runtime-tokio",
-    "tls-native-tls",
-    "macros",
-    "postgres",
-    "bigdecimal",
-    "rust_decimal",
-    "chrono",
-    "json",
-    "migrate",
-    "ipnetwork",
-] }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
-rand = { workspace = true }
+bitcoin.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "macros", "postgres", "chrono"] }

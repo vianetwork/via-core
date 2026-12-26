@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH d AS (DELETE FROM via_history_rebuild.deposits),\n                  w AS (DELETE FROM via_history_rebuild.withdrawals),\n                  v AS (DELETE FROM via_history_rebuild.via_wallets),\n                  b AS (DELETE FROM via_history_rebuild.history_blocks)\n             DELETE FROM via_history_rebuild.indexer_metadata",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c5e4c675578a6004371bece40ab3f63e73aab77d57c649290c5f7482c1364308"
+}

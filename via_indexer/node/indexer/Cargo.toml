@@ -13,22 +13,18 @@ categories.workspace = true
 [dependencies]
 vise.workspace = true
 via_btc_client.workspace = true
-via_verifier_types.workspace = true
-zksync_shared_metrics.workspace = true
 zksync_types.workspace = true
 zksync_config.workspace = true
 
 tokio.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
 tracing.workspace = true
-sqlx.workspace = true
 
 via_indexer_dal.workspace = true
 
 [dev-dependencies]
 bitcoin.workspace = true
 serde_json.workspace = true
-via_indexer_storage_init.workspace = true
+sqlx.workspace = true
 via_test_utils.workspace = true

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT height FROM history_blocks\n             JOIN via_history_rebuild.history_blocks USING (height, hash, parent_hash)\n             WHERE height = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "height",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e7611a664ddc66022504c8a52edc4c85953c10f8a38efcf1578051984a4898bb"
+}
