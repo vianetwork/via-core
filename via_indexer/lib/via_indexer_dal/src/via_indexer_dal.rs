@@ -28,60 +28,81 @@ pub struct ViaIndexerDal<'a, 'c> {
     pub(crate) storage: &'a mut Connection<'c, Indexer>,
 }
 
+/// Keep the observation that prompted the stop even if Bitcoin switches back during a retry.
+#[derive(Debug, Clone, Copy)]
+pub enum HistoryStop {
+    Replaced(BitcoinBlock),
+    Disputed(&'static str),
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("Bitcoin history stop unconfirmed. Reconcile before restart.")]
 struct PendingStop {
     module: &'static str,
     saved: ScanCheckpoint,
+    cause: HistoryStop,
 }
 
-impl ViaIndexerDal<'_, '_> {
-    zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
-
-    pub async fn commit_displacement(
+impl HistoryStop {
+    pub async fn commit(
+        self,
         mut owner: Connection<'_, Indexer>,
         module: &'static str,
         saved: ScanCheckpoint,
-        block: BitcoinBlock,
     ) -> anyhow::Result<()> {
-        async {
-            // The history lock covers both reads and writes, including retries after a lost commit reply.
+        let result = async {
             let mut dal = owner.via_indexer_dal();
             let (current, stopped) =
                 dal.checkpoint_state(module).await?.context("Missing history checkpoint")?;
             ensure!(current == saved, "Changed history checkpoint for {module}");
-            if !stopped {
-                dal.pause_history(module, None).await?;
+            // A lost commit reply or another reader can leave a matching stop in place.
+            let plan = if !stopped {
+                Some(dal.pause_history(module, None).await?)
+            } else if matches!(self, Self::Disputed(_)) {
+                let (repair, conflict) = dal.pending_repair(module, current).await?;
+                conflict.is_none().then_some(repair.id)
+            } else {
+                None
+            };
+            if let (Self::Disputed(reason), Some(id)) = (self, plan) {
+                dal.dispute(id, reason).await?;
             }
             owner.commit().await?;
             anyhow::Ok(())
         }
-        .await
-        .context(ReplacedBlock(block))
-        .context(PendingStop { module, saved })
+        .await;
+        match self {
+            Self::Replaced(block) => result.context(ReplacedBlock(block)),
+            Self::Disputed(reason) => result.context(IncompleteHistory(reason)),
+        }
+        .context(PendingStop { module, saved, cause: self })
     }
 
-    pub async fn retry_displacement(
+    /// Release the first connection before retrying, including with a single-connection pool.
+    pub async fn retry(
         pool: &ConnectionPool<Indexer>,
         error: anyhow::Error,
         period: std::time::Duration,
         shutdown: impl std::future::Future,
     ) -> anyhow::Error {
-        let (Some(pending), Some(&ReplacedBlock(block))) =
-            (error.downcast_ref::<PendingStop>(), error.downcast_ref())
-        else {
-            return error;
-        };
+        let Some(pending) = error.downcast_ref::<PendingStop>() else { return error };
         let save = || async {
             let mut storage = pool.connection_tagged("via_btc_recovery").await?;
             let owner = HISTORY_OWNER.begin(&mut storage).await?;
-            Self::commit_displacement(owner, pending.module, pending.saved, block).await
+            pending.cause.commit(owner, pending.module, pending.saved).await
         };
-        if zksync_db_connection::via_btc::retry_marker(period, shutdown, save).await {
-            return block.replaced();
+        if !zksync_db_connection::via_btc::retry_marker(period, shutdown, save).await {
+            return error;
         }
-        error
+        match pending.cause {
+            Self::Replaced(block) => block.replaced(),
+            Self::Disputed(reason) => IncompleteHistory(reason).into(),
+        }
     }
+}
+
+impl ViaIndexerDal<'_, '_> {
+    zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
     /// Remove the active history before a bootstrap replaces it.
     /// Published archives stay.

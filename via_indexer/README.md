@@ -137,10 +137,10 @@ WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
 
 ### Startup or scanning reports `Bitcoin history stop unconfirmed`
 
-Hold automatic restarts. After a confirmed replacement, the reader retries a failed stop with the original checkpoint
-even if Bitcoin switches back. Let that write finish. The reader exits after the retry succeeds. If the process stops
-earlier, a lost commit reply can leave either a committed repair or no stop at all. Preserve the logs, check the saved
-position and repair together, and reconcile before restarting.
+Hold automatic restarts. The reader retries a failed stop with the same checkpoint and reason, even if Bitcoin switches
+back. This includes a bootstrap disagreement found during startup. The reader waits for the database and exits after
+the retry succeeds. If the process stops earlier, a lost commit reply can leave either a committed repair or no stop at
+all. Preserve the logs, check the saved position and repair together, and reconcile before restarting.
 
 ### A saved block was replaced
 

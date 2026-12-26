@@ -1,5 +1,5 @@
 use via_btc_client::client::ROLLBACK_SEARCH_LIMIT;
-use via_indexer_dal::via_indexer_dal::{History, Publication, HISTORY_OWNER};
+use via_indexer_dal::via_indexer_dal::Publication;
 
 use super::*;
 use crate::withdrawal_restart::payment;

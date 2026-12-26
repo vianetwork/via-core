@@ -286,31 +286,25 @@ async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
 #[tokio::test]
 async fn a_bootstrap_replacement_during_restart_survives_a_switch_back() -> anyhow::Result<()> {
     let (mut fixture, source, original) = Fixture::two_deposits().await?;
-    let (mut branch, genesis, _) = bootstrapped_chain();
-    let bootstrap = branch.transactions[&genesis.bootstrap_txids[0]].clone();
-    branch.block(1, 1, vec![bootstrap]);
-    branch.block(2, 1, vec![]);
-    branch.block(3, 1, vec![]);
-    // The saved tip is still active on the first read, then the same bootstrap is mined on a different branch.
-    let alternate = BitcoinRpcServer::new(None, false, move |_, request| {
-        let current = source.lock().unwrap();
-        if request["method"] == "getblockheader"
-            && request["params"][0] == serde_json::json!(current.canonical[&3])
-        {
-            return current.answer(&request);
-        }
-        branch.answer(&request)
+    let saved = source.lock().unwrap().canonical.clone();
+    let txid = fixture.genesis.bootstrap_txids[0].clone();
+    // Move the bootstrap after the tip check, then restore the old chain before the retry.
+    let once = std::sync::Once::new();
+    let alternate = switch_after_header(source.clone(), saved[&3], move |chain| {
+        once.call_once(|| {
+            chain.block(1, 1, vec![chain.transactions[&txid].clone()]);
+            chain.block(2, 1, vec![]);
+            chain.block(3, 1, vec![]);
+        });
     })?;
     let old = std::mem::replace(&mut fixture.server, alternate);
-    fixture.reject_commit().await?;
-    let failed = fixture.open(false).await.unwrap_err();
-    let reason = format!("{failed:#}");
-    for expected in ["stop unconfirmed", "Saved Bitcoin position differs", "commit rejected"] {
-        assert!(reason.contains(expected), "{reason}");
-    }
-    assert!(!fixture.stopped().await?);
-    fixture.allow_commit().await?;
-    assert_error(fixture.open(false).await, "Saved Bitcoin position differs");
+    let error = fixture
+        .reject_first_stop(fixture.open(false), || source.lock().unwrap().canonical = saved)
+        .await?;
+    assert_eq!(
+        error.downcast::<IncompleteHistory>()?.0,
+        "Saved Bitcoin position differs from the stored path"
+    );
     fixture.server = old;
     assert!(fixture.stopped().await?);
     fixture.assert_kept(&original, "Saved Bitcoin position differs", Hold::Dispute).await

@@ -31,6 +31,21 @@ impl ViaIndexerDal<'_, '_> {
         if !stopped {
             return Ok(Some(History::Ready(original)));
         }
+        let (repair, conflict) = self.pending_repair(module, original).await?;
+        if let Some(reason) = conflict {
+            anyhow::bail!(
+                "History repair {} paused. {reason}. Preserve history and reconcile.",
+                repair.id
+            );
+        }
+        Ok(Some(History::Repair(repair)))
+    }
+
+    pub(super) async fn pending_repair(
+        &mut self,
+        module: &str,
+        original: ScanCheckpoint,
+    ) -> anyhow::Result<(Repair, Option<String>)> {
         let row = sqlx::query!(
             "SELECT p.id, p.rebuild, p.target, p.replay_from, p.conflict
              FROM history_repairs p JOIN indexer_metadata m USING (module, repair_token, updated_at)
@@ -45,19 +60,14 @@ impl ViaIndexerDal<'_, '_> {
         .fetch_optional(self.storage)
         .await?
         .context("Bitcoin history stopped after a replaced block without matching recovery evidence. Preserve history and reconcile.")?;
-        if let Some(reason) = row.conflict {
-            anyhow::bail!(
-                "History repair {} paused. {reason}. Preserve history and reconcile.",
-                row.id
-            );
-        }
-        Ok(Some(History::Repair(Repair {
+        let repair = Repair {
             id: row.id,
             original,
             target: row.target.try_into()?,
             rebuild: row.rebuild,
             replay_from: row.replay_from.map(u32::try_from).transpose()?,
-        })))
+        };
+        Ok((repair, row.conflict))
     }
 
     pub async fn check_position(&mut self, saved: ScanCheckpoint) -> anyhow::Result<()> {

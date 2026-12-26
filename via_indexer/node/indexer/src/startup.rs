@@ -4,7 +4,8 @@ use anyhow::{ensure, Context};
 use via_btc_client::{bootstrap::ViaBootstrap, client::CheckpointStatus};
 use via_indexer_dal::{
     via_indexer_dal::{
-        History, IncompleteHistory, PaymentCounts, Repair, ViaIndexerDal, HISTORY_OWNER,
+        History, HistoryStop, IncompleteHistory, PaymentCounts, Repair, ViaIndexerDal,
+        HISTORY_OWNER,
     },
     Connection, ConnectionPool, Indexer, IndexerDal,
 };
@@ -24,7 +25,21 @@ pub(super) async fn initialize(
     bootstrap: &ViaBootstrap,
     restart_indexing: bool,
 ) -> anyhow::Result<()> {
-    let mut storage = pool.connection().await?;
+    // Drop the original connection before a retry needs to acquire one.
+    match open(pool.connection().await?, bootstrap, restart_indexing).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::error!("Cannot start Bitcoin history reader: {err:#}");
+            Err(HistoryStop::retry(pool, err, Duration::from_secs(5), pending::<()>()).await)
+        }
+    }
+}
+
+async fn open(
+    mut storage: Connection<'_, Indexer>,
+    bootstrap: &ViaBootstrap,
+    restart_indexing: bool,
+) -> anyhow::Result<()> {
     let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
     if restart_indexing {
         return bootstrap_history(bootstrap, transaction, Seed::Reset).await;
@@ -43,14 +58,7 @@ pub(super) async fn initialize(
     let status = bootstrap.client.check_history_checkpoint(saved).await;
     if let Ok(CheckpointStatus::Replaced(block)) = status {
         tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-        let stop = ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block);
-        if let Err(err) = stop.await {
-            tracing::error!("Retrying Bitcoin history stop before startup exits: {err:#}");
-            drop(storage);
-            let period = Duration::from_secs(5);
-            let retry = ViaIndexerDal::retry_displacement(pool, err, period, pending::<()>());
-            return Err(retry.await);
-        }
+        HistoryStop::Replaced(block).commit(transaction, MODULE, saved).await?;
     } else {
         // A mixed restore needs a stop even if Bitcoin could not check the saved tip.
         let audit = async {
@@ -72,13 +80,9 @@ pub(super) async fn initialize(
                 transaction.commit().await?;
             }
             Err(error) => {
-                let Some(reason) = error.downcast_ref::<IncompleteHistory>() else {
-                    return Err(error);
-                };
-                dispute_gap(transaction, reason.0)
-                    .await
-                    .with_context(|| format!("Bitcoin history stop unconfirmed after {error:#}"))?;
-                return Err(error);
+                let reason = error.downcast::<IncompleteHistory>()?;
+                HistoryStop::Disputed(reason.0).commit(transaction, MODULE, saved).await?;
+                return Err(reason.into());
             }
         }
     }
@@ -89,14 +93,6 @@ pub(super) async fn initialize(
         anyhow::bail!("History changed before starting repair");
     };
     resume(bootstrap, transaction, repair).await
-}
-
-async fn dispute_gap(mut transaction: Connection<'_, Indexer>, reason: &str) -> anyhow::Result<()> {
-    let mut dal = transaction.via_indexer_dal();
-    let id = dal.pause_history(MODULE, None).await?;
-    dal.dispute(id, reason).await?;
-    transaction.commit().await?;
-    Ok(())
 }
 
 async fn check_bootstrap(

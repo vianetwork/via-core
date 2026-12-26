@@ -4,7 +4,7 @@ use super::*;
 
 #[tokio::test]
 async fn a_conflicting_last_header_rolls_back_the_whole_extension() -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::{PaymentCounts, HISTORY_OWNER};
+    use via_indexer_dal::via_indexer_dal::PaymentCounts;
 
     let mut chain = Chain::default();
     for height in 0..=1025 {

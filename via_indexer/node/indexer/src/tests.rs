@@ -3,7 +3,10 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 use anyhow::Context;
 use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
 use via_btc_client::{bootstrap::ViaBootstrap, types::BitcoinError};
-use via_indexer_dal::{ConnectionPool, Indexer, IndexerDal};
+use via_indexer_dal::{
+    via_indexer_dal::{History, HistoryStop, IncompleteHistory, HISTORY_OWNER},
+    ConnectionPool, Indexer, IndexerDal,
+};
 use via_test_utils::{
     bitcoin_chain::{self, fixture_wallets, keypair, p2wpkh, Chain},
     bitcoin_rpc::BitcoinRpcServer,
@@ -149,6 +152,48 @@ impl Fixture {
     async fn reopen_wallets(&self) -> anyhow::Result<SystemWallets> {
         self.open(false).await?;
         self.wallets_after(self.position().await?.block.height.into()).await
+    }
+
+    async fn reject_first_stop(
+        &self,
+        run: impl std::future::Future<Output = anyhow::Result<()>>,
+        switch_back: impl FnOnce(),
+    ) -> anyhow::Result<anyhow::Error> {
+        let mut storage = self.pool.connection().await?;
+        // The sequence survives rollback and reveals when the first commit is waiting.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE stop_attempts;
+             CREATE FUNCTION refuse_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('stop_attempts') = 1 THEN
+                     PERFORM pg_advisory_xact_lock(762);
+                     RAISE EXCEPTION 'stop refused';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE CONSTRAINT TRIGGER refuse_stop AFTER UPDATE ON indexer_metadata
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_stop()",
+        )
+        .execute(storage.conn())
+        .await?;
+        let mut barrier = storage.start_transaction().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(762)").execute(barrier.conn()).await?;
+        let release = async {
+            while !sqlx::query_scalar::<_, bool>("SELECT is_called FROM stop_attempts")
+                .fetch_one(barrier.conn())
+                .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            switch_back();
+            barrier.commit().await?;
+            anyhow::Ok(())
+        };
+        let (result, released) =
+            tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(run, release) })
+                .await?;
+        released?;
+        Ok(result.unwrap_err())
     }
 
     async fn reject_commit(&self) -> anyhow::Result<()> {
@@ -455,13 +500,9 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
     let result = reader.loop_iteration(fixture.pool.connection().await?).await;
     let error = assert_error(result, "commit rejected");
     assert!(!error.is::<ReplayPending>());
-    let error = super::ViaIndexerDal::retry_displacement(
-        &fixture.pool,
-        error,
-        Duration::from_secs(60),
-        std::future::ready(()),
-    )
-    .await;
+    let error =
+        HistoryStop::retry(&fixture.pool, error, Duration::from_secs(60), std::future::ready(()))
+            .await;
     assert!(error.to_string().contains("stop unconfirmed"));
     assert!(!fixture.stopped().await?);
     assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original[&1]);
@@ -477,8 +518,6 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
 
 #[tokio::test]
 async fn a_delayed_stop_must_match_the_whole_history_checkpoint() -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::{History, ViaIndexerDal, HISTORY_OWNER};
-
     let (fixture, _) = Fixture::late_proposal(3).await?;
     let saved = fixture.position().await?;
     let mut storage = fixture.pool.connection().await?;
@@ -494,7 +533,7 @@ async fn a_delayed_stop_must_match_the_whole_history_checkpoint() -> anyhow::Res
         let stale = ScanCheckpoint { block, required };
         let owner = HISTORY_OWNER.begin(&mut storage).await?;
         assert_error(
-            ViaIndexerDal::commit_displacement(owner, MODULE, stale, saved.through()).await,
+            HistoryStop::Replaced(saved.through()).commit(owner, MODULE, stale).await,
             "Changed history checkpoint",
         );
         assert_eq!(fixture.position().await?, saved);
@@ -502,14 +541,21 @@ async fn a_delayed_stop_must_match_the_whole_history_checkpoint() -> anyhow::Res
     let mut plan = None;
     for _ in 0..2 {
         let owner = HISTORY_OWNER.begin(&mut storage).await?;
-        ViaIndexerDal::commit_displacement(owner, MODULE, saved, saved.through()).await?;
+        HistoryStop::Replaced(saved.through()).commit(owner, MODULE, saved).await?;
         let Some(History::Repair(repair)) = storage.via_indexer_dal().history(MODULE).await? else {
             anyhow::bail!("Missing repair after a confirmed stop");
         };
         assert_eq!(repair.original, saved);
         assert_eq!(*plan.get_or_insert(repair.id), repair.id);
     }
-    fixture.assert_stopped_at(2).await
+    fixture.assert_stopped_at(2).await?;
+    // A concurrent stop cannot erase the dispute, and a lost reply must not replace its reason.
+    for reason in ["first disagreement", "later disagreement"] {
+        let owner = HISTORY_OWNER.begin(&mut storage).await?;
+        HistoryStop::Disputed(reason).commit(owner, MODULE, saved).await?;
+        fixture.assert_paused("first disagreement", Hold::Dispute).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -519,49 +565,19 @@ async fn rejected_history_stop_survives_switch_back_at_startup_and_while_polling
         let (fixture, active) = Fixture::late_proposal(3).await?;
         let original = active.lock().unwrap().canonical[&3];
         active.lock().unwrap().block(3, 10, vec![]);
-        let mut storage = fixture.pool.connection().await?;
-        // The sequence survives rollback and reveals when the first commit is waiting.
-        sqlx::raw_sql(
-            "CREATE SEQUENCE stop_attempts;
-             CREATE FUNCTION refuse_stop() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-                 IF nextval('stop_attempts') = 1 THEN
-                     PERFORM pg_advisory_xact_lock(762);
-                     RAISE EXCEPTION 'stop refused';
-                 END IF;
-                 RETURN NEW;
-             END $$;
-             CREATE CONSTRAINT TRIGGER refuse_stop AFTER UPDATE ON indexer_metadata
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_stop()",
-        )
-        .execute(storage.conn())
-        .await?;
-        let mut barrier = storage.start_transaction().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(762)").execute(barrier.conn()).await?;
-        let init = fixture.bootstrap_at("init");
-        let running = reader(&fixture.pool, &fixture.server.url("reader"));
         let (_stop, receiver) = tokio::sync::watch::channel(false);
-        let run = tokio::spawn(async move {
+        let run = async {
             if startup {
-                startup::initialize(&running.pool, &init, false).await.unwrap_err()
+                fixture.open(false).await
             } else {
-                running.run(receiver).await.unwrap_err()
+                reader(&fixture.pool, &fixture.server.url("reader")).run(receiver).await
             }
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !sqlx::query_scalar::<_, bool>("SELECT is_called FROM stop_attempts")
-                .fetch_one(barrier.conn())
-                .await?
-            {
-                assert!(!run.is_finished());
-                tokio::task::yield_now().await;
-            }
-            anyhow::Ok(())
-        })
-        .await??;
-        active.lock().unwrap().canonical.insert(3, original);
-        barrier.commit().await?;
-        let error = tokio::time::timeout(Duration::from_secs(5), run).await??;
+        };
+        let error = fixture
+            .reject_first_stop(run, || {
+                active.lock().unwrap().canonical.insert(3, original);
+            })
+            .await?;
         assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original);
         fixture.assert_stopped_at(2).await?;
     }
@@ -701,8 +717,6 @@ async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::{ViaIndexerDal, HISTORY_OWNER};
-
     let fixture = Fixture::new(|_, _| {}).await?;
     let mut storage = fixture.pool.connection().await?;
     let saved = fixture.position().await?;
@@ -712,7 +726,7 @@ async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
     sqlx::query("DELETE FROM indexer_metadata").execute(storage.conn()).await?;
     assert_error(fixture.rewind_position(saved).await, "Missing or stopped Bitcoin checkpoint");
     let owner = HISTORY_OWNER.begin(&mut storage).await?;
-    let result = ViaIndexerDal::commit_displacement(owner, MODULE, saved, saved.block).await;
+    let result = HistoryStop::Replaced(saved.block).commit(owner, MODULE, saved).await;
     let error = assert_error(result, "Missing history checkpoint");
     assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.block);
     assert_eq!(fixture.checkpoint().await?, 0);

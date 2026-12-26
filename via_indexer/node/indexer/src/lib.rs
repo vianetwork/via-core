@@ -20,7 +20,7 @@ use via_btc_client::{
     indexer::{BitcoinInscriptionIndexer, UpgradeScanMode, WithdrawalScanMode},
 };
 use via_indexer_dal::{
-    via_indexer_dal::{History, ViaIndexerDal, HISTORY_OWNER},
+    via_indexer_dal::{History, HistoryStop, HISTORY_OWNER},
     Connection, ConnectionPool, Indexer, IndexerDal,
 };
 use zksync_config::ViaBtcWatchConfig;
@@ -70,7 +70,7 @@ impl L1Indexer {
                 tracing::warn!("{err:#}");
             } else if err.is::<ReplacedBlock>() {
                 let stop = stop_receiver.changed();
-                return Err(ViaIndexerDal::retry_displacement(&self.pool, err, period, stop).await);
+                return Err(HistoryStop::retry(&self.pool, err, period, stop).await);
             } else {
                 tracing::error!("Failed to process new blocks: {err:#}");
                 // A slow failed audit or RPC must not trigger a burst of overdue retries.
@@ -108,7 +108,7 @@ impl L1Indexer {
             Ok(height) => height,
             Err(error) => {
                 let Some(ReplacedBlock(block)) = error.downcast_ref() else { return Err(error) };
-                ViaIndexerDal::commit_displacement(transaction, MODULE, saved, *block).await?;
+                HistoryStop::Replaced(*block).commit(transaction, MODULE, saved).await?;
                 return Err(error.context(ReplayPending));
             }
         };
