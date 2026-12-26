@@ -1,7 +1,25 @@
+use via_indexer_dal::via_indexer_dal::{History, HISTORY_OWNER};
+
 use super::*;
 use crate::withdrawal_restart::payment;
 
 mod restores;
+
+fn switch_after_header(
+    source: Arc<std::sync::Mutex<Chain>>,
+    hash: bitcoin::BlockHash,
+    switch: impl Fn(&mut Chain) + Send + Sync + 'static,
+) -> anyhow::Result<BitcoinRpcServer> {
+    let trigger = hash.to_string();
+    BitcoinRpcServer::new(None, false, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        let reply = chain.answer(&request);
+        if request["method"] == "getblockheader" && request["params"][0] == trigger {
+            switch(&mut chain);
+        }
+        reply
+    })
+}
 
 impl Fixture {
     async fn two_deposits() -> anyhow::Result<(Self, Arc<std::sync::Mutex<Chain>>, Transaction)> {
@@ -116,7 +134,6 @@ async fn publication_is_atomic_across_a_rejected_commit_and_two_restarts() -> an
 #[tokio::test]
 async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
 ) -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::{History, HISTORY_OWNER};
     let (fixture, old, new) = Fixture::staged_fork().await?;
     let mut writer = fixture.pool.connection().await?;
     let mut transaction = HISTORY_OWNER.begin(&mut writer).await?;
@@ -158,7 +175,6 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
 
 #[tokio::test]
 async fn a_stale_snapshot_cannot_take_ownership_after_publication() -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::HISTORY_OWNER;
     let (fixture, old, new) = Fixture::staged_fork().await?;
     let mut connection = fixture.pool.connection().await?;
     let mut stale = connection.start_transaction().await?;
@@ -180,7 +196,6 @@ async fn a_stale_snapshot_cannot_take_ownership_after_publication() -> anyhow::R
 #[tokio::test]
 async fn cached_queries_return_to_visible_history_after_replay_rollback_and_commit(
 ) -> anyhow::Result<()> {
-    use via_indexer_dal::via_indexer_dal::HISTORY_OWNER;
     let (fixture, old, new) = Fixture::staged_fork().await?;
     let mut connection = fixture.pool.connection().await?;
     let query = "SELECT encode(tx_id, 'hex') FROM deposits";
@@ -213,20 +228,10 @@ async fn an_inactive_proposal_proves_displacement_before_a_switch_back() -> anyh
     }
     // Block 2 names a new successor, but the inactive proposal still proves its original parent.
     // Restore the branch before a lookup by height could confirm the change.
-    fixture.server = BitcoinRpcServer::new(None, false, move |_, request| {
-        let mut chain = source.lock().unwrap();
-        let reply = chain.answer(&request);
-        if request["method"] == "getblockheader"
-            && reply["height"] == 4
-            && reply["confirmations"] == -1
-        {
-            chain.canonical.clone_from(&original);
-        }
-        reply
+    fixture.server = switch_after_header(source, original[&4], move |chain| {
+        chain.canonical.clone_from(&original);
     })?;
-    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
-    assert!(format!("{error:#}").contains("original branch returned"), "{error:#}");
-    assert!(fixture.stopped().await?);
+    fixture.assert_dispute("original branch returned").await?;
     fixture.assert_stopped_at(2).await
 }
 
@@ -246,14 +251,9 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
         };
         fixture.initializer(false).indexer_wallets().await?;
         // The next read must check either the new parent or the retained anchor.
-        let server = BitcoinRpcServer::new(None, false, move |_, request| {
-            let mut chain = source.lock().unwrap();
-            let reply = chain.answer(&request);
-            if request["method"] == "getblockheader" && request["params"][0] == fork.to_string() {
-                chain.block(2, 2, vec![]);
-                chain.block(3, 2, vec![]);
-            }
-            reply
+        let server = switch_after_header(source, fork, |chain| {
+            chain.block(2, 2, vec![]);
+            chain.block(3, 2, vec![]);
         })?;
         let mut running = reader(&fixture.pool, &server.url("walk"));
         let error = running.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
@@ -604,8 +604,5 @@ async fn wallet_read_failure_keeps_a_proved_stop_across_restart() -> anyhow::Res
         .bind(bridge)
         .execute(storage.conn())
         .await?;
-    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
-    assert!(format!("{error:#}").contains("original branch returned"), "{error:#}");
-    assert!(fixture.stopped().await?);
-    Ok(())
+    fixture.assert_dispute("original branch returned").await
 }
