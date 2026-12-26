@@ -15,6 +15,59 @@ pub(crate) mod tests {
     };
 
     #[tokio::test]
+    async fn a_reorg_withdraws_the_observed_sender_gauges() -> anyhow::Result<()> {
+        use std::{sync::Arc, time::Duration};
+
+        use via_btc_client::inscriber::test_utils::{get_mock_inscriber_and_conditions, MockBitcoinOps};
+        use vise::{Format, MetricsCollection};
+
+        let pool = ConnectionPool::<Core>::test_pool().await;
+        let mut config = get_btc_sender_config(1, 1);
+        config.wallet_address = "synthetic".into();
+        config.poll_interval = 15_000;
+        let mut fixture = single_batch(pool.clone(), config.clone()).await;
+        let rpc = MockBitcoinOps::new(MockBitcoinOpsConfig { balance: 123, ..Default::default() });
+        let mut manager = super::super::ViaBtcInscriptionManager::new(
+            get_mock_inscriber_and_conditions(Default::default()),
+            pool,
+            config,
+            0,
+            Some(Arc::new(rpc)),
+        );
+        let registry = MetricsCollection::default().collect();
+        let scrape = || {
+            let mut out = String::new();
+            registry.encode(&mut out, Format::Prometheus).unwrap();
+            out
+        };
+        let balance = "via_btc_sender_btc_sender_account_balance";
+        assert!(!scrape().contains(balance));
+        let output = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tokio::select! {
+                    _ = poll.tick() => manager.loop_iteration(&mut fixture.storage).await?,
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                        let output = scrape();
+                        if output.contains(balance) {
+                            return anyhow::Ok(output);
+                        }
+                    }
+                }
+            }
+        })
+        .await??;
+        assert!(output
+            .contains(r#"via_btc_sender_btc_sender_account_balance{address="synthetic"} 123"#));
+        assert!(output.contains("via_btc_sender_inflight_inscriptions 0"));
+        assert!(output.contains("via_btc_sender_pending_inscription_requests 0"));
+        fixture.storage.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
+        manager.loop_iteration(&mut fixture.storage).await?;
+        assert!(!scrape().contains(balance));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_btc_inscription_manager_when_no_inscription_request() {
         let pool = ConnectionPool::<Core>::test_pool().await;
         let config = get_btc_sender_config(1, 1);
@@ -54,6 +107,10 @@ pub(crate) mod tests {
             aggregator_test.storage.btc_sender_dal().list_inflight_inscription_ids().await.unwrap();
 
         assert_eq!(inflight_inscriptions.len(), 0);
+        assert_eq!(
+            aggregator_test.storage.via_blocks_dal().pending_inscriptions(1).await.unwrap(),
+            (0, Some(0), 1)
+        );
 
         run_manager(pool.clone(), config.clone(), mock_btc_ops_config.clone()).await;
 
@@ -63,7 +120,29 @@ pub(crate) mod tests {
         )
         .await;
 
-        // Start the manager
+        let db = &mut aggregator_test.storage;
+        assert_eq!(db.via_blocks_dal().pending_inscriptions(0).await.unwrap(), (1, Some(0), 0));
+        assert_eq!(db.via_blocks_dal().pending_inscriptions(1).await.unwrap(), (1, Some(1), 0));
+        let id = db.btc_sender_dal().list_inflight_inscription_ids().await.unwrap()[0];
+        let mut stats = db
+            .via_blocks_dal()
+            .inscription_batch_statistics(&[id as i32, -1, id as i32])
+            .await
+            .unwrap();
+        stats.sort_by_key(|(index, _)| *index);
+        assert_eq!(
+            stats.iter().map(|(index, row)| (*index, row.number.0)).collect::<Vec<_>>(),
+            [(0, 1), (2, 1)]
+        );
+        let mut retry = db.start_transaction().await.unwrap();
+        retry
+            .btc_sender_dal()
+            .insert_inscription_request_history(&[5; 32], &[6; 32], id, &[], &[], 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(retry.via_blocks_dal().pending_inscriptions(1).await.unwrap(), (1, Some(0), 0));
+        assert_eq!(retry.via_blocks_dal().pending_inscriptions(2).await.unwrap(), (1, Some(1), 0));
+        retry.rollback().await.unwrap();
 
         // Simulate block mint and transaction execution on chain
         mock_btc_ops_config.set_block_height(2);
@@ -74,8 +153,10 @@ pub(crate) mod tests {
         let inflight_inscription_ids =
             aggregator_test.storage.btc_sender_dal().list_inflight_inscription_ids().await.unwrap();
         assert_eq!(inflight_inscription_ids.len(), 0);
-
-        // Start the manager
+        assert_eq!(
+            aggregator_test.storage.via_blocks_dal().pending_inscriptions(2).await.unwrap(),
+            (0, Some(0), 0)
+        );
 
         mock_btc_ops_config.set_block_height(3);
         mock_btc_ops_config.set_tx_confirmation(false);
@@ -86,8 +167,10 @@ pub(crate) mod tests {
         let mut manager =
             get_inscription_manager_mock(pool.clone(), config.clone(), mock_btc_ops_config.clone())
                 .await;
+        let broadcasts = crate::metrics::METRICS.l1_transient_errors.get();
         let err = manager.loop_iteration(&mut aggregator_test.storage).await.unwrap_err();
         assert!(format!("{err:#}").contains("not caught up"), "{err:#}");
+        assert_eq!(crate::metrics::METRICS.l1_transient_errors.get(), broadcasts);
         assert!(aggregator_test
             .storage
             .btc_sender_dal()

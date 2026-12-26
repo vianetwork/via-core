@@ -15,15 +15,14 @@ use bitcoin::{
 use bitcoincore_rpc::RawTx;
 use secp256k1::Message;
 use tracing::{debug, info, instrument, warn};
-use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
+use zksync_types::{btc_block::ScanCheckpoint, via_btc_sender::ViaBtcInscriptionRequest};
 
 use crate::{
     client::BitcoinClient,
     inscriber::{
         fee::InscriberFeeCalculator,
         internal_type::{
-            CommitTxInputRes, CommitTxOutputRes, FinalTx, InscriberInfo, RevealTxInputRes,
-            RevealTxOutputRes,
+            CommitTxInputRes, CommitTxOutputRes, FinalTx, RevealTxInputRes, RevealTxOutputRes,
         },
         script_builder::InscriptionData,
     },
@@ -34,6 +33,9 @@ use crate::{
 
 mod fee;
 mod internal_type;
+pub use internal_type::InscriberInfo;
+mod manager;
+pub mod observer;
 mod script_builder;
 pub mod test_utils;
 
@@ -184,20 +186,32 @@ impl Inscriber {
         self.publish_inscription(input, inscriber_info).await
     }
 
+    // Keep the tip check lazy so the reader lock is acquired before the first RPC.
+    pub fn verified_tip(
+        &self,
+        saved: ScanCheckpoint,
+    ) -> impl Future<Output = Result<u64>> + 'static {
+        let client = self.client.clone();
+        async move { client.verified_tip(saved).await }
+    }
+
     /// Preparation may span wallet rotation.
     /// Release reader ownership before broadcast.
-    pub async fn inscribe_at_checkpoint<Admission: Future<Output = Result<u64>>>(
+    pub async fn inscribe_at_checkpoint(
         &mut self,
         request: &ViaBtcInscriptionRequest,
-        admit: impl FnOnce(Arc<dyn BitcoinOps>) -> Admission,
+        broadcast_errors: &vise::Counter,
+        admit: impl Future<Output = Result<u64>>,
     ) -> Result<(InscriberInfo, i64)> {
         let bytes =
             request.inscription_message.as_deref().context("Missing inscription payload")?;
         let input = bincode::deserialize(bytes).context("Invalid inscription payload")?;
         let prepared =
             self.prepare_inscribe(&input, None).await.context("Preparing inscription")?;
-        let tip = i64::try_from(admit(self.client.clone()).await?)?;
-        let info = self.publish_inscription(input, prepared).await?;
+        let tip = i64::try_from(admit.await?)?;
+        let info = self.publish_inscription(input, prepared).await.inspect_err(|_| {
+            broadcast_errors.inc();
+        })?;
         Ok((info, tip))
     }
 
@@ -212,7 +226,7 @@ impl Inscriber {
         )
         .await?;
 
-        self.insert_inscription_to_context(input, &inscriber_info)?;
+        self.insert_inscription_to_context(input, &inscriber_info);
 
         info!("Inscription process completed successfully");
         Ok(inscriber_info)
@@ -226,12 +240,7 @@ impl Inscriber {
     #[instrument(skip(self), target = "bitcoin_inscriber")]
     pub async fn sync_context_with_blockchain(&mut self) -> Result<()> {
         debug!("Syncing context with blockchain");
-        if self.context.fifo_queue.is_empty() {
-            debug!("Context queue is empty, no sync needed");
-            return Ok(());
-        }
-
-        while let Some(inscription) = self.context.fifo_queue.pop_front() {
+        while let Some(inscription) = self.context.fifo_queue.front() {
             let txid_ref = &inscription.fee_payer_ctx.fee_payer_utxo_txid;
             let res = self
                 .client
@@ -239,10 +248,9 @@ impl Inscriber {
                 .await?;
 
             if !res {
-                debug!("Transaction not confirmed, adding back to queue");
-                self.context.fifo_queue.push_front(inscription);
                 break;
             }
+            self.context.fifo_queue.pop_front();
         }
 
         debug!("Context sync completed");
@@ -801,7 +809,7 @@ impl Inscriber {
         &mut self,
         req: InscriptionMessage,
         inscriber_info: &InscriberInfo,
-    ) -> Result<()> {
+    ) {
         debug!("Inserting inscription to context");
         let inscription_request = crate::types::InscriptionRequest {
             message: req,
@@ -829,8 +837,6 @@ impl Inscriber {
 
         self.context.fifo_queue.push_back(inscription_request);
         debug!("Inscription inserted to context");
-
-        Ok(())
     }
 
     #[instrument(skip(self), target = "bitcoin_inscriber")]
@@ -989,5 +995,24 @@ mod tests {
 
         assert_ne!(res.final_commit_tx.txid, Txid::all_zeros());
         assert_ne!(res.final_reveal_tx.txid, Txid::all_zeros());
+
+        let mut client = MockBitcoinOps::new();
+        let mut replies = [
+            Err(crate::types::BitcoinError::Rpc("confirmation unavailable".into())),
+            Ok(false),
+            Ok(true),
+        ]
+        .into_iter();
+        client
+            .expect_check_tx_confirmation()
+            .times(3)
+            .returning(move |_, _| replies.next().unwrap());
+        inscriber.client = Arc::new(client);
+        assert!(inscriber.sync_context_with_blockchain().await.is_err());
+        assert_eq!(inscriber.context.fifo_queue.len(), 1);
+        inscriber.sync_context_with_blockchain().await.unwrap();
+        assert_eq!(inscriber.context.fifo_queue.len(), 1);
+        inscriber.sync_context_with_blockchain().await.unwrap();
+        assert!(inscriber.context.fifo_queue.is_empty());
     }
 }

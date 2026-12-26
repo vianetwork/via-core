@@ -23,6 +23,40 @@ pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
     }
 }
 
+// The sender owns the batch directly. The verifier reaches it through the vote request.
+#[macro_export]
+macro_rules! bitcoin_inscription_queries {
+    ($batch:literal, $join:literal) => {
+        /// One pending attempt per request. A replaced or confirmed attempt cannot keep a batch overdue.
+        pub async fn pending_inscriptions(&mut self, cutoff: i64) -> $crate::error::DalResult<(i64, Option<i64>, i64)> {
+            use $crate::instrument::InstrumentExt;
+
+            let row = sqlx::query!(
+                r#"
+            WITH pending AS (
+                SELECT DISTINCT ON (r.id) "# + $batch + r#" AS batch, h.sent_at_block
+                FROM via_btc_inscriptions_request r
+                LEFT JOIN via_btc_inscriptions_request_history h ON h.inscription_request_id = r.id"# + $join + r#"
+                WHERE r.confirmed_inscriptions_request_history_id IS NULL
+                ORDER BY r.id, h.id DESC
+            )
+            SELECT COUNT(sent_at_block) AS "count!",
+                   COUNT(*) FILTER (WHERE sent_at_block IS NULL) AS "queued!",
+                   CASE WHEN COUNT(*) FILTER (WHERE sent_at_block <= $1) = 0 THEN 0
+                        ELSE MIN(batch) FILTER (WHERE sent_at_block <= $1)
+                   END AS "first_batch?"
+            FROM pending
+            "#,
+                cutoff,
+            )
+            .instrument("pending_inscriptions")
+            .fetch_one(self.storage)
+            .await?;
+            Ok((row.count, row.first_batch, row.queued))
+        }
+    };
+}
+
 /// Each database compiles these queries against its own SQLx schema and connection marker.
 /// The history reader owns its stop flag. The other readers use their existing reorg marker.
 #[macro_export]

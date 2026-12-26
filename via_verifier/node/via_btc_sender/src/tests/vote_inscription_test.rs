@@ -139,7 +139,9 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     let mut source = MockBitcoinOpsConfig { block_height: 3, ..Default::default() };
     let inscriber = get_mock_inscriber_and_conditions(source.clone());
     let address = inscriber.inscriber_address()?;
-    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool.clone(), config.clone(), 1);
+    let mut manager =
+        ViaBtcInscriptionManager::new(inscriber, pool.clone(), config.clone(), 1, None);
+    let broadcasts = crate::metrics::METRICS.l1_transient_errors.get();
     let missing = manager.send_inscription_tx(&mut storage, pending).await.unwrap_err();
     assert!(format!("{missing:#}").contains("no checkpoint"), "{missing:#}");
 
@@ -181,6 +183,7 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     storage.via_l1_block_dal().delete_l1_reorg(1).await?;
     let stale = manager.send_inscription_tx(&mut storage, pending).await.unwrap_err();
     assert!(format!("{stale:#}").contains("not caught up"), "{stale:#}");
+    assert_eq!(crate::metrics::METRICS.l1_transient_errors.get(), broadcasts);
     assert!(storage
         .via_btc_sender_dal()
         .get_last_inscription_request_history(pending.id)
@@ -197,11 +200,29 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     let waiting = sender.get_last_inscription_request_history(pending.id).await?.unwrap();
     assert!(waiting.confirmed_at.is_none());
     assert_eq!(sender.get_inflight_inscriptions().await?.len(), 1);
+    let height = waiting.sent_at_block;
+    assert_eq!(storage.via_block_dal().pending_inscriptions(height - 1).await?, (1, Some(0), 0));
+    assert_eq!(storage.via_block_dal().pending_inscriptions(height).await?, (1, Some(1), 0));
+    let mut retry = storage.start_transaction().await?;
+    retry
+        .via_btc_sender_dal()
+        .insert_inscription_request_history(
+            "05".repeat(32),
+            "06".repeat(32),
+            pending.id,
+            vec![],
+            vec![],
+            1,
+            height + 1,
+        )
+        .await?;
+    assert_eq!(retry.via_block_dal().pending_inscriptions(height).await?, (1, Some(0), 0));
+    retry.rollback().await?;
 
     source.set_block_height(11);
     source.set_tx_confirmation(true);
     let inscriber = get_mock_inscriber_and_conditions(source);
-    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool, config, 1);
+    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool, config, 1, None);
     manager.loop_iteration(&mut storage).await?;
     manager.loop_iteration(&mut storage).await?;
     let mut sender = storage.via_btc_sender_dal();
@@ -209,5 +230,6 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     let confirmed = sender.get_last_inscription_request_history(pending.id).await?.unwrap();
     assert_eq!(confirmed.id, waiting.id);
     assert!(confirmed.confirmed_at.is_some());
+    assert_eq!(storage.via_block_dal().pending_inscriptions(11).await?, (0, Some(0), 0));
     Ok(())
 }

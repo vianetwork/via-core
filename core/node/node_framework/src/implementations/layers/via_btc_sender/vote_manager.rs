@@ -60,6 +60,7 @@ impl WiringLayer for ViaInscriptionManagerLayer {
                 input.verifier_pool.get().await?,
                 self.sender_config,
                 self.watch_confirmations,
+                input.btc_client_resource.sender_observer.map(|client| client as _),
             ),
         })
     }
