@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH blocks AS (DELETE FROM history_blocks),\n                  metadata AS (DELETE FROM indexer_metadata),\n                  incoming AS (DELETE FROM deposits WHERE block_number >= 0),\n                  outgoing AS (DELETE FROM withdrawals WHERE block_number >= 0)\n             DELETE FROM via_wallets",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "bccaf30dcbd8b79ce85420ab74c313b47c86fff199d60408226efd859b56e4bd"
+}

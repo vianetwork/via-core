@@ -1,7 +1,6 @@
 use anyhow::Context;
-use via_btc_client::indexer::BitcoinInscriptionIndexer;
+use via_btc_client::bootstrap::ViaBootstrap;
 use via_indexer::L1Indexer;
-use via_indexer_storage_init::ViaIndexerStorageInitializer;
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 
 use crate::{
@@ -50,18 +49,9 @@ impl WiringLayer for L1IndexerLayer {
             .btc_client_resource
             .bridge
             .context("Missing Bitcoin client for the history reader")?;
-        let initializer = ViaIndexerStorageInitializer::new(
-            pool.clone(),
-            input.btc_client_resource.default,
-            self.genesis,
-            L1Indexer::module_name(),
-            self.btc_watch_config.restart_indexing,
-        );
-        let wallets = initializer.indexer_wallets().await?;
-        let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
-        Ok(Output {
-            l1_indexer: L1Indexer::new(self.btc_watch_config, scanner, pool),
-        })
+        let bootstrap = ViaBootstrap::new(input.btc_client_resource.default, self.genesis);
+        let l1_indexer = L1Indexer::new(self.btc_watch_config, bootstrap, client, pool).await?;
+        Ok(Output { l1_indexer })
     }
 }
 

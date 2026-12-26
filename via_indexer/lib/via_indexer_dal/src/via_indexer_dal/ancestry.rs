@@ -29,20 +29,6 @@ impl ViaIndexerDal<'_, '_> {
         let prior = opening.through();
         let end = next.block.height;
         let tail = end.max(prior.height);
-        let mut parent = &opening.block;
-        let mut heights = Vec::with_capacity(blocks.len());
-        let mut hashes = Vec::with_capacity(blocks.len());
-        let mut parents = Vec::with_capacity(blocks.len());
-        for (i, block) in blocks.iter().enumerate() {
-            if i == payments.len() && prior.height > end {
-                parent = &prior;
-            }
-            ensure!(parent.height.checked_add(1) == Some(block.height), "History path has a gap");
-            heights.push(i64::from(block.height));
-            hashes.push(hash_bytes(block));
-            parents.push(hash_bytes(parent));
-            parent = block;
-        }
         ensure!(
             !payments.is_empty()
                 && blocks.get(payments.len() - 1) == Some(&next.block)
@@ -51,12 +37,35 @@ impl ViaIndexerDal<'_, '_> {
                     || (blocks.len() == payments.len() && next.through() == prior)),
             "Incomplete verified history path"
         );
-        let deposits = payments.iter().map(|counts| counts.deposits).collect::<Vec<_>>();
-        let withdrawals = payments.iter().map(|counts| counts.withdrawals).collect::<Vec<_>>();
-        // PostgreSQL pads the shorter payment arrays with NULL for verified but unread blocks.
-        // Only the last processed block can add wallet rows or a new dependency.
-        let result = sqlx::query!(
-            r#"
+        // A verified extension can be much longer than the scan, so bound the bind buffers.
+        let mut parent = &opening.block;
+        let mut payments = payments.iter();
+        for page in blocks.chunks(1024) {
+            let mut heights = Vec::with_capacity(page.len());
+            let mut hashes = Vec::with_capacity(page.len());
+            let mut parents = Vec::with_capacity(page.len());
+            for block in page {
+                if parent.height == end && prior.height > end {
+                    parent = &prior;
+                }
+                ensure!(
+                    parent.height.checked_add(1) == Some(block.height),
+                    "History path has a gap"
+                );
+                heights.push(i64::from(block.height));
+                hashes.push(hash_bytes(block));
+                parents.push(hash_bytes(parent));
+                parent = block;
+            }
+            // PostgreSQL pads the shorter payment arrays with NULL for verified but unread blocks.
+            let (deposits, withdrawals): (Vec<_>, Vec<_>) = payments
+                .by_ref()
+                .take(page.len())
+                .map(|counts| (counts.deposits, counts.withdrawals))
+                .unzip();
+            // Only the last processed block can add wallet rows or a new dependency.
+            let result = sqlx::query!(
+                r#"
             INSERT INTO history_blocks AS old
                 (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash, effect_hash)
             SELECT h, hash, parent, b.deposits, b.withdrawals,
@@ -77,17 +86,19 @@ impl ViaIndexerDal<'_, '_> {
             WHERE old.hash = EXCLUDED.hash AND old.parent_hash = EXCLUDED.parent_hash
               AND old.deposits IS NULL
             "#,
-            &heights, &hashes as &[&[u8]], &parents as &[&[u8]], &deposits, &withdrawals, i64::from(end),
-            next.required.map(|b| i64::from(b.height)), next.required.as_ref().map(hash_bytes),
-            i64::from(prior.height), hash_bytes(&prior)
-        )
-        .instrument("record_history_path")
-        .execute(self.storage)
-        .await?;
-        ensure!(
-            result.rows_affected() == blocks.len() as u64,
-            "Stored Bitcoin path conflicts with verified history"
-        );
+                &heights, &hashes as &[&[u8]], &parents as &[&[u8]],
+                &deposits, &withdrawals, i64::from(end),
+                next.required.map(|b| i64::from(b.height)), next.required.as_ref().map(hash_bytes),
+                i64::from(prior.height), hash_bytes(&prior)
+            )
+            .instrument("record_history_path")
+            .execute(self.storage)
+            .await?;
+            ensure!(
+                result.rows_affected() == page.len() as u64,
+                "Stored Bitcoin path conflicts with verified history"
+            );
+        }
         Ok(())
     }
 

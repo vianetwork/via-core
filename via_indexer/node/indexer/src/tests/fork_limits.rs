@@ -130,21 +130,7 @@ async fn blocks_added_by_a_longer_branch_do_not_count_as_displaced() -> anyhow::
 async fn a_missing_saved_parent_keeps_the_original() -> anyhow::Result<()> {
     // The previous test recovers from this fork when every saved block is present.
     let fork = Fork::new(3, 120).await?;
-    let removed = sqlx::query("DELETE FROM history_blocks WHERE height = $1")
-        .bind(i64::from(COMMON + 2))
-        .execute(fork.fixture.pool.connection().await?.conn())
-        .await?;
-    assert_eq!(removed.rows_affected(), 1);
-    fork.assert_refused().await
-}
-
-#[tokio::test]
-async fn a_gap_found_on_startup_also_leaves_a_durable_stop() -> anyhow::Result<()> {
-    let fork = Fork::new(3, 0).await?;
-    sqlx::query("DELETE FROM history_blocks WHERE height = 4")
-        .execute(fork.fixture.pool.connection().await?.conn())
-        .await?;
-    assert!(fork.fixture.initializer(false).indexer_wallets().await.is_err());
-    assert!(fork.fixture.stopped().await?);
+    let parent = format!("DELETE FROM history_blocks WHERE height = {}", COMMON + 2);
+    assert_eq!(fork.fixture.execute(&parent).await?, 1);
     fork.assert_refused().await
 }

@@ -1,4 +1,5 @@
-use via_indexer_dal::via_indexer_dal::{History, HISTORY_OWNER};
+use via_btc_client::client::ROLLBACK_SEARCH_LIMIT;
+use via_indexer_dal::via_indexer_dal::{History, Publication, HISTORY_OWNER};
 
 use super::*;
 use crate::withdrawal_restart::payment;
@@ -34,13 +35,6 @@ impl Fixture {
         Ok((fixture, source, first))
     }
 
-    pub(super) async fn assert_dispute(&self, reason: &str) -> anyhow::Result<()> {
-        let error = self.recover().await.unwrap_err();
-        assert!(format!("{error:#}").contains(reason), "{error:#}");
-        assert!(self.stopped().await?);
-        Ok(())
-    }
-
     async fn staged_fork() -> anyhow::Result<(Self, String, String)> {
         let old = fixture_wallets();
         let mut chain = Chain::default();
@@ -57,51 +51,12 @@ impl Fixture {
 
     /// A one-batch fork takes two polls to plan and scan before publication.
     async fn stage_replay(&self) -> anyhow::Result<()> {
-        self.initializer(false).indexer_wallets().await?;
+        self.open(false).await?;
         self.poll().await?;
         self.poll().await?;
         assert!(self.stopped().await?);
         Ok(())
     }
-
-    pub(super) async fn poll(&self) -> anyhow::Result<()> {
-        reader(&self.pool, &self.server.url("poll"))
-            .loop_iteration(self.pool.connection().await?)
-            .await
-    }
-
-    pub(super) async fn recover(&self) -> anyhow::Result<()> {
-        self.initializer(false).indexer_wallets().await?;
-        let mut reader = reader(&self.pool, &self.server.url("recovery"));
-        for _ in 0..10 {
-            reader.loop_iteration(self.pool.connection().await?).await?;
-            if !self.stopped().await? {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("History did not complete recovery")
-    }
-
-    pub(super) async fn stopped(&self) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar("SELECT stopped FROM indexer_metadata")
-            .fetch_one(self.pool.connection().await?.conn())
-            .await?)
-    }
-}
-
-#[tokio::test]
-async fn a_missing_replayed_deposit_cannot_replace_the_original() -> anyhow::Result<()> {
-    let (fixture, original, _) = Fixture::staged_fork().await?;
-    sqlx::query("DELETE FROM via_history_rebuild.deposits")
-        .execute(fixture.pool.connection().await?.conn())
-        .await?;
-    fixture.assert_dispute("incomplete").await?;
-    assert_eq!(fixture.deposits().await?, [original]);
-    let archived: i64 = sqlx::query_scalar("SELECT count(*) FROM archived_deposits")
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
-    assert_eq!(archived, 0);
-    Ok(())
 }
 
 #[tokio::test]
@@ -123,10 +78,7 @@ async fn publication_is_atomic_across_a_rejected_commit_and_two_restarts() -> an
     fixture.recover().await?;
     let after: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(observer.conn()).await?;
     assert_eq!(after, (1, 0, 1));
-    let archived: String = sqlx::query_scalar("SELECT encode(tx_id, 'hex') FROM archived_deposits")
-        .fetch_one(observer.conn())
-        .await?;
-    assert_eq!(archived, old);
+    assert_eq!(fixture.deposit_ids("archived_deposits").await?, [old]);
     assert_eq!(fixture.deposits().await?, [new]);
     Ok(())
 }
@@ -138,12 +90,12 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
     let mut writer = fixture.pool.connection().await?;
     let mut transaction = HISTORY_OWNER.begin(&mut writer).await?;
     let mut dal = transaction.via_indexer_dal();
-    let module = L1Indexer::module_name();
-    let Some(History::Repair(repair)) = dal.history(module).await? else {
+    let Some(History::Repair(repair)) = dal.history(MODULE).await? else {
         panic!("missing pending repair")
     };
     let next = dal.replay_position(&repair).await?;
-    dal.publish_replay(&repair, next).await?;
+    let published = dal.publish_replay(&repair, next, ROLLBACK_SEARCH_LIMIT).await?;
+    assert!(matches!(published, Publication::Staged));
     assert_eq!(fixture.deposits().await?, [old]);
     let mut other = fixture.pool.connection().await?;
     // Adapt the sender's blocker check to hold publication until the next writer queues for its checkpoint.
@@ -167,7 +119,7 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
     }
     transaction.commit().await?;
     let mut follower = tokio::time::timeout(Duration::from_secs(5), lock).await??;
-    assert_eq!(follower.via_indexer_dal().read_checkpoint(module).await?, Some(next));
+    assert_eq!(follower.via_indexer_dal().read_checkpoint(MODULE).await?, Some(next));
     follower.commit().await?;
     assert_eq!(fixture.deposits().await?, [new]);
     Ok(())
@@ -231,7 +183,7 @@ async fn an_inactive_proposal_proves_displacement_before_a_switch_back() -> anyh
     fixture.server = switch_after_header(source, original[&4], move |chain| {
         chain.canonical.clone_from(&original);
     })?;
-    fixture.assert_dispute("original branch returned").await?;
+    fixture.assert_recovery_error("original branch returned").await?;
     fixture.assert_stopped_at(2).await
 }
 
@@ -242,6 +194,7 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
     {
         let (fixture, source, _) = Fixture::two_deposits().await?;
         let original = fixture.deposits().await?;
+        let previous = source.lock().unwrap().canonical.clone();
         let fork = {
             let mut chain = source.lock().unwrap();
             if replace_parent {
@@ -249,7 +202,11 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
             }
             chain.block(3, 1, vec![])
         };
-        fixture.initializer(false).indexer_wallets().await?;
+        fixture.open(false).await?;
+        let replacement = std::mem::replace(&mut source.lock().unwrap().canonical, previous);
+        let returned = fixture.poll().await.unwrap_err();
+        assert!(format!("{returned:#}").contains("Saved Bitcoin branch returned"), "{returned:#}");
+        source.lock().unwrap().canonical = replacement;
         // The next read must check either the new parent or the retained anchor.
         let server = switch_after_header(source, fork, |chain| {
             chain.block(2, 2, vec![]);
@@ -317,10 +274,7 @@ async fn a_second_fork_replans_from_the_visible_branch_before_publishing() -> an
     }
     fixture.recover().await?;
     assert_eq!(fixture.deposits().await?, [first.compute_txid().to_string()]);
-    let archived: i64 = sqlx::query_scalar("SELECT count(*) FROM archived_deposits")
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
-    assert_eq!(archived, 2);
+    assert_eq!(fixture.deposit_ids("archived_deposits").await?.len(), 2);
     Ok(())
 }
 
@@ -330,7 +284,7 @@ async fn a_second_fork_above_the_restored_checkpoint_does_not_change_the_agreed_
     let (fixture, source, first) = Fixture::two_deposits().await?;
     let saved = source.lock().unwrap().checkpoint(2);
     fixture.rewind_position(saved).await?;
-    fixture.initializer(false).indexer_wallets().await?;
+    fixture.open(false).await?;
     fixture.poll().await?;
     assert!(fixture.stopped().await?);
     source.lock().unwrap().block(3, 1, vec![]);
@@ -377,25 +331,9 @@ async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::R
         assert_eq!(&order[position.tx_index() as usize], new_id);
     }
     let fresh = Fixture { pool: ConnectionPool::<Indexer>::test_pool().await, ..fixture };
-    fresh.initializer(false).indexer_wallets().await?;
+    fresh.open(false).await?;
     fresh.scan(&[2]).await?;
     assert_eq!(replayed, rows(&fresh).await?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn moving_a_payment_to_another_height_cannot_hide_behind_the_same_total() -> anyhow::Result<()>
-{
-    let fixture = Fixture::new(|chain, wallets| {
-        chain.block(2, 0, vec![deposit(&wallets.bridge, 10)]);
-        chain.block(3, 0, vec![]);
-    })
-    .await?;
-    fixture.scan(&[3]).await?;
-    sqlx::query("UPDATE deposits SET block_number = 3")
-        .execute(fixture.pool.connection().await?.conn())
-        .await?;
-    fixture.assert_dispute("deposits").await?;
     Ok(())
 }
 
@@ -417,7 +355,7 @@ async fn two_deposit_messages_for_one_transaction_count_as_one_stored_payment() 
         "SELECT deposits, receiver FROM history_blocks JOIN deposits ON height = block_number WHERE height = 2"
     ).fetch_one(fixture.pool.connection().await?.conn()).await?;
     assert_eq!(row, (1, format!("0x{}", "08".repeat(20))));
-    fixture.initializer(false).indexer_wallets().await?;
+    fixture.open(false).await?;
     assert!(!fixture.stopped().await?);
     Ok(())
 }
@@ -466,11 +404,8 @@ async fn verified_restore_replaces_only_after_checking_the_saved_payments() -> a
     fixture.recover().await?;
     assert_eq!(fixture.checkpoint().await?, 3);
     assert_eq!(fixture.deposits().await?, original);
-    let archived: i64 = sqlx::query_scalar("SELECT count(*) FROM archived_deposits")
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
     // The verified prefix is shared by the old and new histories.
-    assert_eq!(archived, 1);
+    assert_eq!(fixture.deposit_ids("archived_deposits").await?.len(), 1);
     Ok(())
 }
 
@@ -530,9 +465,9 @@ async fn an_earlier_wallet_disagreement_preserves_both_copies_and_blocks_reset(
         .bind(old.to_string())
         .execute(storage.conn())
         .await?;
-    fixture.assert_dispute("wallets").await?;
+    fixture.assert_recovery_error("wallets").await?;
     for reset in [false, true] {
-        assert!(fixture.initializer(reset).indexer_wallets().await.is_err());
+        assert!(fixture.open(reset).await.is_err());
         assert!(fixture.stopped().await?);
         assert_eq!(fixture.wallets_after(1).await?.bridge, taproot(4));
         let kept: bool = sqlx::query_scalar(
@@ -547,62 +482,26 @@ async fn an_earlier_wallet_disagreement_preserves_both_copies_and_blocks_reset(
 }
 
 #[tokio::test]
-async fn resuming_an_independent_rebuild_checks_the_configured_bootstrap() -> anyhow::Result<()> {
-    let (fixture, _) = Fixture::with_deposit().await?;
-    sqlx::query("DELETE FROM history_blocks")
-        .execute(fixture.pool.connection().await?.conn())
+async fn a_missing_or_moved_earlier_deposit_keeps_both_histories_for_inspection(
+) -> anyhow::Result<()> {
+    // Moving the payment keeps the stored total, so only its height gives the change away.
+    for (damage, visible) in [
+        ("DELETE FROM deposits WHERE block_number >= 2", 0),
+        ("UPDATE deposits SET block_number = 3", 1),
+    ] {
+        let earlier = deposit(&fixture_wallets().bridge, 10);
+        let id = earlier.compute_txid().to_string();
+        let fixture = Fixture::new(|chain, _| {
+            chain.block(2, 0, vec![earlier]);
+            chain.block(3, 0, vec![]);
+        })
         .await?;
-    fixture.initializer(false).indexer_wallets().await?;
-    let mut different = Chain::default();
-    let genesis = different.bootstrap_at(2, &fixture_wallets());
-    let alternate = server(different)?;
-    let other = ViaIndexerStorageInitializer::new(
-        fixture.pool.clone(),
-        bitcoin_chain::regtest_client(&alternate.url("new-bootstrap")),
-        genesis,
-        L1Indexer::module_name(),
-        false,
-    );
-    let error = other.indexer_wallets().await.unwrap_err();
-    assert!(format!("{error:#}").contains("bootstrap height changed"), "{error:#}");
-    assert!(fixture.stopped().await?);
-    fixture.recover().await
-}
-
-#[tokio::test]
-async fn a_missing_earlier_deposit_keeps_both_histories_for_inspection() -> anyhow::Result<()> {
-    let (fixture, id) = Fixture::with_deposit().await?;
-    fixture.pool.connection().await?.via_transactions_dal().delete_transactions(2).await?;
-    fixture.assert_dispute("deposits").await?;
-    assert!(fixture.deposits().await?.is_empty());
-    let copy: String =
-        sqlx::query_scalar("SELECT encode(tx_id, 'hex') FROM via_history_rebuild.deposits")
-            .fetch_one(fixture.pool.connection().await?.conn())
-            .await?;
-    assert_eq!(copy, id);
-    assert!(fixture.initializer(false).indexer_wallets().await.is_err());
+        fixture.scan(&[3]).await?;
+        assert_eq!(fixture.execute(damage).await?, 1, "{damage}");
+        fixture.assert_recovery_error("deposits").await?;
+        assert_eq!(fixture.deposits().await?.len(), visible, "{damage}");
+        assert_eq!(fixture.deposit_ids("via_history_rebuild.deposits").await?, [id]);
+        assert!(fixture.open(false).await.is_err());
+    }
     Ok(())
-}
-
-#[tokio::test]
-async fn wallet_read_failure_keeps_a_proved_stop_across_restart() -> anyhow::Result<()> {
-    let (fixture, source, _) = Fixture::two_deposits().await?;
-    let original = source.lock().unwrap().canonical.clone();
-    let mut storage = fixture.pool.connection().await?;
-    let bridge = fixture_wallets().bridge.to_string();
-    fixture.initializer(false).indexer_wallets().await?;
-    assert!(!fixture.stopped().await?);
-    sqlx::query("UPDATE via_wallets SET address = 'invalid' WHERE address = $1")
-        .bind(&bridge)
-        .execute(storage.conn())
-        .await?;
-    source.lock().unwrap().block(3, 21, vec![]);
-    fixture.initializer(false).indexer_wallets().await.unwrap_err();
-    assert!(fixture.stopped().await?);
-    source.lock().unwrap().canonical = original;
-    sqlx::query("UPDATE via_wallets SET address = $1 WHERE address = 'invalid'")
-        .bind(bridge)
-        .execute(storage.conn())
-        .await?;
-    fixture.assert_dispute("original branch returned").await
 }

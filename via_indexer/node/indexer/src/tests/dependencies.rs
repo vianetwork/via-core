@@ -1,30 +1,6 @@
 use bitcoin::hashes::Hash;
-use zksync_types::btc_block::ScanCheckpoint;
 
 use super::*;
-
-impl Fixture {
-    pub(super) async fn position(&self) -> anyhow::Result<ScanCheckpoint> {
-        Ok(self
-            .pool
-            .connection()
-            .await?
-            .via_indexer_dal()
-            .read_checkpoint(L1Indexer::module_name())
-            .await?
-            .unwrap())
-    }
-
-    pub(super) async fn rewind_position(&self, saved: ScanCheckpoint) -> anyhow::Result<()> {
-        self.pool
-            .connection()
-            .await?
-            .via_indexer_dal()
-            .advance_checkpoint(L1Indexer::module_name(), saved, &Default::default())
-            .await?;
-        Ok(())
-    }
-}
 
 #[tokio::test]
 async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
@@ -55,7 +31,7 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
     }
     assert_eq!(fixture.position().await?.through().hash, canonical[&12]);
     fixture.scan(&[12]).await?;
-    assert_eq!(fixture.initializer(false).indexer_wallets().await?, old);
+    assert_eq!(fixture.open(false).await?, old);
     assert!(!fixture.stopped().await?);
     Ok(())
 }
@@ -86,43 +62,28 @@ async fn replacing_only_a_late_proposal_rechecks_the_earlier_approval() -> anyho
 }
 
 #[tokio::test]
-async fn one_replaced_block_can_require_more_than_one_batch_of_replay() -> anyhow::Result<()> {
-    let (fixture, source) = Fixture::late_proposal(104).await?;
-    fixture.scan(&[102, 104]).await?;
-    let original = fixture.position().await?;
-    assert!(original.required.is_none());
-    let required = {
-        let mut chain = source.lock().unwrap();
-        let proposal = chain.block_by_hash(original.block.hash).txdata[1].clone();
-        chain.block(104, 3, vec![proposal])
-    };
-    assert_eq!(fixture.deposits().await?.len(), 1);
-    fixture.recover().await?;
-    assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, required));
-    let range: (i64, i64) = sqlx::query_as("SELECT min(height), max(height) FROM archived_blocks")
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
-    assert_eq!(range, (2, 104));
-    assert!(fixture.deposits().await?.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> anyhow::Result<()> {
     for displaced in [100, 101] {
         let (fixture, source) = Fixture::late_proposal(104).await?;
         fixture.scan(&[102, 104]).await?;
         let old = fixture.position().await?;
+        assert!(old.required.is_none());
         let original = fixture.deposits().await?;
+        assert_eq!(original.len(), 1);
         let proposal = {
             let mut chain = source.lock().unwrap();
             let proposal = chain.block_by_hash(old.block.hash).txdata[1].clone();
             chain.block(104, 1, vec![proposal.clone()]);
             proposal
         };
-        fixture.initializer(false).indexer_wallets().await?;
+        fixture.open(false).await?;
         fixture.poll().await?;
-        // Only 104 changed, but replaying the approval at 2 requires starting at 1.
+        // Only 104 changed, but the approval at 2 depends on it.
+        // The replay therefore starts at 2 and needs more than one batch.
+        let planned: i64 = sqlx::query_scalar("SELECT replay_from FROM history_repairs")
+            .fetch_one(fixture.pool.connection().await?.conn())
+            .await?;
+        assert_eq!(planned, 2);
         // The second fork can replace many more blocks while leaving that starting point intact.
         let replacement = {
             let mut chain = source.lock().unwrap();
@@ -134,9 +95,14 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
         if displaced == 100 {
             fixture.recover().await?;
             assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, replacement));
+            let range: (i64, i64) =
+                sqlx::query_as("SELECT min(height), max(height) FROM archived_blocks")
+                    .fetch_one(fixture.pool.connection().await?.conn())
+                    .await?;
+            assert_eq!(range, (2, 104));
             assert!(fixture.deposits().await?.is_empty());
         } else {
-            fixture.assert_dispute("exceeds the history repair limit").await?;
+            fixture.assert_recovery_error("exceeds the history repair limit").await?;
             assert_eq!(fixture.deposits().await?, original);
             assert_eq!(fixture.saved_block().await?, old.block);
         }
@@ -156,7 +122,7 @@ async fn a_later_header_only_blocks_publication_if_it_was_processed() -> anyhow:
         )
         .execute(store.conn())
         .await?;
-        fixture.initializer(false).indexer_wallets().await?;
+        fixture.open(false).await?;
         sqlx::query("INSERT INTO history_blocks SELECT * FROM headers")
             .execute(store.conn())
             .await?;
@@ -165,7 +131,7 @@ async fn a_later_header_only_blocks_publication_if_it_was_processed() -> anyhow:
             sqlx::query("UPDATE history_blocks SET deposits = 0, withdrawals = 0, wallets = 0 WHERE height = 3")
                 .execute(store.conn())
                 .await?;
-            fixture.assert_dispute("history beyond the replay target").await?;
+            fixture.assert_recovery_error("history beyond the replay target").await?;
         } else {
             fixture.recover().await?;
             assert_eq!(fixture.position().await?, saved);
@@ -180,11 +146,8 @@ async fn restoring_a_checkpoint_also_compares_its_later_wallet_evidence() -> any
     let saved = fixture.position().await?;
     fixture.scan(&[5]).await?;
     fixture.rewind_position(saved).await?;
-    fixture.initializer(false).indexer_wallets().await?;
+    fixture.open(false).await?;
     assert!(fixture.stopped().await?);
-    sqlx::query("UPDATE history_blocks SET parent_hash = hash WHERE height = 4")
-        .execute(fixture.pool.connection().await?.conn())
-        .await?;
-    fixture.assert_dispute("stored Bitcoin ancestry").await?;
-    Ok(())
+    fixture.execute("UPDATE history_blocks SET parent_hash = hash WHERE height = 4").await?;
+    fixture.assert_recovery_error("stored Bitcoin ancestry").await
 }

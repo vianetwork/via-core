@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT CASE\n                -- A later restore can add work beyond the planned replay.\n                -- A proposal header alone does not mean the reader processed that block.\n                WHEN EXISTS (SELECT 1 FROM history_effects WHERE height > $5)\n                  OR (SELECT max(height) FROM history_blocks WHERE deposits IS NOT NULL) > $5\n                    THEN 'history beyond the replay target'\n                WHEN NOT EXISTS (\n                    SELECT 1 FROM via_history_rebuild.history_blocks\n                    WHERE height = $1 AND hash = $2 AND deposits IS NOT NULL\n                      AND (required_height, required_hash) IS NOT DISTINCT FROM ($3::bigint, $4::bytea)\n                ) THEN 'saved Bitcoin position'\n                WHEN EXISTS (\n                    SELECT 1\n                    FROM (SELECT * FROM deposits WHERE block_number <= $1) a\n                    FULL JOIN (SELECT * FROM via_history_rebuild.deposits WHERE block_number <= $1) b\n                        USING (tx_id)\n                    WHERE ROW(a.*) IS DISTINCT FROM ROW(b.*)\n                ) THEN 'deposits'\n                WHEN EXISTS (\n                    SELECT 1\n                    FROM (SELECT * FROM withdrawals WHERE block_number <= $1) a\n                    FULL JOIN (SELECT * FROM via_history_rebuild.withdrawals WHERE block_number <= $1) b\n                        USING (tx_id, vout)\n                    WHERE (a.tx_id, a.id, a.receiver, a.l2_tx_log_index, a.value, a.block_number, a.timestamp)\n                       IS DISTINCT FROM\n                          (b.tx_id, b.id, b.receiver, b.l2_tx_log_index, b.value, b.block_number, b.timestamp)\n                ) THEN 'withdrawals'\n                WHEN EXISTS (\n                    SELECT 1\n                    FROM (\n                        SELECT *, row_number() OVER (PARTITION BY l1_block_number, role ORDER BY id) AS ord\n                        FROM via_wallets WHERE l1_block_number <= $1\n                    ) a FULL JOIN (\n                        SELECT *, row_number() OVER (PARTITION BY l1_block_number, role ORDER BY id) AS ord\n                        FROM via_history_rebuild.via_wallets WHERE l1_block_number <= $1\n                    ) b USING (role, address, tx_hash, l1_block_number, ord)\n                    WHERE a.id IS NULL OR b.id IS NULL\n                ) THEN 'wallets'\n                WHEN EXISTS (SELECT 1 FROM history_blocks) AND EXISTS (\n                    SELECT 1\n                    FROM (SELECT * FROM history_blocks WHERE height <= coalesce($3, $1)) a\n                    FULL JOIN (SELECT * FROM via_history_rebuild.history_blocks WHERE height <= coalesce($3, $1)) b\n                        USING (height)\n                    WHERE (a.hash, a.parent_hash) IS DISTINCT FROM (b.hash, b.parent_hash)\n                       OR (a.height <= $1 AND ROW(a.*) IS DISTINCT FROM ROW(b.*))\n                ) THEN 'stored Bitcoin ancestry'\n            END AS \"conflict?\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "conflict?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "546a3728d1621f97d89154db1fe77b37a106072ab5cae25a67158c06d72762aa"
+}

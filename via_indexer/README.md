@@ -88,9 +88,9 @@ independent rebuild. Startup and publication can read every history row. The rea
 be detected even when the number of payments stays the same. Restore both schemas from one consistent snapshot. The
 checks cannot prove the origin of a backup or detect an omission by the original reader.
 
-The rebuild must agree on every payment, wallet and block through 41, including evidence from later blocks that
-influenced a wallet decision. If it agrees, the reader archives the rows after 41 and publishes the replayed rows. If a
-deposit from 39 is missing, both copies stay available for comparison. The same applies if a second restore adds
+The rebuild must agree on every payment, wallet and block through 41, including later evidence for a wallet decision.
+Wallet changes for the same role and height must agree in order. If the copies agree, the reader archives the rows after
+41 and publishes the replayed rows. A missing deposit from 39 keeps both copies for comparison. So does a restore adding
 payments, wallets or processed blocks beyond the planned replay. A header saved for a later proposal can extend past
 that target without counting as a processed block. An operator must resolve any disagreement.
 

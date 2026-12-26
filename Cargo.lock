@@ -12168,7 +12168,6 @@ name = "via_indexer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitcoin",
  "serde_json",
  "sqlx",
@@ -12177,12 +12176,9 @@ dependencies = [
  "tracing",
  "via_btc_client",
  "via_indexer_dal",
- "via_indexer_storage_init",
  "via_test_utils",
- "via_verifier_types",
  "vise",
  "zksync_config",
- "zksync_shared_metrics",
  "zksync_types",
 ]
 
@@ -12215,28 +12211,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitcoin",
- "rand 0.8.5",
  "sqlx",
- "strum 0.26.3",
  "thiserror 1.0.69",
- "tokio",
- "zksync_basic_types",
  "zksync_db_connection",
- "zksync_types",
-]
-
-[[package]]
-name = "via_indexer_storage_init"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "tokio",
- "tracing",
- "via_btc_client",
- "via_indexer_dal",
- "zksync_config",
- "zksync_dal",
  "zksync_types",
 ]
 
@@ -14914,7 +14891,6 @@ dependencies = [
  "via_fee_model",
  "via_indexer",
  "via_indexer_dal",
- "via_indexer_storage_init",
  "via_main_node_reorg_detector",
  "via_musig2",
  "via_node_storage_init",

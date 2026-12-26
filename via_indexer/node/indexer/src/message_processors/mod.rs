@@ -26,14 +26,14 @@ pub(super) async fn store_payments(
         (scan.checkpoint.block.height - opening.block.height) as usize
     ];
     // Two messages can describe one deposit. Only an inserted payment belongs in the count.
-    let mut payments = storage.via_transactions_dal();
+    let mut dal = storage.via_indexer_dal();
     for message in &scan.messages {
         match message {
             FullInscriptionMessage::L1ToL2Message(msg) => {
                 let time = scan.block_time(msg.common.block_height)?;
                 if let Some(deposit) = create_l1_tx_from_message(time, msg)? {
                     let block = &mut counts[(deposit.block_number - first) as usize];
-                    block.deposits += i32::from(payments.insert_deposit(deposit).await?);
+                    block.deposits += i32::from(dal.insert_deposit(deposit).await?);
                 } else {
                     tracing::warn!(txid = %msg.common.tx_id, "Invalid deposit");
                 }
@@ -43,7 +43,7 @@ pub(super) async fn store_payments(
                 let timestamp = i64::try_from(scan.block_time(height)?)?;
                 let block = &mut counts[(height - first) as usize];
                 for output in &msg.input.withdrawals {
-                    let inserted = payments
+                    let inserted = dal
                         .insert_withdraw(Withdrawal {
                             id: output.l2_meta.l2_id.clone(),
                             tx_id: msg.common.tx_id.as_byte_array().to_vec(),
@@ -61,11 +61,7 @@ pub(super) async fn store_payments(
             _ => {}
         }
     }
-    storage
-        .via_indexer_dal()
-        .record_path(opening, scan.checkpoint, &scan.verified, &counts)
-        .await?;
-    Ok(())
+    dal.record_path(opening, scan.checkpoint, &scan.verified, &counts).await
 }
 
 fn create_l1_tx_from_message(

@@ -468,11 +468,11 @@ original reader. Keep both copies on disagreement. Compare each block's counts a
 before publication. A checksum can detect a changed payment at the same height. It cannot establish the provenance of a
 backup that replaced the payment and its checksum together.
 
-**Why one database?** A [transaction-local setting](https://www.postgresql.org/docs/16/sql-set.html) lets the scan write
+**Why one database?** A [transaction-local setting](https://www.postgresql.org/docs/19/sql-set.html) lets the scan write
 to a separate schema with the same SQL. PostgreSQL
-[resolves prepared statements again when the search path changes](https://www.postgresql.org/docs/16/sql-prepare.html).
+[resolves prepared statements again when the search path changes](https://www.postgresql.org/docs/19/sql-prepare.html).
 [Publishing](../../via_indexer/lib/via_indexer_dal/src/via_indexer_dal/publication.rs) archives the affected old rows
-with [data-modifying statements](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-MODIFYING). The
+with [data-modifying statements](https://www.postgresql.org/docs/19/queries-with.html#QUERIES-WITH-MODIFYING). The
 agreeing prefix stays in place. Readers can use their existing tables throughout the switch. The
 [commit and connection tests](../../via_indexer/node/indexer/src/tests/recovery.rs) exercise rollback and reuse of the
 same statement on both copies.

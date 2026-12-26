@@ -2,10 +2,19 @@ use anyhow::{ensure, Context};
 use zksync_db_connection::instrument::InstrumentExt;
 use zksync_types::btc_block::ScanCheckpoint;
 
-use super::{Repair, ViaIndexerDal};
+use super::{ancestry::hash_bytes, Repair, ViaIndexerDal};
+
+/// The caller commits either outcome and rolls back on an error.
+#[derive(Debug)]
+#[must_use]
+pub enum Publication {
+    Disputed(String),
+    /// Check the active Bitcoin branch once more before the commit.
+    Staged,
+}
 
 impl ViaIndexerDal<'_, '_> {
-    pub async fn shares_replay_block(&mut self, height: u32) -> anyhow::Result<bool> {
+    async fn shares_replay_block(&mut self, height: u32) -> anyhow::Result<bool> {
         Ok(sqlx::query!(
             "SELECT height FROM history_blocks
              JOIN via_history_rebuild.history_blocks USING (height, hash, parent_hash)
@@ -20,8 +29,7 @@ impl ViaIndexerDal<'_, '_> {
 
     /// Compare Bitcoin-derived fields only. Wallet row IDs and database insert times differ on replay.
     /// The timestamp in deposits is Bitcoin block time and is part of the payment.
-    pub async fn restore_conflict(&mut self, repair: &Repair) -> anyhow::Result<Option<String>> {
-        use super::ancestry::hash_bytes;
+    async fn restore_conflict(&mut self, repair: &Repair) -> anyhow::Result<Option<String>> {
         let saved = repair.original;
         Ok(sqlx::query_scalar!(
             r#"
@@ -54,9 +62,13 @@ impl ViaIndexerDal<'_, '_> {
                 ) THEN 'withdrawals'
                 WHEN EXISTS (
                     SELECT 1
-                    FROM (SELECT * FROM via_wallets WHERE l1_block_number <= $1) a
-                    FULL JOIN (SELECT * FROM via_history_rebuild.via_wallets WHERE l1_block_number <= $1) b
-                        USING (role, address, tx_hash, l1_block_number)
+                    FROM (
+                        SELECT *, row_number() OVER (PARTITION BY l1_block_number, role ORDER BY id) AS ord
+                        FROM via_wallets WHERE l1_block_number <= $1
+                    ) a FULL JOIN (
+                        SELECT *, row_number() OVER (PARTITION BY l1_block_number, role ORDER BY id) AS ord
+                        FROM via_history_rebuild.via_wallets WHERE l1_block_number <= $1
+                    ) b USING (role, address, tx_hash, l1_block_number, ord)
                     WHERE a.id IS NULL OR b.id IS NULL
                 ) THEN 'wallets'
                 WHEN EXISTS (SELECT 1 FROM history_blocks) AND EXISTS (
@@ -83,22 +95,42 @@ impl ViaIndexerDal<'_, '_> {
         &mut self,
         repair: &Repair,
         next: ScanCheckpoint,
-    ) -> anyhow::Result<()> {
+        search_limit: u32,
+    ) -> anyhow::Result<Publication> {
         ensure!(self.storage.in_transaction(), "Publishing history requires a transaction");
         ensure!(next.block.height == repair.target, "Incomplete history replay");
+        let (first, conflict) = if repair.rebuild {
+            let saved = repair.original.block.height;
+            let conflict = self.restore_conflict(repair).await?.map(|reason| {
+                format!(
+                    "History rebuild conflict ({reason}). Saved block {saved}, replay target {}",
+                    repair.target
+                )
+            });
+            (i64::from(saved) + 1, conflict)
+        } else {
+            let first = repair.replay_from.context("Missing fork replay start")?;
+            // A wallet decision can move the replay start below the search limit.
+            // A second fork above that start must still share the block at the limit.
+            let boundary = repair.original.through().height.saturating_sub(search_limit);
+            let crossed = first <= boundary && !self.shares_replay_block(boundary).await?;
+            let conflict = crossed.then(|| {
+                "Bitcoin fork exceeds the history repair limit or lacks a shared block there"
+                    .to_owned()
+            });
+            (i64::from(first), conflict)
+        };
+        if let Some(reason) = conflict {
+            self.dispute(repair.id, &reason).await?;
+            return Ok(Publication::Disputed(reason));
+        }
         self.check_original(repair).await?;
         ensure!(self.replay_position(repair).await? == next, "History changed before publication");
         self.check_replay(repair, next).await?;
-        let first = if repair.rebuild {
-            i64::from(repair.original.block.height) + 1
-        } else {
-            i64::from(repair.replay_from.context("Missing fork replay start")?)
-        };
-        let id = repair.id;
         let (height, hash, required, required_hash) = next.into_storage();
         // Recheck both identities while acquiring the right to publish this exact copy.
         sqlx::query!(
-            "UPDATE indexer_metadata m SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,
+            "WITH resumed AS (UPDATE indexer_metadata m SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,
                     required_l1_block = $4, required_l1_hash = $5, updated_at = now(), stopped = FALSE, repair_token = NULL
              FROM history_repairs p, via_history_rebuild.indexer_metadata c
              WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped
@@ -111,8 +143,10 @@ impl ViaIndexerDal<'_, '_> {
                    (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)
                AND (c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash)
                 IS NOT DISTINCT FROM ($2, $3, $4, $5)
-             RETURNING m.module",
-            id, height, hash, required, required_hash, repair.replay_from.map(i64::from), repair.rebuild
+             RETURNING p.id)
+             UPDATE history_repairs p SET published_at = now() FROM resumed
+             WHERE p.id = resumed.id AND p.published_at IS NULL AND p.conflict IS NULL RETURNING p.id",
+            repair.id, height, hash, required, required_hash, repair.replay_from.map(i64::from), repair.rebuild
         )
         .instrument("publish_history_position")
         .fetch_one(self.storage)
@@ -130,7 +164,7 @@ impl ViaIndexerDal<'_, '_> {
                   wallets AS (INSERT INTO archived_wallets SELECT $2, v.* FROM removed_wallets v)
              INSERT INTO archived_blocks SELECT $2, b.* FROM removed_blocks b",
             first,
-            id
+            repair.id
         )
         .instrument("archive_history_suffix")
         .execute(self.storage)
@@ -152,16 +186,12 @@ impl ViaIndexerDal<'_, '_> {
         .instrument("publish_history_suffix")
         .execute(self.storage)
         .await?;
-        sqlx::query!(
-            "UPDATE history_repairs SET published_at = now() WHERE id = $1 AND published_at IS NULL RETURNING id",
-            id
-        ).instrument("finish_history_repair").fetch_one(self.storage).await?;
         self.clear_replay().await?;
         ensure!(
             self.rebuild_target(Some(next)).await?.is_none(),
             "Published history is incomplete"
         );
-        Ok(())
+        Ok(Publication::Staged)
     }
 
     pub(super) async fn clear_replay(&mut self) -> anyhow::Result<()> {

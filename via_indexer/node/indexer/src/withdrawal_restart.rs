@@ -9,11 +9,10 @@ use bitcoin::{
 };
 use serde_json::{json, Value};
 use via_btc_client::{
-    indexer::BitcoinInscriptionIndexer,
+    bootstrap::ViaBootstrap,
     types::{BitcoinError, IndexerError},
 };
 use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
-use via_indexer_storage_init::ViaIndexerStorageInitializer;
 use via_test_utils::{
     bitcoin_chain::{fixture_wallets, push, regtest_client, transaction, Chain},
     bitcoin_rpc::BitcoinRpcServer,
@@ -22,7 +21,7 @@ use via_test_utils::{
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 use zksync_types::via_wallet::SystemWallets;
 
-use crate::L1Indexer;
+use crate::{L1Indexer, MODULE};
 
 pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
     let parent = transaction(vec![TxOut {
@@ -57,17 +56,9 @@ async fn restart(
     url: &str,
 ) -> anyhow::Result<()> {
     let client = regtest_client(url);
-    let wallets = ViaIndexerStorageInitializer::new(
-        pool.clone(),
-        client.clone(),
-        genesis.clone(),
-        L1Indexer::module_name(),
-        false,
-    )
-    .indexer_wallets()
-    .await?;
-    let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
-    L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, pool.clone())
+    let bootstrap = ViaBootstrap::new(client.clone(), genesis.clone());
+    L1Indexer::new(ViaBtcWatchConfig::for_tests(), bootstrap, client, pool.clone())
+        .await?
         .loop_iteration(pool.connection().await?)
         .await
 }
@@ -79,7 +70,7 @@ async fn assert_history(
     height: u32,
     expected: &[OutputRow],
 ) -> anyhow::Result<()> {
-    let saved = storage.via_indexer_dal().read_checkpoint(L1Indexer::module_name()).await?;
+    let saved = storage.via_indexer_dal().read_checkpoint(MODULE).await?;
     assert_eq!(saved.map(|position| position.block.height), Some(height));
     let rows: Vec<OutputRow> = sqlx::query_as(
         "SELECT block_number, tx_id, vout, id, l2_tx_log_index, receiver, value, timestamp
@@ -288,7 +279,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     // Restoring only the scan position cannot prove which branch supplied the ten outputs.
     observer
         .via_indexer_dal()
-        .advance_checkpoint(L1Indexer::module_name(), start, &Default::default())
+        .advance_checkpoint(MODULE, start, &Default::default())
         .await?;
     restart(&pool, &genesis, &rpc.url("healthy")).await?;
     let stopped: bool = sqlx::query_scalar("SELECT stopped FROM indexer_metadata")

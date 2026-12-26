@@ -1,12 +1,13 @@
 mod message_processors;
 mod metrics;
 mod recovery;
+mod startup;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod withdrawal_restart;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use metrics::METRICS;
@@ -14,7 +15,8 @@ use tokio::sync::watch;
 // re-export via_btc_client types
 pub use via_btc_client::types::BitcoinNetwork;
 use via_btc_client::{
-    client::{ActiveCheckpoint, CheckpointStatus},
+    bootstrap::ViaBootstrap,
+    client::{ActiveCheckpoint, BitcoinClient, CheckpointStatus},
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
 use via_indexer_dal::{
@@ -28,6 +30,8 @@ use zksync_types::btc_block::{ReplacedBlock, ScanCheckpoint};
 #[error("Bitcoin history paused for replay")]
 struct ReplayPending;
 
+const MODULE: &str = "l1_indexer";
+
 /// Total L1 blocks to process at a time.
 pub const L1_BLOCKS_CHUNK: u32 = 100;
 
@@ -39,7 +43,18 @@ pub struct L1Indexer {
 }
 
 impl L1Indexer {
-    pub fn new(
+    pub async fn new(
+        config: ViaBtcWatchConfig,
+        bootstrap: ViaBootstrap,
+        client: Arc<BitcoinClient>,
+        pool: ConnectionPool<Indexer>,
+    ) -> anyhow::Result<Self> {
+        let wallets = startup::indexer_wallets(&pool, &bootstrap, config.restart_indexing).await?;
+        let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
+        Ok(Self::from_scanner(config, scanner, pool))
+    }
+
+    fn from_scanner(
         config: ViaBtcWatchConfig,
         indexer: BitcoinInscriptionIndexer,
         pool: ConnectionPool<Indexer>,
@@ -61,7 +76,7 @@ impl L1Indexer {
                 _ = timer.tick() => {}
             }
 
-            let storage = self.pool.connection_tagged(Self::module_name()).await?;
+            let storage = self.pool.connection_tagged(MODULE).await?;
             if let Err(err) = self.loop_iteration(storage).await {
                 if err.is::<ReplayPending>() {
                     tracing::warn!("{err:#}");
@@ -81,10 +96,9 @@ impl L1Indexer {
     // Returning the connection flushes a failed transaction's rollback and releases the history lock.
     async fn loop_iteration(&mut self, mut storage: Connection<'_, Indexer>) -> anyhow::Result<()> {
         let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
-        let module = Self::module_name();
         let history = transaction
             .via_indexer_dal()
-            .history(module)
+            .history(MODULE)
             .await?
             .context("Missing history checkpoint during scan")?;
         let saved = match history {
@@ -94,7 +108,7 @@ impl L1Indexer {
         let start = match self.indexer.client().check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
-                ViaIndexerDal::commit_displacement(transaction, module, block).await?;
+                ViaIndexerDal::commit_displacement(transaction, MODULE, block).await?;
                 return Err(block.replaced().context(ReplayPending));
             }
         };
@@ -110,7 +124,7 @@ impl L1Indexer {
             Ok(next) => next.block.height,
             Err(error) => {
                 let Some(ReplacedBlock(block)) = error.downcast_ref() else { return Err(error) };
-                ViaIndexerDal::commit_displacement(transaction, module, *block).await?;
+                ViaIndexerDal::commit_displacement(transaction, MODULE, *block).await?;
                 return Err(error.context(ReplayPending));
             }
         };
@@ -133,15 +147,11 @@ impl L1Indexer {
         let mut effects = transaction.start_transaction().await?;
         effects
             .via_indexer_dal()
-            .advance_checkpoint(Self::module_name(), scan.checkpoint, &scan.wallets)
+            .advance_checkpoint(MODULE, scan.checkpoint, &scan.wallets)
             .await?;
         message_processors::store_payments(&mut effects, saved, &scan).await?;
         self.indexer.client().confirm_progress(Some(saved), scan.checkpoint, 0).await?;
         effects.commit().await?;
         Ok(scan.checkpoint)
-    }
-
-    pub fn module_name() -> &'static str {
-        "l1_indexer"
     }
 }

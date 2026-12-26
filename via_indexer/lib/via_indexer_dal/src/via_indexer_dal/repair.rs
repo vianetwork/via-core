@@ -142,40 +142,54 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    pub async fn reserve_replay(&mut self, id: i64, replay_from: u32) -> anyhow::Result<()> {
+    /// Create a checkpoint already bound to this repair and its first replayed height.
+    pub async fn seed_replay(
+        &mut self,
+        repair: &Repair,
+        opening: ScanCheckpoint,
+    ) -> anyhow::Result<()> {
+        ensure!(self.storage.in_transaction(), "Replay requires a history transaction");
+        let first = if repair.rebuild {
+            ensure!(
+                opening.block.height <= repair.original.block.height,
+                "Bootstrap is ahead of the restored Bitcoin position"
+            );
+            opening.block.height
+        } else {
+            // A second fork can replace the seed itself. Restart from the untouched visible history.
+            if repair.replay_from.is_some() {
+                self.clear_replay().await?;
+            }
+            opening.block.height.checked_add(1).context("Replay height overflow")?
+        };
+        let (height, hash, required, required_hash) = opening.into_storage();
         sqlx::query!(
-            "UPDATE history_repairs SET replay_from = $2
-             WHERE id = $1 AND published_at IS NULL AND conflict IS NULL AND (replay_from IS NULL OR NOT rebuild)
-               AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.indexer_metadata)
-               AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.history_blocks)
-               AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.via_wallets)
-               AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.deposits)
-               AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.withdrawals)
-             RETURNING id",
-            id, i64::from(replay_from)
+            "WITH plan AS (
+                UPDATE history_repairs SET replay_from = $2
+                WHERE id = $1 AND published_at IS NULL AND conflict IS NULL AND repair_token IS NOT NULL
+                  AND rebuild = $7 AND (replay_from IS NULL OR NOT rebuild)
+                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.indexer_metadata)
+                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.history_blocks)
+                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.via_wallets)
+                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.deposits)
+                  AND NOT EXISTS (SELECT 1 FROM via_history_rebuild.withdrawals)
+                RETURNING module, repair_token, replay_from
+             )
+             INSERT INTO via_history_rebuild.indexer_metadata
+                (module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash,
+                 updated_at, repair_token, replay_from)
+             SELECT module, $3, $4, $5, $6, now(), repair_token, replay_from FROM plan
+             RETURNING module",
+            repair.id, i64::from(first), height, hash, required, required_hash, repair.rebuild
         )
         .instrument("reserve_history_replay")
         .fetch_one(self.storage)
         .await
-        .context("History replay tables are already in use. Preserve both copies.")?;
-        Ok(())
-    }
-
-    /// Only the opening wallets and the retained dependency path are needed to replay a suffix.
-    pub async fn seed_fork(
-        &mut self,
-        module: &str,
-        repair: &Repair,
-        anchor: ScanCheckpoint,
-    ) -> anyhow::Result<()> {
-        let height = anchor.block.height;
-        if repair.replay_from.is_some() {
-            // A second fork can replace the seed itself. Start from the untouched visible history.
-            ensure!(!repair.rebuild, "Cannot discard a restore comparison");
-            self.clear_replay().await?;
+        .context("History replay tables are already in use or the repair changed. Preserve both copies.")?;
+        if repair.rebuild {
+            return Ok(());
         }
-        self.reserve_replay(repair.id, height.checked_add(1).context("Replay height overflow")?)
-            .await?;
+        // Only the opening wallets and the retained dependency path are needed to replay a suffix.
         sqlx::query!(
             "WITH wallets AS (
                 INSERT INTO via_history_rebuild.via_wallets (role, address, tx_hash, l1_block_number)
@@ -184,14 +198,12 @@ impl ViaIndexerDal<'_, '_> {
              )
              INSERT INTO via_history_rebuild.history_blocks (height, hash, parent_hash)
              SELECT height, hash, parent_hash FROM history_blocks WHERE height > $1 AND height <= $2",
-            i64::from(height), i64::from(anchor.through().height)
+            height, i64::from(opening.through().height)
         )
         .instrument("seed_history_replay")
         .execute(self.storage)
         .await?;
-        self.use_rebuild().await?;
-        self.init_checkpoint(module, anchor).await?;
-        self.bind_replay(repair.id).await
+        Ok(())
     }
 
     /// Keep the verified part of a rebuild if Bitcoin changes before publication.
@@ -200,7 +212,7 @@ impl ViaIndexerDal<'_, '_> {
         module: &str,
         anchor: ScanCheckpoint,
     ) -> anyhow::Result<()> {
-        ensure!(self.storage.in_transaction(), "Rewinding a rebuild requires a transaction");
+        self.use_rebuild().await?;
         sqlx::query!(
             "WITH d AS (DELETE FROM via_history_rebuild.deposits WHERE block_number > $1),
                   w AS (DELETE FROM via_history_rebuild.withdrawals WHERE block_number > $1),
@@ -216,38 +228,38 @@ impl ViaIndexerDal<'_, '_> {
         .instrument("rewind_history_rebuild")
         .execute(self.storage)
         .await?;
-        self.use_rebuild().await?;
         self.advance_checkpoint(module, anchor, &Default::default()).await?;
-        Ok(())
-    }
-
-    pub async fn bind_replay(&mut self, id: i64) -> anyhow::Result<()> {
-        sqlx::query!(
-            "UPDATE via_history_rebuild.indexer_metadata c
-             SET repair_token = p.repair_token, replay_from = p.replay_from
-             FROM public.history_repairs p
-             WHERE p.id = $1 AND c.module = p.module AND p.published_at IS NULL
-               AND p.repair_token IS NOT NULL AND p.replay_from IS NOT NULL
-               AND c.repair_token IS NULL AND c.replay_from IS NULL RETURNING c.module",
-            id
-        )
-        .instrument("bind_history_replay")
-        .fetch_one(self.storage)
-        .await?;
         Ok(())
     }
 
     pub async fn replay_position(&mut self, repair: &Repair) -> anyhow::Result<ScanCheckpoint> {
         let first = repair.replay_from.context("Missing history replay start")?;
         let r = sqlx::query!(
-            "SELECT c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash
-             FROM via_history_rebuild.indexer_metadata c
-             JOIN history_repairs p USING (module, repair_token, replay_from)
-             JOIN indexer_metadata m USING (module, repair_token)
-             WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped AND NOT c.stopped
-               AND p.replay_from = $2 AND p.replay_from BETWEEN 1 AND p.target
-               AND c.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target",
-            repair.id, i64::from(first)
+            r#"WITH retained AS (
+                   SELECT DISTINCT ON (role) role, address, tx_hash, l1_block_number FROM via_wallets
+                   WHERE NOT $3 AND l1_block_number < $2 ORDER BY role, l1_block_number DESC, id DESC
+               ), seed AS (
+                   SELECT * FROM via_history_rebuild.via_wallets WHERE l1_block_number < $2
+               )
+               SELECT c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash,
+                   EXISTS(SELECT 1 FROM retained a FULL JOIN seed b USING (role, address, tx_hash, l1_block_number)
+                          WHERE a.role IS NULL OR b.role IS NULL)
+                   OR EXISTS(SELECT 1 FROM via_history_rebuild.deposits WHERE block_number < $2)
+                   OR EXISTS(SELECT 1 FROM via_history_rebuild.withdrawals WHERE block_number < $2)
+                   OR EXISTS(SELECT 1 FROM via_history_rebuild.history_blocks WHERE height < $2)
+                   OR (NOT $3 AND EXISTS (
+                       SELECT 1 FROM via_history_rebuild.history_blocks h
+                       WHERE height = $2 AND NOT EXISTS (
+                           SELECT 1 FROM history_blocks WHERE height = $2 - 1 AND hash = h.parent_hash
+                       )
+                   )) AS "mismatch!"
+               FROM via_history_rebuild.indexer_metadata c
+               JOIN history_repairs p USING (module, repair_token, replay_from)
+               JOIN indexer_metadata m USING (module, repair_token)
+               WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped AND NOT c.stopped
+                 AND p.rebuild = $3 AND p.replay_from = $2 AND p.replay_from BETWEEN 1 AND p.target
+                 AND c.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target"#,
+            repair.id, i64::from(first), repair.rebuild
         )
         .instrument("history_replay_position")
         .fetch_optional(self.storage)
@@ -263,39 +275,11 @@ impl ViaIndexerDal<'_, '_> {
             ensure!(!repair.rebuild, "A rebuild must include the bootstrap block");
             self.check_position(saved).await?;
         }
-        self.check_opening(first, repair.rebuild).await?;
-        Ok(saved)
-    }
-
-    async fn check_opening(&mut self, first: u32, rebuild: bool) -> anyhow::Result<()> {
-        let mismatch = sqlx::query_scalar!(
-            r#"WITH retained AS (
-                   SELECT DISTINCT ON (role) role, address, tx_hash, l1_block_number FROM via_wallets
-                   WHERE NOT $2 AND l1_block_number < $1 ORDER BY role, l1_block_number DESC, id DESC
-               ), seed AS (
-                   SELECT * FROM via_history_rebuild.via_wallets WHERE l1_block_number < $1
-               )
-               SELECT EXISTS(SELECT 1 FROM retained a FULL JOIN seed b USING (role, address, tx_hash, l1_block_number)
-                             WHERE a.role IS NULL OR b.role IS NULL)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.deposits WHERE block_number < $1)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.withdrawals WHERE block_number < $1)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.history_blocks WHERE height < $1)
-                   OR (NOT $2 AND EXISTS (
-                       SELECT 1 FROM via_history_rebuild.history_blocks h
-                       WHERE height = $1 AND NOT EXISTS (
-                           SELECT 1 FROM history_blocks WHERE height = $1 - 1 AND hash = h.parent_hash
-                       )
-                   )) AS "mismatch!""#,
-            i64::from(first), rebuild
-        )
-        .instrument("check_replay_opening")
-        .fetch_one(self.storage)
-        .await?;
         ensure!(
-            !mismatch,
+            !r.mismatch,
             "History replay opening does not match the retained branch. Preserve both copies."
         );
-        Ok(())
+        Ok(saved)
     }
 
     pub async fn check_bootstrap(&mut self, txid: &str) -> anyhow::Result<()> {
