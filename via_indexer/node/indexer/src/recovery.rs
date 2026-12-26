@@ -100,7 +100,8 @@ impl L1Indexer {
             }
         };
         let anchor = dal.replay_anchor(fork).await?;
-        let active = self.client
+        let active = self
+            .client
             .check_checkpoint(anchor)
             .await
             .context("Checking the retained Bitcoin history")?;

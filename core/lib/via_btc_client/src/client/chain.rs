@@ -324,7 +324,10 @@ impl BitcoinClient {
     fn cache_path(&self, path: Arc<SavedPath>) {
         if let Ok(mut cached) = self.links.try_lock() {
             // A concurrent shorter scan of the same endpoint cannot improve the verified prefix.
-            if cached.as_ref().is_some_and(|p| p.end == path.end && p.parents.len() >= path.parents.len()) {
+            if cached
+                .as_ref()
+                .is_some_and(|p| p.end == path.end && p.parents.len() >= path.parents.len())
+            {
                 return;
             }
             *cached = Some(path);

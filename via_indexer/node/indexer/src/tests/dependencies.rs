@@ -125,8 +125,11 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
         };
         // Restart with the approval replayed but the payments still in the original history.
         fixture.poll().await?;
-        let progress: i64 = sqlx::query_scalar("SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata")
-            .fetch_one(fixture.pool.connection().await?.conn()).await?;
+        let progress: i64 = sqlx::query_scalar(
+            "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata",
+        )
+        .fetch_one(fixture.pool.connection().await?.conn())
+        .await?;
         assert_eq!(progress, 2);
         assert_eq!(fixture.deposits().await?, original);
         if displaced == 100 {

@@ -47,7 +47,10 @@ impl ViaIndexerDal<'_, '_> {
         .await?
         .context("Bitcoin history stopped after a replaced block without matching recovery evidence. Preserve history and reconcile.")?;
         if let Some(reason) = row.conflict {
-            anyhow::bail!("History repair {} paused. {reason}. Preserve history and reconcile.", row.id);
+            anyhow::bail!(
+                "History repair {} paused. {reason}. Preserve history and reconcile.",
+                row.id
+            );
         }
         Ok(Some(History::Repair(Repair {
             id: row.id,
