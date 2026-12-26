@@ -1,3 +1,5 @@
+use std::{future::pending, time::Duration};
+
 use anyhow::{ensure, Context};
 use via_btc_client::{bootstrap::ViaBootstrap, client::CheckpointStatus};
 use via_indexer_dal::{
@@ -24,95 +26,77 @@ pub(super) async fn initialize(
 ) -> anyhow::Result<()> {
     let mut storage = pool.connection().await?;
     let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
-    let mut dal = transaction.via_indexer_dal();
     if restart_indexing {
-        bootstrap_history(bootstrap, &mut dal, Seed::Reset).await?;
-    } else if let Some(history) = dal.history(MODULE).await? {
-        let repair = match history {
-            History::Repair(repair) => repair,
-            History::Ready(saved) => {
-                match open_saved(bootstrap, transaction, saved).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(error) => {
-                        drop(storage);
-                        return Err(ViaIndexerDal::retry_displacement(
-                            pool,
-                            error,
-                            std::time::Duration::from_secs(5),
-                            std::future::pending::<()>(),
-                        )
-                        .await);
-                    }
-                }
-                transaction = HISTORY_OWNER.begin(&mut storage).await?;
-                dal = transaction.via_indexer_dal();
-                let Some(History::Repair(repair)) = dal.history(MODULE).await? else {
-                    anyhow::bail!("History changed before starting repair");
-                };
-                repair
-            }
-        };
-        resume(bootstrap, &mut dal, repair).await?;
-    } else {
-        dal.rebuild_target(None).await?;
-        bootstrap_history(bootstrap, &mut dal, Seed::Fresh).await?;
+        return bootstrap_history(bootstrap, transaction, Seed::Reset).await;
     }
-    transaction.commit().await?;
-    Ok(())
-}
+    let mut dal = transaction.via_indexer_dal();
+    let saved = match dal.history(MODULE).await? {
+        Some(History::Ready(saved)) => saved,
+        Some(History::Repair(repair)) => return resume(bootstrap, transaction, repair).await,
+        None => {
+            dal.rebuild_target(None).await?;
+            return bootstrap_history(bootstrap, transaction, Seed::Fresh).await;
+        }
+    };
 
-/// Return true if ready to scan, or commit the stop before opening a repair.
-async fn open_saved(
-    bootstrap: &ViaBootstrap,
-    mut transaction: Connection<'_, Indexer>,
-    saved: ScanCheckpoint,
-) -> anyhow::Result<bool> {
-    let status = bootstrap.client.check_history_checkpoint(saved).await;
     // A confirmed replacement must survive even if the wallets cannot be read.
+    let status = bootstrap.client.check_history_checkpoint(saved).await;
     if let Ok(CheckpointStatus::Replaced(block)) = status {
         tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-        ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block).await.inspect_err(
-            |err| tracing::error!("Retrying Bitcoin history stop before startup exits: {err:#}"),
-        )?;
-        return Ok(false);
+        let stop = ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block);
+        if let Err(err) = stop.await {
+            tracing::error!("Retrying Bitcoin history stop before startup exits: {err:#}");
+            drop(storage);
+            let period = Duration::from_secs(5);
+            let retry = ViaIndexerDal::retry_displacement(pool, err, period, pending::<()>());
+            return Err(retry.await);
+        }
+    } else {
+        // A mixed restore needs a stop even if Bitcoin could not check the saved tip.
+        let audit = async {
+            let target = dal.rebuild_target(Some(saved)).await?;
+            if target.is_none() {
+                status?;
+                // The bootstrap can move after the saved tip was checked.
+                check_bootstrap(bootstrap, &mut dal, None).await?;
+            }
+            anyhow::Ok(target)
+        };
+        match audit.await {
+            Ok(None) => {
+                dal.wallets_at(saved.block.height).await?;
+                return Ok(transaction.commit().await?);
+            }
+            Ok(target) => {
+                dal.pause_history(MODULE, target).await?;
+                transaction.commit().await?;
+            }
+            Err(error) => {
+                let Some(reason) = error.downcast_ref::<IncompleteHistory>() else {
+                    return Err(error);
+                };
+                dispute_gap(transaction, reason.0)
+                    .await
+                    .with_context(|| format!("Bitcoin history stop unconfirmed after {error:#}"))?;
+                return Err(error);
+            }
+        }
     }
 
+    // Committing the stop released the lock. Reacquire it before reading the plan.
+    let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
+    let Some(History::Repair(repair)) = transaction.via_indexer_dal().history(MODULE).await? else {
+        anyhow::bail!("History changed before starting repair");
+    };
+    resume(bootstrap, transaction, repair).await
+}
+
+async fn dispute_gap(mut transaction: Connection<'_, Indexer>, reason: &str) -> anyhow::Result<()> {
     let mut dal = transaction.via_indexer_dal();
-    let audit = async {
-        let target = dal.rebuild_target(Some(saved)).await?;
-        if target.is_none() {
-            status?;
-            // The bootstrap can move after the saved tip was checked.
-            check_bootstrap(bootstrap, &mut dal, None).await?;
-        }
-        anyhow::Ok(target)
-    };
-    let ready = match audit.await {
-        Ok(None) => {
-            dal.wallets_at(saved.block.height).await?;
-            true
-        }
-        Ok(target) => {
-            dal.pause_history(MODULE, target).await?;
-            false
-        }
-        Err(error) => {
-            let Some(reason) = error.downcast_ref::<IncompleteHistory>() else { return Err(error) };
-            let stop = async {
-                let mut dal = transaction.via_indexer_dal();
-                let id = dal.pause_history(MODULE, None).await?;
-                dal.dispute(id, reason.0).await?;
-                transaction.commit().await?;
-                anyhow::Ok(())
-            };
-            stop.await
-                .with_context(|| format!("Bitcoin history stop unconfirmed after {error:#}"))?;
-            return Err(error);
-        }
-    };
+    let id = dal.pause_history(MODULE, None).await?;
+    dal.dispute(id, reason).await?;
     transaction.commit().await?;
-    Ok(ready)
+    Ok(())
 }
 
 async fn check_bootstrap(
@@ -137,24 +121,25 @@ async fn check_bootstrap(
 
 async fn resume(
     bootstrap: &ViaBootstrap,
-    dal: &mut ViaIndexerDal<'_, '_>,
+    mut transaction: Connection<'_, Indexer>,
     repair: Repair,
 ) -> anyhow::Result<()> {
+    let mut dal = transaction.via_indexer_dal();
     if !repair.rebuild {
         dal.check_original(&repair).await?;
-        check_bootstrap(bootstrap, dal, None).await?;
+        check_bootstrap(bootstrap, &mut dal, None).await?;
     }
-    let saved = match staged_checkpoint(dal, &repair).await? {
+    let saved = match staged_checkpoint(&mut dal, &repair).await? {
         Some(saved) => {
             dal.check_replay(&repair, saved).await?;
             dal.use_rebuild().await?;
             if repair.rebuild {
-                check_bootstrap(bootstrap, dal, repair.replay_from).await?;
+                check_bootstrap(bootstrap, &mut dal, repair.replay_from).await?;
             }
             saved
         }
         None if repair.rebuild => {
-            return bootstrap_history(bootstrap, dal, Seed::Rebuild(&repair)).await
+            return bootstrap_history(bootstrap, transaction, Seed::Rebuild(&repair)).await
         }
         None => {
             let status = bootstrap.client.check_history_checkpoint(repair.original).await?;
@@ -167,14 +152,16 @@ async fn resume(
         }
     };
     dal.wallets_at(saved.block.height).await?;
+    transaction.commit().await?;
     Ok(())
 }
 
 async fn bootstrap_history(
     bootstrap: &ViaBootstrap,
-    dal: &mut ViaIndexerDal<'_, '_>,
+    mut transaction: Connection<'_, Indexer>,
     seed: Seed<'_>,
 ) -> anyhow::Result<()> {
+    let mut dal = transaction.via_indexer_dal();
     let (state, checkpoint) = bootstrap.process_bootstrap_messages().await?;
     let start = state.starting_block_number;
     let CheckpointStatus::Active(active) =
@@ -207,6 +194,7 @@ async fn bootstrap_history(
     )
     .await?;
     bootstrap.client.confirm_checkpoint(checkpoint).await?;
+    transaction.commit().await?;
     tracing::info!("Indexer replays the blocks after bootstrap block {start}");
     Ok(())
 }

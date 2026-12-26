@@ -39,17 +39,12 @@ impl L1Indexer {
             let end = start.end_height(0, L1_BLOCKS_CHUNK).min(repair.target);
             ensure!(end > saved.block.height, "Waiting for Bitcoin to reach the saved position");
             dal.use_rebuild().await?;
-            let next = match self.scan_into(&mut transaction, saved, start, end).await {
+            let height = match self.commit_scan(transaction, saved, start, end).await {
                 // The original stop is durable, so retry a changed copy on the next poll.
                 Err(err) if err.is::<ReplacedBlock>() => return Err(err.context(ReplayPending)),
                 result => result?,
             };
-            transaction.commit().await?;
-            tracing::info!(
-                repair = repair.id,
-                height = next.block.height,
-                "Replayed payment history"
-            );
+            tracing::info!(repair = repair.id, height, "Replayed payment history");
             return Ok(());
         }
 
@@ -81,18 +76,19 @@ impl L1Indexer {
             _ => repair.original.through(),
         };
         let stored = dal.stored_path(last, ROLLBACK_SEARCH_LIMIT).await?;
-        // Avoid hashing the entire history while Bitcoin is unavailable or the old branch is back.
         let walk = match self.client.fork_point(last, &stored).await {
+            // Skip the full audit while Bitcoin is unavailable or the old branch is back.
+            Err(ForkError::Source(error)) => {
+                return Err(error.context("Checking active Bitcoin ancestry"))
+            }
             Ok(fork) if fork == last => anyhow::bail!(
                 "Saved Bitcoin branch returned after replacement. Preserve history and reconcile."
             ),
             Ok(fork) => Ok(fork),
-            Err(ForkError::Source(error)) => {
-                return Err(error.context("Checking active Bitcoin ancestry"))
-            }
             Err(ForkError::BeyondLimit) => Err("Bitcoin fork exceeds the history repair limit"),
             Err(ForkError::MissingHistory) => Err("Incomplete stored Bitcoin ancestry"),
         };
+        // A damaged history must fail the audit before the fork can become a permanent dispute.
         dal.check_original(repair).await?;
         if let Some(staged) = staged {
             dal.check_replay(repair, staged).await?;

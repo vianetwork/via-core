@@ -54,7 +54,8 @@ impl L1Indexer {
     }
 
     pub async fn run(self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
-        let mut timer = tokio::time::interval(self.poll_interval);
+        let period = self.poll_interval;
+        let mut timer = tokio::time::interval(period);
 
         while !*stop_receiver.borrow_and_update() {
             tokio::select! {
@@ -64,16 +65,13 @@ impl L1Indexer {
             }
 
             let storage = self.pool.connection_tagged(MODULE).await?;
-            if let Err(err) = self.loop_iteration(storage).await {
-                if err.is::<ReplayPending>() {
-                    tracing::warn!("{err:#}");
-                    continue;
-                }
-                if err.is::<ReplacedBlock>() {
-                    return Err(ViaIndexerDal::retry_displacement(
-                        &self.pool, err, self.poll_interval, stop_receiver.changed(),
-                    ).await);
-                }
+            let Err(err) = self.loop_iteration(storage).await else { continue };
+            if err.is::<ReplayPending>() {
+                tracing::warn!("{err:#}");
+            } else if err.is::<ReplacedBlock>() {
+                let stop = stop_receiver.changed();
+                return Err(ViaIndexerDal::retry_displacement(&self.pool, err, period, stop).await);
+            } else {
                 tracing::error!("Failed to process new blocks: {err:#}");
                 // A slow failed audit or RPC must not trigger a burst of overdue retries.
                 timer.reset();
@@ -87,12 +85,8 @@ impl L1Indexer {
     // Returning the connection flushes a failed transaction's rollback and releases the history lock.
     async fn loop_iteration(&self, mut storage: Connection<'_, Indexer>) -> anyhow::Result<()> {
         let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
-        let history = transaction
-            .via_indexer_dal()
-            .history(MODULE)
-            .await?
-            .context("Missing history checkpoint during scan")?;
-        let saved = match history {
+        let history = transaction.via_indexer_dal().history(MODULE).await?;
+        let saved = match history.context("Missing history checkpoint during scan")? {
             History::Repair(repair) => return self.repair(transaction, repair).await,
             History::Ready(saved) => saved,
         };
@@ -103,14 +97,15 @@ impl L1Indexer {
             CheckpointStatus::Active(start) => {
                 let end = start.end_height(0, L1_BLOCKS_CHUNK);
                 if end <= height {
-                    transaction.commit().await?;
-                    return Ok(());
+                    return Ok(transaction.commit().await?);
                 }
-                self.scan_into(&mut transaction, saved, start, end).await
+                // Roll back visible effects without releasing the lock needed to commit a stop.
+                let effects = transaction.start_transaction().await?;
+                self.commit_scan(effects, saved, start, end).await
             }
         };
         let last = match scan {
-            Ok(next) => next.block.height,
+            Ok(height) => height,
             Err(error) => {
                 let Some(ReplacedBlock(block)) = error.downcast_ref() else { return Err(error) };
                 ViaIndexerDal::commit_displacement(transaction, MODULE, saved, *block).await?;
@@ -129,22 +124,21 @@ impl L1Indexer {
         check
     }
 
-    async fn scan_into(
+    async fn commit_scan(
         &self,
-        transaction: &mut Connection<'_, Indexer>,
+        mut transaction: Connection<'_, Indexer>,
         saved: ScanCheckpoint,
         start: ActiveCheckpoint,
         end: u32,
-    ) -> anyhow::Result<ScanCheckpoint> {
+    ) -> anyhow::Result<u32> {
         let wallets = transaction.via_indexer_dal().wallets_at(saved.block.height).await?;
         let scan = BitcoinInscriptionIndexer::new(self.client.clone(), wallets.into())
             .with_withdrawal_mode(WithdrawalScanMode::Required)
             .scan(start, end, UpgradeScanMode::Ignore)
             .await?;
-        let mut effects = transaction.start_transaction().await?;
-        let next = message_processors::store_scan(&mut effects, saved, scan).await?;
+        let next = message_processors::store_scan(&mut transaction, saved, scan).await?;
         self.client.confirm_progress(Some(saved), next, 0).await?;
-        effects.commit().await?;
-        Ok(next)
+        transaction.commit().await?;
+        Ok(next.block.height)
     }
 }
