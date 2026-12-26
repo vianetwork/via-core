@@ -315,16 +315,18 @@ impl BitcoinClient {
         if end.height - first > 2 {
             self.header(branch, HeaderSource::Block(end)).await?;
         }
-        if let Some(path) = &branch.path {
-            if path.parents.capacity() <= CACHED_HASHES {
-                self.cache_path(path.clone());
-            }
+        if let Some(path) = branch.path.as_ref().filter(|p| p.parents.len() <= CACHED_HASHES) {
+            self.cache_path(path.clone());
         }
         Ok(())
     }
 
     fn cache_path(&self, path: Arc<SavedPath>) {
         if let Ok(mut cached) = self.links.try_lock() {
+            // A concurrent shorter scan of the same endpoint cannot improve the verified prefix.
+            if cached.as_ref().is_some_and(|p| p.end == path.end && p.parents.len() >= path.parents.len()) {
+                return;
+            }
             *cached = Some(path);
         }
     }
@@ -646,12 +648,31 @@ impl BitcoinClient {
             self.cache_path(Arc::new(SavedPath { end: last, parents }));
         } else if capture == Capture::History && end.height > block.height {
             // After a restart the opening walk proves these links before the scan selects history.
-            if let Some(path) = branch.path.take().filter(|p| {
-                (CACHED_HASHES + 1..=HISTORY_CACHED_HASHES).contains(&p.parents.capacity())
-            }) {
+            if let Some(path) = branch.path.take().filter(|p| p.parents.len() > CACHED_HASHES) {
                 self.cache_path(path);
             }
         }
         Ok(ScanCheckpoint { block, required: Some(last).filter(|p| p.height > block.height) })
     }
+}
+
+#[test]
+fn detector_checks_links_below_the_retained_prefix() -> anyhow::Result<()> {
+    use bitcoin::hashes::Hash;
+
+    let hash = |height| BlockHash::from_byte_array([height; 32]);
+    let path = SavedPath { end: BitcoinBlock { height: 4, hash: hash(4) }, parents: vec![hash(3)] };
+    let active = ActiveCheckpoint {
+        block: BitcoinBlock { height: 1, hash: hash(1) },
+        tip: 4,
+        branch: Branch {
+            path: Some(Arc::new(path)),
+            uncached: vec![hash(2), hash(1)],
+            ..Branch::default()
+        },
+        hints: vec![],
+    };
+    active.check_saved_headers((1..=4).map(|h| (i64::from(h), hash(h).to_string())).collect())?;
+    assert!(active.check_saved_headers(vec![(2, hash(3).to_string())]).is_err());
+    Ok(())
 }
