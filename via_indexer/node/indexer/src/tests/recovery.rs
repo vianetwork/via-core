@@ -123,12 +123,29 @@ async fn publication_excludes_other_writers_and_keeps_the_old_view_until_commit(
     dal.publish_replay(&repair, next).await?;
     assert_eq!(fixture.deposits().await?, [old]);
     let mut other = fixture.pool.connection().await?;
+    // Adapt the sender's blocker check to hold publication until the next writer queues for its checkpoint.
+    // https://github.com/vianetwork/via-core/blob/d7612c678a8a06c7cb5357a4839d627e3a7e3999/via_verifier/node/via_btc_sender/src/tests/vote_inscription_test.rs#L152-L171
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(other.conn()).await?;
     let lock = HISTORY_OWNER.begin(&mut other);
     tokio::pin!(lock);
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut lock).await.is_err());
-    transaction.rollback().await?;
-    tokio::time::timeout(Duration::from_secs(3), lock).await??.rollback().await?;
-    fixture.recover().await?;
+    let blocked = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(transaction.conn())
+            .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        _ = &mut lock => anyhow::bail!("History writer did not wait for publication"),
+        result = tokio::time::timeout(Duration::from_secs(5), blocked) => result??,
+    }
+    transaction.commit().await?;
+    let mut follower = tokio::time::timeout(Duration::from_secs(5), lock).await??;
+    assert_eq!(follower.via_indexer_dal().read_checkpoint(module).await?, Some(next));
+    follower.commit().await?;
     assert_eq!(fixture.deposits().await?, [new]);
     Ok(())
 }
@@ -155,6 +172,80 @@ async fn cached_queries_return_to_visible_history_after_replay_rollback_and_comm
         let visible: String = sqlx::query_scalar(query).fetch_one(connection.conn()).await?;
         assert_eq!(visible, old);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::Result<()> {
+    for (replace_parent, reason) in
+        [(false, "History replay anchor changed"), (true, "Checking active Bitcoin ancestry")]
+    {
+        let (fixture, source, _) = Fixture::two_deposits().await?;
+        let original = fixture.deposits().await?;
+        let fork = {
+            let mut chain = source.lock().unwrap();
+            if replace_parent {
+                chain.block(2, 1, vec![]);
+            }
+            chain.block(3, 1, vec![])
+        };
+        fixture.initializer(false).indexer_wallets().await?;
+        // The next read must check either the new parent or the retained anchor.
+        let server = BitcoinRpcServer::new(None, false, move |_, request| {
+            let mut chain = source.lock().unwrap();
+            let reply = chain.answer(&request);
+            if request["method"] == "getblockheader" && request["params"][0] == fork.to_string() {
+                chain.block(2, 2, vec![]);
+                chain.block(3, 2, vec![]);
+            }
+            reply
+        })?;
+        let mut running = reader(&fixture.pool, &server.url("walk"));
+        let error = running.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(fixture.stopped().await?);
+        assert_eq!(fixture.deposits().await?, original);
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT replay_from IS NULL AND conflict IS NULL FROM history_repairs WHERE published_at IS NULL",
+        )
+        .fetch_one(fixture.pool.connection().await?.conn())
+        .await?;
+        assert!(waiting);
+        fixture.recover().await?;
+        assert!(fixture.deposits().await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::Result<()> {
+    let (fixture, source, first) = Fixture::two_deposits().await?;
+    let original = fixture.deposits().await?;
+    source.lock().unwrap().block(3, 1, vec![]);
+    fixture.initializer(false).indexer_wallets().await?;
+    fixture.poll().await?;
+    fixture.poll().await?;
+    let replacement = deposit(&fixture_wallets().bridge, 13);
+    let expected = [first.compute_txid().to_string(), replacement.compute_txid().to_string()];
+    let server = BitcoinRpcServer::new(None, false, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        if request["method"] == "getblockhash" && request["params"][0] == 3 {
+            chain.block(3, 2, vec![replacement.clone()]);
+        }
+        chain.answer(&request)
+    })?;
+    let mut running = reader(&fixture.pool, &server.url("publication"));
+    assert!(running.loop_iteration(fixture.pool.connection().await?).await.is_err());
+    assert!(fixture.stopped().await?);
+    assert_eq!(fixture.deposits().await?, original);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM archived_blocks), (SELECT count(*) FROM via_history_rebuild.history_blocks)",
+    )
+    .fetch_one(fixture.pool.connection().await?.conn())
+    .await?;
+    assert_eq!(counts, (0, 1));
+    fixture.recover().await?;
+    assert_eq!(fixture.deposits().await?, expected);
     Ok(())
 }
 

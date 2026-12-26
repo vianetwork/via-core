@@ -15,9 +15,13 @@ indexer saves payments, wallets and the scan position together. Block 44 uses th
 the same role in one block cancel each other, even when they name the same address.
 
 Use a Bitcoin node that serves historical transactions and full blocks. With Bitcoin Core, enable `txindex=1` and let
-the transaction index finish syncing. If a funding transaction is missing, the reader retries from its saved scan
-position. Unreadable withdrawal metadata on a bridge spend can also stall deposits. A parsed change to a new bridge with
-an empty verifier list stops the scan. Retrying identical bytes cannot repair malformed data.
+the transaction index finish syncing. On restart, the indexer looks up the configured bootstrap transaction by its
+Bitcoin ID. It checks the block, wallets, and normalized transaction ID against the saved history. Input scripts can
+make these two IDs differ. If Bitcoin cannot supply the transaction, restore access before restarting.
+
+If a funding transaction is missing, the reader retries from its saved scan position. Unreadable withdrawal metadata on
+a bridge spend can also stall deposits. A parsed change to a new bridge with an empty verifier list stops the scan.
+Retrying identical bytes cannot repair malformed data.
 
 ### Scan stalls with `Cannot verify bridge proposal`
 
@@ -45,17 +49,24 @@ catalog matches the backup. Apply all pending history migrations before taking t
 - **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
   rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
   for a second copy, indexes and transaction logs. Keep the same bootstrap configuration during a repair.
-- **Existing block ledger without checksums.** Preserve it for comparison. The migration leaves missing evidence empty.
-  A repair already in progress without a matching identifier needs manual reconciliation.
+- **Existing block ledger without checksums.** The migration leaves missing evidence empty. The reader keeps both copies
+  paused for manual reconciliation. A repair without a matching identifier also needs reconciliation.
 - **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
   hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
   repair records also requires investigation.
 
-The migration owner needs permission to create a schema. Before startup, verify that the history writer can use both
-schemas and their sequences and read both `history_effects` views. It needs to read and insert history and archive rows,
-update checkpoints and repairs, and delete replaced and temporary rows. The reader moves the old rows into the archive
-in the same transaction that publishes the new ones. It does not need `TRUNCATE`. Rehearse this with the intended
-service role. Ordinary API queries continue to read the original tables.
+The migration owner needs permission to create a schema. Rehearse startup and publication with the intended writer role.
+Check `USAGE` on both schemas and their sequences, and `SELECT` on both `history_effects` views.
+
+| Tables                                                       | Writer privileges                      |
+| ------------------------------------------------------------ | -------------------------------------- |
+| `history_blocks` and `indexer_metadata` in both schemas      | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+| `deposits`, `withdrawals`, and `via_wallets` in both schemas | `SELECT`, `INSERT`, `DELETE`           |
+| `public.history_repairs`                                     | `SELECT`, `INSERT`, `UPDATE`           |
+| The four public archive tables                               | `SELECT`, `INSERT`                     |
+
+Even the first block insert needs `UPDATE` because the same statement can fill in a previously verified block. The
+writer never needs `TRUNCATE`. Ordinary API queries continue to read the original tables.
 
 ### What changes during a repair
 

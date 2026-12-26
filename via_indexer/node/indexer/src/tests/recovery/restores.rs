@@ -29,6 +29,14 @@ async fn a_different_payment_at_the_same_height_cannot_replace_the_replay() -> a
     .await?;
     assert!(fixture.poll().await.is_err());
     fixture.assert_held(std::slice::from_ref(&original)).await?;
+    // Replanning after another fork must preserve the disputed copy too.
+    let mut next = Chain::default();
+    next.bootstrap(&fixture_wallets());
+    next.block(2, 2, vec![]);
+    let alternate = server(next)?;
+    let mut running = reader(&fixture.pool, &alternate.url("second-fork"));
+    assert!(running.loop_iteration(fixture.pool.connection().await?).await.is_err());
+    fixture.assert_held(std::slice::from_ref(&original)).await?;
     let staged: String =
         sqlx::query_scalar("SELECT encode(tx_id, 'hex') FROM via_history_rebuild.deposits")
             .fetch_one(store.conn())
@@ -157,6 +165,37 @@ async fn a_replay_without_its_source_is_not_an_empty_database() -> anyhow::Resul
                 .await?;
         assert_eq!(kept, original);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Result<()> {
+    let mut chain = Chain::default();
+    let wallets = fixture_wallets();
+    let mut genesis = chain.bootstrap(&wallets);
+    let normalized = genesis.bootstrap_txids[0].clone();
+    let mut bootstrap = chain.transactions.remove(&normalized).unwrap();
+    // A wrapped witness input includes the redeem script in the Bitcoin transaction ID.
+    bootstrap.input[1].script_sig = bitcoin::script::Builder::new()
+        .push_slice(bitcoin_chain::push(wallets.sequencer.script_pubkey().as_bytes()))
+        .into_script();
+    let id = bootstrap.compute_txid().to_string();
+    assert_ne!(id, normalized);
+    genesis.bootstrap_txids[0] = id.clone();
+    chain.transactions.insert(id, bootstrap.clone());
+    chain.block(1, 0, vec![bootstrap]);
+    chain.block(2, 0, vec![deposit(&wallets.bridge, 12)]);
+    let (mut fixture, source) = Fixture::switchable(chain, genesis).await?;
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, wallets);
+    fixture.scan(&[2]).await?;
+    assert_eq!(fixture.deposits().await?.len(), 1);
+    source.lock().unwrap().block(2, 1, vec![]);
+    fixture.recover().await?;
+    assert!(fixture.deposits().await?.is_empty());
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, wallets);
+    // The normalized ID alone cannot locate this transaction on Bitcoin.
+    fixture.genesis.bootstrap_txids[0] = normalized;
+    assert!(fixture.initializer(false).indexer_wallets().await.is_err());
     Ok(())
 }
 

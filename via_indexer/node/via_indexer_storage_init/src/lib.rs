@@ -72,7 +72,7 @@ impl ViaIndexerStorageInitializer {
                         };
                         if target.is_none() {
                             status?;
-                            dal.check_bootstrap(self.bootstrap_txid()?).await?;
+                            self.check_bootstrap(&mut dal, None).await?;
                             let wallets = dal.wallets_at(saved.block.height).await?;
                             transaction.commit().await?;
                             return Ok(wallets);
@@ -95,13 +95,26 @@ impl ViaIndexerStorageInitializer {
         Ok(wallets)
     }
 
-    fn bootstrap_txid(&self) -> anyhow::Result<&str> {
-        self.bootstrap
-            .config
-            .bootstrap_txids
-            .first()
-            .map(String::as_str)
-            .context("Missing configured bootstrap transaction")
+    async fn check_bootstrap(
+        &self,
+        dal: &mut ViaIndexerDal<'_, '_>,
+        replay_from: Option<u32>,
+    ) -> anyhow::Result<()> {
+        // Bitcoin looks up the configured txid, but wallet rows use the normalized ID without input scripts.
+        let (state, start) = self.bootstrap.process_bootstrap_messages().await?;
+        if let Some(first) = replay_from {
+            ensure!(
+                first == state.starting_block_number,
+                "History rebuild bootstrap height changed"
+            );
+        }
+        dal.check_position(start).await?;
+        dal.check_bootstrap(&state.bootstrap_tx_id.to_string()).await?;
+        ensure!(
+            dal.wallets_at(state.starting_block_number).await? == state.wallets,
+            "History bootstrap wallets changed"
+        );
+        Ok(())
     }
 
     async fn resume(
@@ -112,24 +125,14 @@ impl ViaIndexerStorageInitializer {
         let mut dal = transaction.via_indexer_dal();
         if !repair.rebuild {
             dal.check_original(&repair).await?;
-            dal.check_bootstrap(self.bootstrap_txid()?).await?;
+            self.check_bootstrap(&mut dal, None).await?;
         }
         if let Some(first) = repair.replay_from {
             let position = dal.replay_position(&repair).await?;
             dal.check_replay(&repair, position).await?;
             dal.use_rebuild().await?;
             if repair.rebuild {
-                let (state, start) = self.bootstrap.process_bootstrap_messages().await?;
-                ensure!(
-                    first == state.starting_block_number,
-                    "History rebuild bootstrap height changed"
-                );
-                dal.check_position(start).await?;
-                dal.check_bootstrap(&state.bootstrap_tx_id.to_string()).await?;
-                ensure!(
-                    dal.wallets_at(first).await? == state.wallets,
-                    "History rebuild bootstrap wallets changed"
-                );
+                self.check_bootstrap(&mut dal, Some(first)).await?;
             }
             return dal.wallets_at(position.block.height).await;
         }
