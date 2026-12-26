@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH blocks AS (\n                SELECT *,\n                       CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END AS required_height,\n                       CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END AS required_hash\n                FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])\n                    AS b(h, hash, parent, deposits, withdrawals)\n            )\n            INSERT INTO history_blocks AS old\n                (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash, effect_hash)\n            SELECT h, hash, parent, b.deposits, b.withdrawals,\n                   CASE WHEN h <= $6 THEN coalesce(e.wallets, 0)::int END,\n                   required_height, required_hash,\n                   CASE WHEN required_height IS NULL THEN e.effect_hash ELSE\n                       sha256(int8send(h) || int8send(required_height) || required_hash || coalesce(e.effect_hash, ''::bytea))\n                   END\n            FROM blocks b\n            LEFT JOIN history_effects e ON e.height = h AND e.height BETWEEN ($1)[1] AND $6\n            WHERE h > $6 OR (b.deposits = coalesce(e.deposits, 0)\n                         AND b.withdrawals = coalesce(e.withdrawals, 0)\n                         AND (h = $6 OR coalesce(e.wallets, 0) = 0))\n            ON CONFLICT (height) DO UPDATE SET\n                deposits = EXCLUDED.deposits, withdrawals = EXCLUDED.withdrawals, wallets = EXCLUDED.wallets,\n                required_height = EXCLUDED.required_height, required_hash = EXCLUDED.required_hash,\n                effect_hash = EXCLUDED.effect_hash\n            WHERE old.hash = EXCLUDED.hash AND old.parent_hash = EXCLUDED.parent_hash\n              AND old.deposits IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "ByteaArray",
+        "ByteaArray",
+        "Int4Array",
+        "Int4Array",
+        "Int8",
+        "Int8",
+        "Bytea",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84fd1e3698d611740ffaab4fc31e2a398283799bd5625f6af0122c118e016531"
+}

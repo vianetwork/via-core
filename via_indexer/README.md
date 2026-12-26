@@ -51,8 +51,9 @@ catalog matches the backup. Apply all pending history migrations before taking t
 - **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
   rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
   for a second copy, indexes and transaction logs. Keep the same bootstrap configuration during a repair.
-- **Existing block ledger without checksums.** The migration leaves missing evidence empty. The reader keeps both copies
-  paused for manual reconciliation. A repair without a matching identifier also needs reconciliation.
+- **Missing or older checksums.** Earlier builds omitted the link from an approval to a later proposal. A ledger with
+  such a dependency needs reconciliation if its checksum omits the link, even when no payment changed. Preserve both
+  copies. Never fill missing evidence from restored rows. A repair without a matching identifier also stays paused.
 - **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
   hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
   repair records also requires investigation. If only completed repairs and archives remain, restore the missing active

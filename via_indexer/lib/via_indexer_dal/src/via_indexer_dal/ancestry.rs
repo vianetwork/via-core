@@ -64,17 +64,25 @@ impl ViaIndexerDal<'_, '_> {
                 .map(|counts| (counts.deposits, counts.withdrawals))
                 .unzip();
             // Only the last processed block can add wallet rows or a new dependency.
+            // Bind even a decision with no payments to both heights and its later block hash.
             let result = sqlx::query!(
                 r#"
+            WITH blocks AS (
+                SELECT *,
+                       CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END AS required_height,
+                       CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END AS required_hash
+                FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])
+                    AS b(h, hash, parent, deposits, withdrawals)
+            )
             INSERT INTO history_blocks AS old
                 (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash, effect_hash)
             SELECT h, hash, parent, b.deposits, b.withdrawals,
                    CASE WHEN h <= $6 THEN coalesce(e.wallets, 0)::int END,
-                   CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END,
-                   CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END,
-                   e.effect_hash
-            FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])
-                AS b(h, hash, parent, deposits, withdrawals)
+                   required_height, required_hash,
+                   CASE WHEN required_height IS NULL THEN e.effect_hash ELSE
+                       sha256(int8send(h) || int8send(required_height) || required_hash || coalesce(e.effect_hash, ''::bytea))
+                   END
+            FROM blocks b
             LEFT JOIN history_effects e ON e.height = h AND e.height BETWEEN ($1)[1] AND $6
             WHERE h > $6 OR (b.deposits = coalesce(e.deposits, 0)
                          AND b.withdrawals = coalesce(e.withdrawals, 0)

@@ -464,9 +464,9 @@ An alternative is to compare records in place and save the last verified height.
 can resume a comparison because a change feed keeps the verified rows current. Via cannot tell from a saved height
 whether an operator later restored a single table. A checksum of earlier rows also cannot reveal an omission by the
 original reader. Keep both copies on disagreement. Compare each block's counts and
-[checksum of payments and wallet changes](../adr/0027-check-payment-history-before-resuming-a-repair.md) at startup and
-before publication. A checksum can detect a changed payment at the same height. It cannot establish the provenance of a
-backup that replaced the payment and its checksum together.
+[checksum of payments, wallets and dependencies](../adr/0027-check-payment-history-before-resuming-a-repair.md) at
+startup and before publication. A checksum can detect a changed payment at the same height. It cannot establish the
+provenance of a backup that replaced the payment and its checksum together.
 
 **Why one database?** A [transaction-local setting](https://www.postgresql.org/docs/19/sql-set.html) lets the scan write
 to a separate schema with the same SQL. PostgreSQL

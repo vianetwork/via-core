@@ -72,12 +72,15 @@ impl ViaIndexerDal<'_, '_> {
             WITH actual AS (
                 SELECT * FROM history_effects WHERE height >= $1
             ), expected AS (
-                SELECT height, deposits, withdrawals, wallets, effect_hash FROM history_blocks
-                WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL
+                SELECT height, deposits, withdrawals, wallets, required_height, required_hash, effect_hash
+                FROM history_blocks
+                WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL OR required_height IS NOT NULL
             ), coverage AS (
                 SELECT max(a.height) AS newest, coalesce(bool_or(
-                    (a.deposits, a.withdrawals, a.wallets, a.effect_hash)
-                        IS DISTINCT FROM (e.deposits, e.withdrawals, e.wallets, e.effect_hash)
+                    (coalesce(a.deposits, 0), coalesce(a.withdrawals, 0), coalesce(a.wallets, 0),
+                     CASE WHEN e.required_height IS NULL THEN a.effect_hash ELSE
+                         sha256(int8send(e.height) || int8send(e.required_height) || e.required_hash || coalesce(a.effect_hash, ''::bytea))
+                     END) IS DISTINCT FROM (e.deposits, e.withdrawals, e.wallets, e.effect_hash)
                 ), FALSE) AS mismatch
                 FROM actual a FULL JOIN expected e USING (height)
             ), path AS (

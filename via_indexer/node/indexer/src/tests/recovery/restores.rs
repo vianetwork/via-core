@@ -208,12 +208,25 @@ async fn a_cutoff_from_a_different_plan_cannot_publish() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn an_earlier_dependency_must_still_belong_to_the_saved_path() -> anyhow::Result<()> {
-    let (fixture, _) = Fixture::late_proposal(5).await?;
-    fixture.scan(&[5]).await?;
-    let dependency =
-        "UPDATE history_blocks SET required_hash = hash WHERE height = 2 AND required_height = 5";
-    assert_eq!(fixture.execute(dependency).await?, 1);
-    fixture.assert_held(&fixture.deposits().await?).await
+    // At 3 the checkpoint no longer records the proposal that affected the approval at 2.
+    for (damage, replace_tip, reason) in [
+        ("required_hash = hash", false, "disconnected Bitcoin ancestry"),
+        ("required_height = NULL, required_hash = NULL", true, "incomplete or changed"),
+        ("effect_hash = NULL", false, "stored Bitcoin ancestry"),
+    ] {
+        let (fixture, source) = Fixture::late_proposal(3).await?;
+        fixture.scan(&[3]).await?;
+        let original = fixture.deposits().await?;
+        let update =
+            format!("UPDATE history_blocks SET {damage} WHERE height = 2 AND required_height = 3");
+        assert_eq!(fixture.execute(&update).await?, 1);
+        if replace_tip {
+            source.lock().unwrap().block(3, 5, vec![]);
+        }
+        fixture.assert_recovery_error(reason).await?;
+        fixture.assert_held(&original).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
