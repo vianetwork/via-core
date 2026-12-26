@@ -1,5 +1,12 @@
 # Changelog
 
+## [28.2.1](https://github.com/vianetwork/via-core/compare/core-v28.2.0...core-v28.2.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **via-prover:** read filtered TEE proofs on newer PostgreSQL versions ([#494](https://github.com/vianetwork/via-core/issues/494)) ([3dbeca4](https://github.com/vianetwork/via-core/commit/3dbeca4969e0f3bf4605f90ccff99e3ce5d1ceb1))
+
 ## [28.2.0](https://github.com/vianetwork/via-core/compare/core-v28.1.0...core-v28.2.0) (2026-10-24)
 
 
