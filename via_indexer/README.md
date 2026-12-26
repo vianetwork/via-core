@@ -14,12 +14,10 @@ wallets in effect after that block. If block 43 changes the bridge, the old wall
 indexer saves payments, wallets and the scan position together. Block 44 uses the new wallet. Two eligible changes to
 the same role in one block cancel each other, even when they name the same address.
 
-Use a Bitcoin node that serves historical transactions and full blocks. With Bitcoin Core, enable `txindex=1` and let
-the transaction index finish syncing. On restart, the indexer looks up the configured bootstrap transaction by its
-Bitcoin ID. It checks the block, wallets, and normalized transaction ID against the saved history. Input scripts can
-make these two IDs differ. If Bitcoin cannot supply the transaction, restore access before restarting. A different
-configured transaction prevents startup. Correct the configuration. If the same verified bootstrap no longer matches its
-saved block, the indexer records a stop even if the original branch returns.
+Use a Bitcoin node with full blocks and a synced transaction index (`txindex=1`). On restart the indexer fetches the
+configured bootstrap by Bitcoin transaction ID and checks its block, wallets and normalized ID against history. Input
+scripts can make the IDs differ. Restore access or correct a changed configuration before restarting. If the verified
+bootstrap no longer matches the saved block, the reader records a stop even if the original branch returns.
 
 If a funding transaction is missing, the reader retries from its saved scan position. Unreadable withdrawal metadata on
 a bridge spend can also stall deposits. The reader skips an ineligible wallet instruction. In particular, a bridge
@@ -40,32 +38,23 @@ Upgrading cannot recover payments missed by an older reader.
 
 ## Upgrading the history indexer
 
-Stop all previous writers before migrating. Preserve a consistent backup of the entire database, including the
-`via_history_rebuild` schema, sequences and archives. Test the restore on a separate copy. After history starts
-recording blocks or repairs, the migration refuses a downgrade. Starting an older image can lose the evidence needed to
-recover.
+Stop previous writers and back up the entire database, including `via_history_rebuild`, sequences and archives. Rehearse
+a restore on a separate copy. Compare rows and schema. On PostgreSQL 18 the migrations give copied `NOT NULL`
+constraints distinct names so they survive a restore. Apply all migrations before the next backup. Once blocks or
+repairs exist, downgrade is blocked. An older image can lose evidence.
 
-When rehearsing a restore, compare the schema as well as the rows. On PostgreSQL 18, a copied `NOT NULL` constraint can
-take the original name during restore. The history migrations give colliding copies distinct names so the restored
-catalog matches the backup. Apply all pending history migrations before taking the new backup.
+- An empty store starts at the configured bootstrap. Keep that configuration throughout recovery.
+- A store that predates `history_blocks` needs dated wallets and a saved hash for comparison from bootstrap. Allow time
+  for Bitcoin reads and space for a second copy, indexes and transaction logs. If Bitcoin already replaced the saved
+  block or a dependency, the reader stops. Without a ledger it cannot prove the fork point.
+- If progress, a hash, a wallet height or a checksum is missing, preserve the store for reconciliation. The same applies
+  to mismatched repair identifiers and old checksums that omit a later proposal, even on blocks without payments. Never
+  infer evidence from restored rows or today's chain. If only archives and completed repairs remain, restore active
+  history from the same backup.
 
-- **New store.** An empty history starts at the configured bootstrap block.
-- **Store from before `history_blocks` with a saved hash and dated wallets.** The first start rebuilds from the
-  configured bootstrap and compares the saved history. If Bitcoin has already replaced the saved block or its
-  dependency, the reader stops first. Without the old ledger it cannot prove the fork point. Preserve the store and
-  reconcile separately. Allow time for Bitcoin reads and space for a second copy, indexes and transaction logs. Keep the
-  same bootstrap configuration during a repair.
-- **Missing or older checksums.** Earlier builds omitted the link from an approval to a later proposal. A ledger with
-  such a dependency needs reconciliation if its checksum omits the link, even when no payment changed. Preserve both
-  copies. Never fill missing evidence from restored rows. A repair without a matching identifier also stays paused.
-- **Missing hash, missing progress or undated wallets.** Preserve the database and arrange separate reconciliation. A
-  hash read from Bitcoin today cannot establish which branch an earlier reader processed. A prior stop without matching
-  repair records also requires investigation. If only completed repairs and archives remain, restore the missing active
-  history from the same backup. The reader cannot treat that database as empty.
-
-The migration owner needs permission to create a schema. Rehearse startup and publication with the intended writer role.
-Use `READ COMMITTED` so a writer waiting for the lock sees the previous writer's commit. The reader refuses other
-isolation levels. Check `USAGE` on both schemas and their sequences, and `SELECT` on both `history_effects` views.
+The migration owner needs permission to create a schema. Rehearse startup and publication as the writer. It needs
+`READ COMMITTED` to see the last writer's commit after waiting for the lock, `USAGE` on both schemas and their
+sequences, and `SELECT` on both `history_effects` views.
 
 | Tables                                                       | Writer privileges                      |
 | ------------------------------------------------------------ | -------------------------------------- |
@@ -79,28 +68,19 @@ writer never needs `TRUNCATE`. Ordinary API queries continue to read the origina
 
 ### What changes during a repair
 
-A payment can appear as soon as Bitcoin mines it. If Bitcoin replaces the block, the reader records a stop and looks for
-the last shared block. It can repair up to **100 replaced blocks**, counting from the last block it relied on. New
-blocks above that height do not count. This limit does not delay a payment by 100 confirmations.
+**Bitcoin fork.** The reader stops and searches back up to **100 displaced blocks** from the last block it relied on.
+Newer blocks do not count. Replay can reach further back. If an approval in 43 depended on a proposal in 44, replacing
+44 requires rechecking 43. A second fork can change where replay starts.
 
-A wallet decision can make the replay longer. If an approval in 43 depended on a proposal mined in 44, replacing only 44
-requires rechecking 43. The reader replays the affected blocks in batches and verifies the new branch before publishing.
-A second fork can change where replay must start.
+**Mixed restore.** A payment at 43 above a checkpoint at 41 triggers an independent rebuild. The copies must agree
+through 41 on payments, wallet order, blocks and later dependencies. A missing deposit at 39 or new work beyond the
+replay target keeps both copies for reconciliation. A later proposal header alone does not count as processed work.
+Startup and publication can read every row.
+[Checksums](../docs/adr/0027-check-payment-history-before-resuming-a-repair.md) detect changed amounts even when counts
+agree. They cannot authenticate a backup or find an original omission.
 
-If the saved position is 41 and the database contains a payment from 43, startup pauses ordinary scans and starts an
-independent rebuild. Startup and publication can read every history row. The reader checks counts and
-[checksums](../docs/adr/0027-check-payment-history-before-resuming-a-repair.md) so a changed amount or transaction can
-be detected even when the number of payments stays the same. Restore both schemas from one consistent snapshot. The
-checks cannot prove the origin of a backup or detect an omission by the original reader.
-
-The rebuild must agree on every payment, wallet and block through 41, including later evidence for a wallet decision.
-Wallet changes for the same role and height must agree in order. If the copies agree, the reader archives the rows after
-41 and publishes the replayed rows. A missing deposit from 39 keeps both copies for comparison. So does a restore adding
-payments, wallets or processed blocks beyond the planned replay. A header saved for a later proposal can extend past
-that target without counting as a processed block. An operator must resolve any disagreement.
-
-During replay, users can still see the previous history. Successful publication switches the affected rows, wallets and
-checkpoint together. It changes no balance, vote, signature or Bitcoin payout.
+Users see the old history while the reader replays in batches. After verifying the branch, it archives the affected rows
+and switches payments, wallets and checkpoint together. No balance, vote, signature or Bitcoin payout changes.
 
 ## If payment history stops updating
 
@@ -126,11 +106,11 @@ WHERE module = 'l1_indexer';
 
 ### Is a repair in progress?
 
-Run this read-only query on the history database after migrating. A pending repair keeps `stopped = true`. The visible
-scan position stays fixed while the replay height advances toward its target. Before the reader prepares a replay,
-`replay_height` and `replay_matches` are null. If either check returns false, a conflict appears or a stop has no
-pending repair, preserve both schemas and the logs for investigation. These checks compare the saved positions and
-identifiers. Only the reader checks the payments, wallets and Bitcoin branch.
+After migration, run this read-only query. During repair, `stopped` stays true and the visible position stays fixed.
+`replay_height` and `replay_matches` are null until replay starts. Expect the replay height to approach the target.
+Preserve both schemas and logs on a false check, a conflict or a stop without a plan. A null conflict does not prove the
+copy is complete. Startup can reject a missing payment before the running reader compares the copies and records a
+conflict. Check the logs as well as the positions and identifiers below.
 
 ```sql
 SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_from,
@@ -162,14 +142,14 @@ position and repair together, and reconcile before restarting.
 
 ### A saved block was replaced
 
-A one-block reorganization can affect history. A later proposal can also disappear while the last scanned block remains
-active. Check both saved hashes when present. If Bitcoin Core reports `confirmations: -1`, check the active hash at that
-height. The node may still be catching up. A different active hash confirms a replacement. A restart can resume a
-verified replay. The original branch returning alone cannot clear the stop. If the bootstrap relied on a replaced block,
-there are no earlier wallets to start from. Preserve the original setup for reconciliation even if the same transaction
-is mined again. Gaps in the stored path, an unavailable common block or more than 100 displaced blocks also prevent
-automatic publication. Keep the saved work and logs for [read-only investigation](../docs/via_guides/reorg.md). Never
-clear a stop by hand or guess a hash.
+Check both saved hashes. A proposal can disappear while the scanned block stays active. If Bitcoin Core reports
+`confirmations: -1`, verify the active hash at that height. A lagging node can lack the block. Only a different active
+hash confirms replacement.
+
+A restart can resume replay. A returning branch alone cannot clear a stop. A gap, missing common block, fork beyond the
+limit or displaced bootstrap dependency prevents publication. There are no earlier wallets to recover a bootstrap even
+if the transaction is mined again. Preserve the store and logs for
+[read-only investigation](../docs/via_guides/reorg.md). Never clear a stop by hand or guess a hash.
 
 ### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
 
