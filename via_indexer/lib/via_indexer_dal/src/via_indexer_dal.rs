@@ -52,6 +52,7 @@ impl HistoryStop {
     ) -> anyhow::Result<()> {
         let result = async {
             let mut dal = owner.via_indexer_dal();
+            dal.use_visible().await?;
             let (current, stopped) =
                 dal.checkpoint_state(module).await?.context("Missing history checkpoint")?;
             ensure!(current == saved, "Changed history checkpoint for {module}");
@@ -104,11 +105,21 @@ impl HistoryStop {
 impl ViaIndexerDal<'_, '_> {
     zksync_db_connection::bitcoin_checkpoint_queries!("indexer_metadata", "stopped");
 
+    // A pooled session can put the replay tables first, even before a fresh start or a retry.
+    async fn use_visible(&mut self) -> anyhow::Result<()> {
+        ensure!(self.storage.in_transaction(), "Visible history requires a history transaction");
+        sqlx::query("SET LOCAL search_path TO pg_catalog, public, pg_temp")
+            .instrument("use_visible_history")
+            .execute(self.storage)
+            .await?;
+        Ok(())
+    }
+
     /// Remove the active history before a bootstrap replaces it.
     /// Published archives stay.
     /// Hold [`HISTORY_OWNER`] so no repair can begin between the check and the write.
     pub async fn reset_history(&mut self) -> anyhow::Result<()> {
-        ensure!(self.storage.in_transaction(), "Resetting history requires the history lock");
+        self.use_visible().await?;
         self.ensure_no_repair().await?;
         sqlx::query!(
             "WITH blocks AS (DELETE FROM history_blocks),

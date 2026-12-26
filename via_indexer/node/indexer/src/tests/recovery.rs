@@ -161,17 +161,25 @@ async fn cached_queries_return_to_visible_history_after_replay_rollback_and_comm
 ) -> anyhow::Result<()> {
     let (fixture, old, new) = Fixture::staged_fork().await?;
     let mut connection = fixture.pool.connection().await?;
-    for commit in [false, true] {
-        assert_eq!(deposits_on(connection.conn(), "deposits").await?, [old.as_str()]);
-        let mut tx = HISTORY_OWNER.begin(&mut connection).await?;
-        tx.via_indexer_dal().use_rebuild().await?;
-        assert_eq!(deposits_on(tx.conn(), "deposits").await?, [new.as_str()]);
-        if commit {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
+    for (setup, session) in
+        [("SET search_path TO via_history_rebuild, public", &new), ("RESET search_path", &old)]
+    {
+        sqlx::query(setup).execute(connection.conn()).await?;
+        for commit in [false, true] {
+            assert_eq!(deposits_on(connection.conn(), "deposits").await?, [session.as_str()]);
+            let mut tx = HISTORY_OWNER.begin(&mut connection).await?;
+            let visible = tx.via_indexer_dal().history(MODULE).await?;
+            assert!(matches!(visible, Some(History::Repair(_))));
+            assert_eq!(deposits_on(tx.conn(), "deposits").await?, [old.as_str()]);
+            tx.via_indexer_dal().use_rebuild().await?;
+            assert_eq!(deposits_on(tx.conn(), "deposits").await?, [new.as_str()]);
+            if commit {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            assert_eq!(deposits_on(connection.conn(), "deposits").await?, [session.as_str()]);
         }
-        assert_eq!(deposits_on(connection.conn(), "deposits").await?, [old.as_str()]);
     }
     Ok(())
 }

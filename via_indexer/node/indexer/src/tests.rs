@@ -542,9 +542,11 @@ async fn a_delayed_stop_must_match_the_whole_history_checkpoint() -> anyhow::Res
     for _ in 0..2 {
         let owner = HISTORY_OWNER.begin(&mut storage).await?;
         HistoryStop::Replaced(saved.through()).commit(owner, MODULE, saved).await?;
-        let Some(History::Repair(repair)) = storage.via_indexer_dal().history(MODULE).await? else {
+        let mut reader = HISTORY_OWNER.begin(&mut storage).await?;
+        let Some(History::Repair(repair)) = reader.via_indexer_dal().history(MODULE).await? else {
             anyhow::bail!("Missing repair after a confirmed stop");
         };
+        reader.rollback().await?;
         assert_eq!(repair.original, saved);
         assert_eq!(*plan.get_or_insert(repair.id), repair.id);
     }

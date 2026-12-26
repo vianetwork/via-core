@@ -25,6 +25,7 @@ pub struct Repair {
 
 impl ViaIndexerDal<'_, '_> {
     pub async fn history(&mut self, module: &str) -> anyhow::Result<Option<History>> {
+        self.use_visible().await?;
         let Some((original, stopped)) = self.checkpoint_state(module).await? else {
             return Ok(None);
         };
