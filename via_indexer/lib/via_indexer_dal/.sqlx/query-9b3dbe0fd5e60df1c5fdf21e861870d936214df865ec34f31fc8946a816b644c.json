@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO withdrawals (\n                id, tx_id, vout, l2_tx_log_index, receiver, value, timestamp, block_number\n             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n             ON CONFLICT (tx_id, vout) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Bytea",
+        "Int8",
+        "Int8",
+        "Varchar",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9b3dbe0fd5e60df1c5fdf21e861870d936214df865ec34f31fc8946a816b644c"
+}
