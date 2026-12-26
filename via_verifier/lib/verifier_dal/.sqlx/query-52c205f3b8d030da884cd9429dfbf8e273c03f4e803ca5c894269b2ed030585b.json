@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE via_btc_inscriptions_request\n            SET\n                updated_at = NOW(),\n                confirmed_inscriptions_request_history_id = $2\n            WHERE\n                id = $1\n            RETURNING\n            *\n            ",
+  "query": "\n                SELECT r.id, r.request_type, r.inscription_message, r.predicted_fee,\n                       r.confirmed_inscriptions_request_history_id, r.created_at, r.updated_at\n                FROM via_btc_inscriptions_request r JOIN via_l1_batch_vote_inscription_request v ON v.vote_l1_batch_inscription_id = r.id\n                WHERE r.confirmed_inscriptions_request_history_id IS NULL\n                ORDER BY EXISTS (\n                    SELECT 1 FROM via_btc_inscriptions_request_history h WHERE h.inscription_request_id = r.id\n                ) DESC, r.id\n                LIMIT $1\n                ",
   "describe": {
     "columns": [
       {
@@ -10,48 +10,41 @@
       },
       {
         "ordinal": 1,
-        "name": "l1_batch_number",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 2,
         "name": "request_type",
         "type_info": "Varchar"
       },
       {
-        "ordinal": 3,
+        "ordinal": 2,
         "name": "inscription_message",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 4,
+        "ordinal": 3,
         "name": "predicted_fee",
         "type_info": "Int8"
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "confirmed_inscriptions_request_history_id",
         "type_info": "Int8"
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "created_at",
         "type_info": "Timestamp"
       },
       {
-        "ordinal": 7,
+        "ordinal": 6,
         "name": "updated_at",
         "type_info": "Timestamp"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
         "Int8"
       ]
     },
     "nullable": [
-      false,
       false,
       false,
       true,
@@ -61,5 +54,5 @@
       false
     ]
   },
-  "hash": "969edb63bc7383ced8230803ee28e8f9be8668e69a2a4e5e44e195d3b58e4629"
+  "hash": "52c205f3b8d030da884cd9429dfbf8e273c03f4e803ca5c894269b2ed030585b"
 }

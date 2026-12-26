@@ -56,6 +56,24 @@ macro_rules! bitcoin_header_queries {
                 Ok(record.map(|r| (r.number, r.hash)))
             }
 
+            // A mismatch at the edge of the search window can hide a deeper fork.
+            // Require a retained header within the limit and let Bitcoin confirm its hash before deletion.
+            pub async fn recovery_boundary(
+                &mut self,
+                keep: i64,
+                window: i64,
+            ) -> anyhow::Result<zksync_types::btc_block::ScanCheckpoint> {
+                use anyhow::Context as _;
+
+                let (tip, _) = self.get_last_l1_block().await?.context("Missing Bitcoin detector tip")?;
+                anyhow::ensure!(tip > keep, "Bitcoin recovery marker is above detector tip {tip}");
+                // In a sparse store the last header that will survive may be below the marker's parent.
+                let (height, hash) = self.list_l1_blocks((tip - window).max(1), window + 1).await?
+                    .into_iter().rfind(|row| row.0 <= keep)
+                    .with_context(|| format!("No retained Bitcoin header within {window} blocks of {tip}"))?;
+                zksync_types::btc_block::ScanCheckpoint::from_storage(height, Some(hash), None, None)
+            }
+
             pub async fn delete_l1_blocks(
                 &mut self,
                 l1_block_number: i64,

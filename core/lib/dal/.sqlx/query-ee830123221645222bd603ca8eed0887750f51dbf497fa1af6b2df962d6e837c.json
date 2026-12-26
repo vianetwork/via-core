@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                event.pos AS \"pos!\", b.number, b.l1_tx_count, b.l2_tx_count, b.timestamp\n            FROM UNNEST($1::INT[]) WITH ORDINALITY AS event(id, pos)\n            JOIN via_l1_batch_inscription_request r\n                ON r.commit_l1_batch_inscription_id = event.id OR r.commit_proof_inscription_id = event.id\n            JOIN l1_batches b ON b.number = r.l1_batch_number\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pos!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "number",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "l1_tx_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "l2_tx_count",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "timestamp",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4Array"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ee830123221645222bd603ca8eed0887750f51dbf497fa1af6b2df962d6e837c"
+}

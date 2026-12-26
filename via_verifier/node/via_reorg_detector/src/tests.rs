@@ -135,7 +135,7 @@ async fn empty_detector_waits_for_the_watch_then_checks_only_its_saved_suffix() 
 async fn first_header_sync_keeps_a_replaced_checkpoint_or_later_proposal() -> anyhow::Result<()> {
     let _guard = METRIC_TEST_LOCK.lock().await;
     let fixture = BitcoinFixture::new()?;
-    for (height, tip) in [(1, None), (2, Some(3)), (3, None), (2, Some(4))] {
+    for (height, tip) in [(1, None), (2, Some(2)), (2, Some(3)), (3, None), (2, Some(4))] {
         let pool = ConnectionPool::<Verifier>::test_pool().await;
         let mut storage = pool.connection().await?;
         let mut detector = fixture.detector(&pool);
@@ -151,7 +151,13 @@ async fn first_header_sync_keeps_a_replaced_checkpoint_or_later_proposal() -> an
             storage.via_l1_block_dal().insert_l1_block(tip, tip_hash.to_string()).await?;
         }
         storage.via_indexer_dal().init_checkpoint("via_btc_watch", saved).await?;
+        let before = metrics();
         iterate(&mut detector, &mut storage).await?;
+        let (soft, hard, start, end) = metrics();
+        assert_eq!((soft, hard, start), (before.0, before.1 + 1, height as usize));
+        assert!(end >= start);
+        iterate(&mut fixture.detector(&pool), &mut storage).await?;
+        assert_eq!(metrics(), (soft, hard, start, end));
         assert_eq!(
             storage.via_l1_block_dal().has_reorg_in_progress().await?,
             Some((i64::from(height), 0))

@@ -579,18 +579,17 @@ impl TransactionsDal<'_, '_> {
 
         if source != TransactionSource::Mempool {
             // There can be transactions in the DB in case of block rollback or if the DB was restored from a dump.
-            let tx_hashes: Vec<_> = transactions
-                .iter()
-                .filter(|tx| source != TransactionSource::ViaExternal || !tx.transaction.is_l1())
-                .map(|tx| tx.hash.as_bytes())
-                .collect();
+            let tx_hashes: Vec<_> = transactions.iter().map(|tx| tx.hash.as_bytes()).collect();
+            // Protect the reader's row even if the incoming block labels that hash as an L2 transaction.
             sqlx::query!(
                 r#"
                 DELETE FROM transactions
                 WHERE
                     hash = ANY($1)
+                    AND NOT ($2 AND is_priority AND priority_op_id IS NOT NULL)
                 "#,
                 &tx_hashes as &[&[u8]],
+                source == TransactionSource::ViaExternal,
             )
             .instrument("mark_txs_as_executed_in_l2_block#remove_old_txs_with_hashes")
             .execute(&mut transaction)

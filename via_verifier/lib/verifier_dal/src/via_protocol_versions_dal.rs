@@ -43,7 +43,8 @@ impl ViaProtocolVersionsDal<'_, '_> {
             UPDATE
             SET
             upgrade_tx_hash = excluded.upgrade_tx_hash,
-            executed = FALSE;
+            executed = FALSE,
+            executed_l1_batch_number = NULL;
             "#,
             version.minor as i32,
             bootloader_code_hash,
@@ -269,19 +270,23 @@ impl ViaProtocolVersionsDal<'_, '_> {
         Ok(None)
     }
 
-    pub async fn mark_upgrade_as_executed(&mut self, upgrade_tx_hash: &[u8]) -> DalResult<()> {
+    pub async fn mark_upgrade_as_executed(
+        &mut self,
+        upgrade_tx_hash: H256,
+        l1_batch_number: i64,
+    ) -> DalResult<()> {
         sqlx::query!(
             r#"
             UPDATE protocol_versions
-            SET
-                executed = TRUE
-            WHERE
-                upgrade_tx_hash = $1
+            SET executed = TRUE, executed_l1_batch_number = $2
+            WHERE upgrade_tx_hash = $1 AND NOT executed
+            RETURNING id
             "#,
-            upgrade_tx_hash
+            upgrade_tx_hash.as_bytes(),
+            l1_batch_number
         )
         .instrument("mark_upgrade_as_executed")
-        .fetch_optional(self.storage)
+        .fetch_one(self.storage)
         .await?;
         Ok(())
     }

@@ -118,13 +118,6 @@ pub(crate) mod tests {
             .await;
     }
 
-    async fn list_new_inscription_request(
-        aggregator_test: &mut ViaAggregatorTest,
-        limit: i64,
-    ) -> Vec<ViaBtcInscriptionRequest> {
-        aggregator_test.storage.btc_sender_dal().list_new_inscription_request(limit).await.unwrap()
-    }
-
     pub(crate) async fn run_aggregator(pool: ConnectionPool<Core>, config: ViaBtcSenderConfig) {
         let inscriber = get_mock_inscriber_and_conditions(MockBitcoinOpsConfig::default());
         let mut aggregator =
@@ -148,7 +141,7 @@ pub(crate) mod tests {
                     result = &mut task => panic!("aggregator exited before creating a request: {result:?}"),
                     _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
                 }
-                let requests = fixture.storage.btc_sender_dal().list_new_inscription_request(10).await.unwrap();
+                let requests = fixture.storage.btc_sender_dal().pending_requests(10).await.unwrap();
                 if !requests.is_empty() {
                     assert_eq!(requests.len(), 1);
                     assert_eq!(requests[0].request_type, ViaBtcInscriptionRequestType::CommitL1BatchOnchain.to_string());
@@ -205,7 +198,7 @@ pub(crate) mod tests {
         fixture: &mut ViaAggregatorTest,
         count: usize,
     ) -> Vec<ViaBtcInscriptionRequest> {
-        let requests = list_new_inscription_request(fixture, 10).await;
+        let requests = fixture.storage.btc_sender_dal().pending_requests(10).await.unwrap();
         assert_eq!(requests.len(), count);
         requests
     }

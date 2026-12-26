@@ -1,4 +1,5 @@
 mod headers;
+mod sender;
 
 use std::{future::Future, time::Duration};
 
@@ -23,11 +24,45 @@ pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
     }
 }
 
+// The sender owns the batch directly. The verifier reaches it through the vote request.
+#[macro_export]
+macro_rules! bitcoin_inscription_queries {
+    ($batch:literal, $join:literal) => {
+        /// One pending attempt per request. A replaced or confirmed attempt cannot keep a batch overdue.
+        pub async fn pending_inscriptions(&mut self, cutoff: i64) -> $crate::error::DalResult<(i64, Option<i64>, i64)> {
+            use $crate::instrument::InstrumentExt;
+
+            let row = sqlx::query!(
+                r#"
+            WITH pending AS (
+                SELECT DISTINCT ON (r.id) "# + $batch + r#" AS batch, h.sent_at_block
+                FROM via_btc_inscriptions_request r
+                LEFT JOIN via_btc_inscriptions_request_history h ON h.inscription_request_id = r.id"# + $join + r#"
+                WHERE r.confirmed_inscriptions_request_history_id IS NULL
+                ORDER BY r.id, h.id DESC
+            )
+            SELECT COUNT(sent_at_block) AS "count!",
+                   COUNT(*) FILTER (WHERE sent_at_block IS NULL) AS "queued!",
+                   CASE WHEN COUNT(*) FILTER (WHERE sent_at_block <= $1) = 0 THEN 0
+                        ELSE MIN(batch) FILTER (WHERE sent_at_block <= $1)
+                   END AS "first_batch?"
+            FROM pending
+            "#,
+                cutoff,
+            )
+            .instrument("pending_inscriptions")
+            .fetch_one(self.storage)
+            .await?;
+            Ok((row.count, row.first_batch, row.queued))
+        }
+    };
+}
+
 /// Each database compiles these queries against its own SQLx schema and connection marker.
 /// The history reader owns its stop flag. The other readers use their existing reorg marker.
 #[macro_export]
 macro_rules! bitcoin_checkpoint_queries {
-    (watch, $db:ident, $stop:ident) => {
+    (watch, $db:ident, $stop:ident $(, $payments:ident)?) => {
         $crate::bitcoin_checkpoint_queries!("via_indexer_metadata", "FALSE");
 
         pub async fn get_or_seed_detector_tip(
@@ -44,10 +79,23 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok(Some(height))
         }
 
+        pub async fn watch_blocked(&mut self) -> $crate::error::DalResult<bool> {
+            if self.storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+                return Ok(true);
+            }
+            // A shorter Bitcoin tip can reach the proof position while payment evidence is ahead.
+            $(
+                if self.read_checkpoint($payments).await?.is_some() {
+                    return Ok(true);
+                }
+            )?
+            Ok(false)
+        }
+
         pub async fn ready_watch_checkpoint(
             &mut self,
         ) -> $crate::error::DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
-            if self.storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+            if self.watch_blocked().await? {
                 return Ok(None);
             }
             self.watch_checkpoint().await.map(Some)
@@ -76,6 +124,42 @@ macro_rules! bitcoin_checkpoint_queries {
 
             owner.via_indexer_dal().$stop(block).await.context(ReplacedBlock(block))?;
             owner.commit().await.context(ReplacedBlock(block))
+        }
+
+        pub async fn resume_watch(
+            mut owner: $crate::connection::Connection<'_, $db>,
+            checked: anyhow::Result<zksync_types::btc_block::ScanCheckpoint>,
+        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            use zksync_types::btc_block::ReplacedBlock;
+
+            let height = match checked {
+                Ok(saved) => saved.block.height,
+                Err(error) => {
+                    if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
+                        Self::commit_displacement(owner, block).await?;
+                    }
+                    return Err(error);
+                }
+            };
+            owner.via_indexer_dal().ensure_watch_coverage(Some(height)).await?;
+            let wallets = owner.via_indexer_dal().wallets_at(height).await?;
+            owner.commit().await?;
+            Ok(wallets)
+        }
+
+        // A failed initialization releases its connection before any retry, even for a singleton pool.
+        pub async fn confirm_startup_stop(
+            pool: &$crate::connection_pool::ConnectionPool<$db>,
+            period: std::time::Duration,
+            result: anyhow::Result<zksync_types::via_wallet::SystemWallets>,
+        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            use zksync_types::btc_block::ReplacedBlock;
+
+            let Err(error) = result else { return result };
+            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
+            let Some(&ReplacedBlock(block)) = unsaved else { return Err(error) };
+            Self::retry_displacement(pool, error, period, std::future::pending::<()>()).await?;
+            Err(block.replaced())
         }
 
         // ReplacedBlock alone means persistence succeeded.
@@ -129,9 +213,11 @@ macro_rules! bitcoin_checkpoint_queries {
             wallets: &zksync_types::via_wallet::SystemWallets,
             watch_confirmations: u64,
             verified_tip: impl std::future::Future<Output = anyhow::Result<u64>>,
-        ) -> anyhow::Result<u64> {
+        ) -> anyhow::Result<($crate::connection::Connection<'_, $db>, i64)> {
             use zksync_types::btc_block::ReplacedBlock;
 
+            // Releasing a savepoint would let an outer rollback erase a published pair.
+            anyhow::ensure!(!self.storage.in_transaction(), "Sending requires the outermost transaction");
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
             let mut dal = tx.via_indexer_dal();
             let current = dal.ready_watch_checkpoint().await? == Some(saved)
@@ -139,19 +225,22 @@ macro_rules! bitcoin_checkpoint_queries {
             anyhow::ensure!(current, "Bitcoin recovery state, checkpoint or wallet changed before broadcast");
             // Poll only after acquiring reader ownership.
             // Bitcoin may change while waiting.
-            let result = verified_tip.await;
-            if let Some(ReplacedBlock(block)) = result.as_ref().err().and_then(|err| err.downcast_ref()) {
-                Self::commit_displacement(tx, *block).await?;
-                return result;
-            }
-            let tip = result?;
+            let tip = match verified_tip.await {
+                Ok(tip) => tip,
+                Err(error) => {
+                    if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
+                        Self::commit_displacement(tx, block).await?;
+                    }
+                    return Err(error);
+                }
+            };
             anyhow::ensure!(
                 saved.is_caught_up(tip, watch_confirmations),
                 "Bitcoin reader at {} is not caught up to tip {tip} with {watch_confirmations} confirmations",
                 saved.block.height
             );
-            tx.commit().await?;
-            Ok(tip)
+            // The caller records the exact signed pair under this lock before publication.
+            Ok((tx, i64::try_from(tip)?))
         }
 
         // A deeper fork can displace the checkpoint while a marker for unread headers is pending.
@@ -179,8 +268,19 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             checkpoint: zksync_types::btc_block::ScanCheckpoint,
             verified: &[zksync_types::btc_block::BitcoinBlock],
-            mut rows: Vec<(i64, String)>,
+            rows: Vec<(i64, String)>,
             wallets: &zksync_types::via_wallet::SystemWalletsDetails,
+        ) -> anyhow::Result<()> {
+            self.store_watch_headers(checkpoint, verified, rows).await?;
+            self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
+            Ok(())
+        }
+
+        pub async fn store_watch_headers(
+            &mut self,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+            verified: &[zksync_types::btc_block::BitcoinBlock],
+            mut rows: Vec<(i64, String)>,
         ) -> anyhow::Result<()> {
             // Sparse first pages require reading only uncovered proposal heights.
             let through = rows.last().map_or(0, |row| row.0);
@@ -193,19 +293,18 @@ macro_rules! bitcoin_checkpoint_queries {
                         .await?,
                 );
             }
-            // Only the scanned endpoint must be present. Every stored ancestor in the overlap must agree.
-            let mut active = verified.iter();
-            let mut scanned = None;
-            for (height, hash) in rows {
-                let Some(block) = active.find(|b| i64::from(b.height) == height) else { break };
-                if *block == checkpoint.block {
-                    scanned = Some(hash);
-                } else {
-                    block.check_detector(Some(hash))?;
+            // The detector only appends. Fill gaps from verified bodies under the same lock as its writes.
+            // A proposal above the scan can prove ancestry but cannot supply a missing body.
+            let mut rows = rows.into_iter().peekable();
+            for block in verified {
+                let height = i64::from(block.height);
+                if let Some((_, hash)) = rows.next_if(|row| row.0 == height) {
+                    block.check_detector(&hash)?;
+                } else if block.height <= checkpoint.block.height {
+                    self.storage.via_l1_block_dal().insert_l1_block(height, block.hash.to_string()).await?;
                 }
             }
-            checkpoint.block.check_detector(scanned)?;
-            self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
+            anyhow::ensure!(verified.contains(&checkpoint.block), "Missing verified Bitcoin scan endpoint");
             Ok(())
         }
 

@@ -5,7 +5,7 @@ use anyhow::Context;
 use tokio::sync::watch;
 use via_btc_client::{
     client::CheckpointStatus,
-    indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
+    indexer::{BitcoinInscriptionIndexer, UpgradeScanMode, WithdrawalScanMode},
 };
 use zksync_types::btc_block::ReplacedBlock;
 use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
@@ -24,7 +24,7 @@ pub struct BtcWatch {
     btc_watch_config: ViaBtcWatchConfig,
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Core>,
-    is_main_node: bool,
+    upgrades: UpgradeScanMode,
 }
 
 impl BtcWatch {
@@ -49,7 +49,7 @@ impl BtcWatch {
             btc_watch_config,
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Ignore),
             pool,
-            is_main_node,
+            upgrades: if is_main_node { UpgradeScanMode::Required } else { UpgradeScanMode::Ignore },
         })
     }
 
@@ -109,19 +109,24 @@ impl BtcWatch {
         let wallets = tx.via_indexer_dal().wallets_at(height).await?;
         self.indexer.update_system_wallets(wallets);
         let mut owner = tx;
+        let mut progress = metrics::ScanProgress::new();
         let staged: anyhow::Result<_> = async {
-            let scan = self.indexer.scan(start, end.min(limit)).await?;
+            let mut scan = self.indexer.scan(start, end.min(limit), self.upgrades).await?;
             let mut tx = owner.start_transaction().await?;
             let deposits = message_processors::enqueue_deposits(&mut tx, &scan.messages).await?;
-            message_processors::process_votes(&mut tx, &scan.messages, &mut self.indexer).await?;
-            if self.is_main_node {
-                message_processors::process_upgrades(
-                    &mut tx,
-                    &scan.messages,
-                    self.indexer.client(),
-                )
-                .await?;
-            }
+            message_processors::process_votes(
+                &mut tx,
+                &scan.messages,
+                &mut self.indexer,
+                &mut progress,
+            )
+            .await?;
+            message_processors::process_upgrades(
+                &mut tx,
+                std::mem::take(&mut scan.upgrades),
+                &mut progress,
+            )
+            .await?;
 
             tx.via_indexer_dal()
                 .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
@@ -143,6 +148,9 @@ impl BtcWatch {
             owner.commit().await?;
         }
         let (scan, deposits) = staged?;
+        for (stage, value) in progress {
+            METRICS.inscriptions_processed[&stage].set(value);
+        }
         let last = scan.checkpoint.block;
         METRICS.deposit.inc_by(deposits);
         for wallet in scan.changed_wallets() {

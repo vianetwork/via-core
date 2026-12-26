@@ -33,9 +33,10 @@ pub(crate) async fn enqueue_deposits(
             continue;
         }
         let tx = L1Tx::from(deposit);
-        transactions.insert_transaction_l1(&tx, tx.eth_block(), txid).await?;
-        tracing::info!(?txid, priority_id = ?tx.common_data.serial_id, "Staged Bitcoin deposit");
-        queued += 1;
+        if transactions.insert_transaction_l1(&tx, tx.eth_block(), txid).await? {
+            tracing::info!(?txid, priority_id = ?tx.common_data.serial_id, "Staged Bitcoin deposit");
+            queued += 1;
+        }
     }
     Ok(queued)
 }

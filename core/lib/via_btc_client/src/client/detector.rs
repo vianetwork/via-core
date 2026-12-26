@@ -1,5 +1,5 @@
 //! Detectors remember parent links. Each poll checks active membership again.
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{collections::BTreeMap, ops::RangeBounds, sync::Mutex};
 
 use anyhow::{ensure, Context};
 use bitcoin::BlockHash;
@@ -9,7 +9,10 @@ use via_reorg::{scan_for_reorg, ReorgScan};
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
 
-use super::{chain::ActiveHeader, BitcoinClient};
+use super::{
+    chain::{checked_parent, ActiveHeader},
+    BitcoinClient,
+};
 
 #[derive(Debug, Default)]
 pub struct DetectorWindow {
@@ -34,7 +37,8 @@ struct Observations {
 struct Check<'a> {
     client: &'a BitcoinClient,
     concurrency: usize,
-    saved: Option<ScanCheckpoint>,
+    /// Every saved block and later dependency, lowest first.
+    saved: Vec<BitcoinBlock>,
     seen: Mutex<Observations>,
 }
 
@@ -42,10 +46,7 @@ impl Check<'_> {
     // Two active replies that disagree below a saved block cannot both be its ancestors.
     // Only Bitcoin replies enter this comparison. A stale local row alone proves nothing.
     fn observe(&self, height: i64, hash: BlockHash) {
-        let Some(saved) = self.saved else { return };
-        let Some(block) =
-            [saved.block, saved.through()].into_iter().find(|b| i64::from(b.height) >= height)
-        else {
+        let Some(&block) = self.saved.iter().find(|b| i64::from(b.height) >= height) else {
             return;
         };
         let mut seen = self.seen.lock().unwrap();
@@ -75,16 +76,20 @@ impl Check<'_> {
             }
         };
         let raw = self.client.rpc.get_block_header_info(&hash).await?;
+        // An inactive saved block still proves its own parent, even on a detector's first poll.
+        if raw.confirmations == -1
+            && raw.hash == hash
+            && raw.height == height as usize
+            && self.saved.contains(&BitcoinBlock { height, hash })
+        {
+            self.observe(h - 1, checked_parent(&raw)?);
+        }
         let header = ActiveHeader::check(&raw, hash, Some(height))?;
         self.observe(h - 1, header.parent);
         self.observe(h, hash);
-        if let Some(next) = header.next {
+        if let Some(next) = header.checked_successor()? {
             self.observe(h + 1, next);
         }
-        ensure!(
-            (header.tip == height) == header.next.is_none(),
-            "Inconsistent Bitcoin successor at {height}"
-        );
         Ok(header)
     }
 
@@ -109,34 +114,51 @@ impl Check<'_> {
         }
         Ok(headers)
     }
+
+    // A reader can wait far behind the detector or depend on a block beyond its last header.
+    async fn recheck(&self, heights: impl RangeBounds<i64>) -> anyhow::Result<()> {
+        let saved: Vec<_> = self
+            .saved
+            .iter()
+            .map(|block| i64::from(block.height))
+            .filter(|height| heights.contains(height))
+            .map(|height| (height, None))
+            .collect();
+        self.headers(saved.into_iter()).await?;
+        Ok(())
+    }
 }
 
 impl DetectorWindow {
-    /// Each detector supplies its current rows under its own reader lock.
+    /// Each detector supplies its current rows and scan positions under its own reader lock.
+    /// Saved blocks outside those rows are checked by height.
     pub async fn check(
         &mut self,
         client: &BitcoinClient,
         config: &ViaReorgDetectorConfig,
         range: std::ops::RangeInclusive<i64>,
         stored: &[(i64, String)],
-        saved: Option<ScanCheckpoint>,
+        saved: impl IntoIterator<Item = ScanCheckpoint>,
     ) -> anyhow::Result<HeaderUpdate> {
         let (first, last) = (*range.start(), *range.end());
+        let mut saved: Vec<_> =
+            saved.into_iter().flat_map(|s| [Some(s.block), s.required]).flatten().collect();
+        saved.sort_by_key(|block| block.height);
+        saved.dedup();
         let check = Check {
             client,
             saved,
             concurrency: config.max_concurrent_fetches(),
             seen: Mutex::default(),
         };
+        check.recheck(..first).await?;
         let tip = match self.prove(&check, stored, first, last).await {
             Ok(tip) => tip,
             Err(_) => {
                 // Only a previously proved path ending at a saved hash can identify its ancestors.
                 // Compare replies already received as well as those from the fallback below.
-                if let Some(anchor) = saved.and_then(|s| {
-                    [s.through(), s.block].into_iter().find_map(|block| {
-                        self.linked.binary_search(&(i64::from(block.height), block.hash)).ok()
-                    })
+                if let Some(anchor) = check.saved.iter().rev().find_map(|block| {
+                    self.linked.binary_search(&(i64::from(block.height), block.hash)).ok()
                 }) {
                     for &(height, hash) in &self.linked[..anchor] {
                         check.observe(height, hash);
@@ -198,6 +220,7 @@ impl DetectorWindow {
                 blocks.extend([(h, header.block.hash), (h + 1, next)]);
             }
         }
+        check.recheck(end + 1..).await?;
         self.linked.extend_from_slice(&blocks);
         let discard = self.linked.len().saturating_sub(config.reorg_window() as usize);
         self.linked.drain(..discard);
@@ -214,9 +237,7 @@ impl DetectorWindow {
         let first = stored.first().context("Empty Bitcoin window")?.0;
         // A missing bootstrap prefix is harmless unless it includes a saved height.
         let missing = start..first;
-        let gap = check.saved.is_some_and(|s| {
-            [s.block, s.through()].iter().any(|b| missing.contains(&i64::from(b.height)))
-        });
+        let gap = check.saved.iter().any(|b| missing.contains(&i64::from(b.height)));
         ensure!(!gap && (first..=last).eq(stored.iter().map(|(h, _)| *h)), "Sparse Bitcoin window");
         let rows = stored
             .iter()
@@ -237,8 +258,11 @@ impl DetectorWindow {
                 "Unlinked Bitcoin window"
             );
         }
-        if let Some(block) = check.saved.and_then(|s| s.displaced_in(&rows)) {
-            check.seen.lock().unwrap().displaced = Some(block);
+        // Every row now links to an active header, so a row can contradict a saved block.
+        for &(height, hash) in &rows {
+            check.observe(height, hash);
+        }
+        if let Some(block) = check.displaced() {
             return Err(block.replaced());
         }
         self.linked = rows;

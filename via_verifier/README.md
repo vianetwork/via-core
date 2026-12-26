@@ -201,10 +201,17 @@ and revalidates the scan position and wallets under the reader lock after prepar
 eligible block, `tip - block_confirmations`. A rotation can still be waiting for confirmations. A rotation or recovery
 marker cannot recall a message already handed to the network.
 
+When a proof is missing, the reader can still record payments and hold the funds. While the
+[temporary payment position](../docs/via_guides/reorg.md#verifier-progress-and-proof-gap-pause) exists, the verifier
+withholds votes, signatures, submissions and final payment decisions. Preserve both positions across restarts. A
+[saved vote](../docs/adr/0029-save-inscriptions-before-broadcast.md) can be retried only for a proof that still owns
+that vote. Its funding stays reserved if a replacement removes the link.
+
 The database binds one active withdrawal wallet and one chain, network and protocol. Before reconciling withdrawals, the
-reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch or a
-change of domain stops the entire scan group even with signing disabled. Preserve the binding records. A rotation
-requires separately reviewed reconciliation of old obligations and holds.
+reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch stops
+payment scanning even with signing disabled. Proof replay can finish through the last observed payment block, but it
+cannot change the withdrawal binding. Preserve the binding records. A rotation requires separately reviewed
+reconciliation of old obligations and holds.
 
 #### Bitcoin evidence and fulfillment
 
@@ -293,7 +300,8 @@ reservations and observed inputs. Nonces and shares are persisted as complete pu
 
 Before each share submission, including a retry after restart, the signer
 [checks every original request again](../docs/adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md). An
-invalidated batch, an unreadable source or any changed request pauses that submission. The coordinator restores an
+invalidated batch, an unreadable source, a competing payment hold or any changed request pauses that submission. An
+observation of the exact transaction for this round does not count as a competing payment. The coordinator restores an
 unfinished round's public nonces and waits for its own signer to pass the same check. Preserve the saved shares and
 reservations. The same shares can be sent once the original requests and all other checks pass. An earlier submission
 may already have reached a peer.

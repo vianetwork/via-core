@@ -1,9 +1,8 @@
 use anyhow::{ensure, Context};
 use zksync_db_connection::instrument::InstrumentExt;
-use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
+use zksync_types::btc_block::ScanCheckpoint;
 
 use super::{ancestry::hash_bytes, ViaIndexerDal};
-use crate::{Connection, Indexer, IndexerDal};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}. Preserve history and reconcile.")]
@@ -79,23 +78,6 @@ impl ViaIndexerDal<'_, '_> {
             IncompleteHistory("Saved Bitcoin position differs from the stored path")
         );
         Ok(())
-    }
-
-    /// A failed write or lost commit reply must retain the replacement even if Bitcoin switches back.
-    pub async fn commit_displacement(
-        mut owner: Connection<'_, Indexer>,
-        module: &str,
-        block: BitcoinBlock,
-    ) -> anyhow::Result<()> {
-        let saved = async {
-            owner.via_indexer_dal().pause_history(module, None).await?;
-            owner.commit().await?;
-            anyhow::Ok(())
-        };
-        saved
-            .await
-            .context(ReplacedBlock(block))
-            .context("Bitcoin history stop unconfirmed. Reconcile before restart.")
     }
 
     /// Commit this barrier before any replay. A prior stop has no implicit permission to recover.

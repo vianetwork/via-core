@@ -22,8 +22,10 @@ configured transaction prevents startup. Correct the configuration. If the same 
 saved block, the indexer records a stop even if the original branch returns.
 
 If a funding transaction is missing, the reader retries from its saved scan position. Unreadable withdrawal metadata on
-a bridge spend can also stall deposits. A parsed change to a new bridge with an empty verifier list stops the scan.
-Retrying identical bytes cannot repair malformed data.
+a bridge spend can also stall deposits. The reader skips an ineligible wallet instruction. In particular, a bridge
+proposal needs a nonempty set of distinct
+[eligible verifiers](../docs/adr/0023-check-bridge-proposals-at-the-approval-block.md). An invalid proposal cannot
+cancel a valid one in the same block.
 
 ### Scan stalls with `Cannot verify bridge proposal`
 
@@ -110,10 +112,11 @@ Verify that a person receives both a failed-start alert and a stalled-reader ale
 2. Run the read-only query below. Compare the saved height and hash with an independent Bitcoin node on the same
    network. History follows the tip. Investigate a scan position ahead of the tip, one that stays behind as new blocks
    arrive, or a different hash at the same height. A quiet period without payments is normal.
-3. Check whether a replay is advancing using the second query below. Missing Bitcoin data can delay a repair. Check
-   connectivity, transaction indexing and the node's synchronization. If progress stops, a conflict is recorded or the
-   process exits, preserve both schemas and escalate to the indexer maintainer.
-4. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
+3. If the checkpoint check fails, the reader reports `NaN` for `via_verifier_btc_watch_current_block_number`. Its last
+   indexed height still comes from the store. Check RPC connectivity, transaction indexing and synchronization.
+4. Use the second query to check replay progress. If it stalls, a conflict appears or the process exits, preserve both
+   schemas and escalate to the indexer maintainer.
+5. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
 
 ```sql
 SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, stopped, updated_at
@@ -152,9 +155,10 @@ WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
 
 ### Startup or scanning reports `Bitcoin history stop unconfirmed`
 
-Hold automatic restarts. A write failure can leave no stop in the database even though the reader saw a replacement. A
-lost commit reply can also leave a committed stop. Preserve the logs, check the saved position and repair together, and
-reconcile the affected branch before restarting. Seeing the original block again is insufficient.
+Hold automatic restarts. After a confirmed replacement, the reader retries a failed stop with the original checkpoint
+even if Bitcoin switches back. Let that write finish. The reader exits after the retry succeeds. If the process stops
+earlier, a lost commit reply can leave either a committed repair or no stop at all. Preserve the logs, check the saved
+position and repair together, and reconcile before restarting.
 
 ### A saved block was replaced
 

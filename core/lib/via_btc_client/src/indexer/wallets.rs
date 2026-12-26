@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
 use bitcoin::{address::NetworkUnchecked, Address, Txid};
 use zksync_types::via_wallet::{SystemWalletsDetails, WalletInfo, WalletRole};
@@ -9,7 +11,7 @@ use crate::{
     types::{FullInscriptionMessage, UpdateBridge},
 };
 
-/// Count instructions before comparing addresses. An identical second approval also conflicts.
+/// Only valid instructions compete. An identical second approval also conflicts.
 #[derive(Default)]
 enum Candidates<T> {
     #[default]
@@ -32,6 +34,10 @@ impl<T> Candidates<T> {
 }
 
 impl BitcoinInscriptionIndexer {
+    fn wallet_address(&self, role: WalletRole, raw: Address<NetworkUnchecked>) -> Option<Address> {
+        raw.require_network(self.client.get_network()).ok().filter(|address| role.accepts(address))
+    }
+
     /// Only the final block of a scan may contain wallet instructions.
     /// `None` lets the scan continue.
     /// Any instruction ends it, even one that changes no wallet.
@@ -49,12 +55,18 @@ impl BitcoinInscriptionIndexer {
         for message in messages {
             match message {
                 FullInscriptionMessage::UpdateGovernance(m) => {
-                    let address = m.input.address.assume_checked_ref();
-                    governance.add(WalletRole::Gov, height, (m.common.tx_id, address));
+                    if let Some(address) =
+                        self.wallet_address(WalletRole::Gov, m.input.address.clone())
+                    {
+                        governance.add(WalletRole::Gov, height, (m.common.tx_id, address));
+                    }
                 }
                 FullInscriptionMessage::UpdateSequencer(m) => {
-                    let address = m.input.address.assume_checked_ref();
-                    sequencer.add(WalletRole::Sequencer, height, (m.common.tx_id, address));
+                    if let Some(address) =
+                        self.wallet_address(WalletRole::Sequencer, m.input.address.clone())
+                    {
+                        sequencer.add(WalletRole::Sequencer, height, (m.common.tx_id, address));
+                    }
                 }
                 FullInscriptionMessage::UpdateBridge(m) => {
                     // A proposal can be approved again after switching away. Keep the approval ID.
@@ -78,16 +90,15 @@ impl BitcoinInscriptionIndexer {
             (WalletRole::Sequencer, &self.wallets.sequencer, sequencer),
         ] {
             if let Candidates::One((txid, address)) = candidates {
-                if current != address {
-                    changes.0.insert(role, single(txid, address.clone()));
+                if current != &address {
+                    changes.0.insert(role, single(txid, address));
                 }
             }
         }
         if let Candidates::One((txid, address, verifiers)) = bridge {
             if address != self.wallets.bridge {
-                let addresses = verifiers.into_iter().map(Address::assume_checked).collect();
                 changes.0.insert(WalletRole::Bridge, single(txid, address));
-                changes.0.insert(WalletRole::Verifier, WalletInfo { addresses, txid });
+                changes.0.insert(WalletRole::Verifier, WalletInfo { addresses: verifiers, txid });
             }
         }
         Ok(Some(changes))
@@ -99,31 +110,37 @@ impl BitcoinInscriptionIndexer {
         approval: &UpdateBridge,
         branch: &mut Branch,
         body: &bitcoin::Block,
-    ) -> anyhow::Result<Option<(Address, Vec<Address<NetworkUnchecked>>)>> {
+    ) -> anyhow::Result<Option<(Address, Vec<Address>)>> {
         let txid = approval.input.proposal_tx_id;
         let height = approval.common.block_height;
-        let (block, message) =
-            self.client.mined_message(branch, txid, Some(body)).await.with_context(|| {
-                format!(
-                    "Cannot verify bridge proposal {txid} at Bitcoin block {height} (normalized approval ID {})",
-                    approval.common.tx_id
-                )
-            })?;
-        if block.height > height {
-            tracing::warn!(%txid, height, proposal_height = block.height, "Late bridge proposal");
-            return Ok(None);
-        }
-        let Some(FullInscriptionMessage::UpdateBridgeProposal(proposal)) = message else {
-            tracing::warn!(%txid, height, "Approved transaction contains no bridge proposal");
+        let messages = self
+            .approved_messages(branch, body, &approval.common, txid)
+            .await
+            .context("Cannot verify bridge proposal")?;
+        let Some(FullInscriptionMessage::UpdateBridgeProposal(proposal)) =
+            messages.into_iter().next()
+        else {
             return Ok(None);
         };
         let input = proposal.input;
-        let network = self.client.get_network();
-        let Ok(address) = input.bridge_musig2_address.require_network(network) else {
-            tracing::warn!("Ignoring bridge proposal for another network");
+        let Some(address) = self.wallet_address(WalletRole::Bridge, input.bridge_musig2_address)
+        else {
+            tracing::warn!(%txid, height, "Invalid bridge address");
             return Ok(None);
         };
-        Ok(Some((address, input.verifier_p2wpkh_addresses)))
+        let members = input
+            .verifier_p2wpkh_addresses
+            .into_iter()
+            .map(|raw| self.wallet_address(WalletRole::Verifier, raw))
+            .collect::<Option<Vec<_>>>();
+        let Some(members) = members.filter(|members| {
+            let mut seen = HashSet::new();
+            !members.is_empty() && members.iter().all(|member| seen.insert(member))
+        }) else {
+            tracing::warn!(%txid, height, "Invalid bridge verifier set");
+            return Ok(None);
+        };
+        Ok(Some((address, members)))
     }
 }
 

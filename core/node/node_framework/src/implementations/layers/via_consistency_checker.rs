@@ -1,28 +1,20 @@
-use via_consistency_checker::ConsistencyChecker;
-
-use crate::{
-    implementations::resources::{
+use crate::implementations::resources::{
         healthcheck::AppHealthCheckResource,
         pools::{MasterPool, PoolResource},
         via_btc_client::BtcClientResource,
-        via_system_wallet::ViaSystemWalletsResource,
-    },
+};
+use crate::{
     service::StopReceiver,
     task::{Task, TaskId},
     wiring_layer::{WiringError, WiringLayer},
     FromContext, IntoContext,
 };
 
-/// Wiring layer for the `ConsistencyChecker` (used by the external node).
-#[derive(Debug)]
-pub struct ViaConsistencyCheckerLayer {
-    max_batches_to_recheck: u32,
-}
+use via_consistency_checker::ConsistencyChecker;
 
 #[derive(Debug, FromContext)]
 #[context(crate = crate)]
 pub struct Input {
-    pub system_wallets_resource: ViaSystemWalletsResource,
     pub btc_client_resource: BtcClientResource,
     pub master_pool: PoolResource<MasterPool>,
     #[context(default)]
@@ -34,6 +26,12 @@ pub struct Input {
 pub struct Output {
     #[context(task)]
     pub consistency_checker: ConsistencyChecker,
+}
+
+/// Wiring layer for the `ConsistencyChecker` (used by the external node).
+#[derive(Debug)]
+pub struct ViaConsistencyCheckerLayer {
+    max_batches_to_recheck: u32,
 }
 
 impl ViaConsistencyCheckerLayer {
@@ -60,13 +58,11 @@ impl WiringLayer for ViaConsistencyCheckerLayer {
         let singleton_pool = input.master_pool.get_singleton().await?;
 
         let consistency_checker = ConsistencyChecker::new(
-            input.system_wallets_resource.0.sequencer.clone(),
             "celestia".into(),
             btc_client,
             self.max_batches_to_recheck,
             singleton_pool,
-        )
-        .map_err(WiringError::Internal)?;
+        );
         input
             .app_health
             .0

@@ -76,6 +76,9 @@ impl WiringLayer for BtcClientLayer {
         };
         let mut btc_client_resource = BtcClientResource::new(client(None)?);
         if let Some(wallet) = self.wallets.btc_sender {
+            btc_client_resource.sender_observer = client(Some(wallet.address.clone()))
+                .inspect_err(|_| tracing::warn!("Cannot initialize the inscription observer client"))
+                .ok();
             btc_client_resource =
                 btc_client_resource.with_btc_sender(client(Some(wallet.address))?);
         }

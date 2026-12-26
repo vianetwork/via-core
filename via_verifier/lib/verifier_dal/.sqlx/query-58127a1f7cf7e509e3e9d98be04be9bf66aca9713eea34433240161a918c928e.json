@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                *\n            FROM\n                via_btc_inscriptions_request_history\n            WHERE\n                inscription_request_id = $1\n            ORDER BY\n                id DESC\n            LIMIT\n                1\n            ",
+  "query": "\n                SELECT id, commit_tx_id, reveal_tx_id, signed_commit_tx, signed_reveal_tx,\n                       actual_fees, sent_at_block, confirmed_at, created_at\n                FROM via_btc_inscriptions_request_history\n                WHERE inscription_request_id = $1\n                LIMIT 2\n                ",
   "describe": {
     "columns": [
       {
@@ -20,22 +20,22 @@
       },
       {
         "ordinal": 3,
-        "name": "inscription_request_id",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 4,
         "name": "signed_commit_tx",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "signed_reveal_tx",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "actual_fees",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "sent_at_block",
         "type_info": "Int8"
       },
       {
@@ -45,17 +45,7 @@
       },
       {
         "ordinal": 8,
-        "name": "sent_at_block",
-        "type_info": "Int8"
-      },
-      {
-        "ordinal": 9,
         "name": "created_at",
-        "type_info": "Timestamp"
-      },
-      {
-        "ordinal": 10,
-        "name": "updated_at",
         "type_info": "Timestamp"
       }
     ],
@@ -73,10 +63,8 @@
       false,
       false,
       true,
-      false,
-      false,
       false
     ]
   },
-  "hash": "110825e736943e4ef68110e8d7af3af3edce16051e8987a27ea207bfe9b65502"
+  "hash": "58127a1f7cf7e509e3e9d98be04be9bf66aca9713eea34433240161a918c928e"
 }

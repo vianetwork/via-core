@@ -5,19 +5,19 @@ use anyhow::Context;
 
 use tokio::sync::watch;
 use via_btc_client::{
-    client::CheckpointStatus,
-    indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
+    client::{ActiveCheckpoint, CheckpointStatus},
+    indexer::{BitcoinInscriptionIndexer, ScannedBlocks, UpgradeScanMode, WithdrawalScanMode},
 };
 use via_musig2::{transaction_builder::TransactionBuilder, types::TransactionBuilderConfig};
 use via_verifier_dal::{
-    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    via_indexer_dal::{ViaIndexerDal, WatchPositions, BTC_WATCH_OWNER},
     Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_types::{
     protocol_version::check_if_supported_sequencer_version,
     withdrawal_observation::WithdrawalObservation,
 };
-use zksync_types::btc_block::ReplacedBlock;
+use zksync_types::btc_block::{ReplacedBlock, ScanCheckpoint};
 use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
 
 use crate::{message_processors::MessageProcessorError, metrics::METRICS};
@@ -32,7 +32,8 @@ pub struct VerifierBtcWatch {
     pool: ConnectionPool<Verifier>,
     withdrawal_builder: TransactionBuilder,
     withdrawal_fulfillment: Option<WithdrawalFulfillment>,
-    proof_gap: Option<Box<message_processors::ProofContinuityGap>>,
+    // Retry a known gap on restart, without replaying it on every payment poll.
+    proofs_paused: bool,
 }
 
 struct WithdrawalFulfillment {
@@ -58,11 +59,11 @@ impl VerifierBtcWatch {
         let withdrawal_builder = TransactionBuilder::new(indexer.client().clone())?;
         Ok(Self {
             config,
-            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Required),
+            indexer,
             pool,
             withdrawal_builder,
             withdrawal_fulfillment: None,
-            proof_gap: None,
+            proofs_paused: false,
         })
     }
 
@@ -146,28 +147,72 @@ impl VerifierBtcWatch {
         Ok(())
     }
 
+    async fn open(&self, saved: ScanCheckpoint) -> anyhow::Result<ActiveCheckpoint> {
+        match self.indexer.client().check_checkpoint(saved).await? {
+            CheckpointStatus::Active(start) => Ok(start),
+            CheckpointStatus::Replaced(block) => Err(block.replaced()),
+        }
+    }
+
+    /// Both saved positions must stay active, whichever one the next scan continues from.
+    async fn open_scan(
+        &self,
+        positions: WatchPositions,
+    ) -> anyhow::Result<(ScanCheckpoint, ActiveCheckpoint)> {
+        let proof = positions.proof;
+        let start = self.open(proof).await?;
+        let Some(payments) = positions.payments else { return Ok((proof, start)) };
+        let ahead = self.open(payments).await?;
+        if self.proofs_paused {
+            return Ok((payments, ahead));
+        }
+        let end = start.end_height(self.config.block_confirmations, L1_BLOCKS_CHUNK);
+        if end < payments.block.height {
+            return Ok((proof, start));
+        }
+        // Rejoining keeps only the furthest late proposal.
+        // Both positions must lie on one active path before the nearer one can be dropped.
+        let (near, far) = if proof.through().height < payments.through().height {
+            (proof.through(), payments.through())
+        } else {
+            (payments.through(), proof.through())
+        };
+        let joined = ScanCheckpoint { block: proof.block, required: Some(far) };
+        let start = self.open(joined).await?;
+        start
+            .check_saved_headers(vec![(near.height.into(), near.hash.to_string())])
+            .map_err(|_| near.replaced())?;
+        Ok((joined, start))
+    }
+
     async fn loop_iteration(
         &mut self,
         storage: &mut Connection<'_, Verifier>,
     ) -> Result<(), MessageProcessorError> {
         let mut tx = BTC_WATCH_OWNER.begin(storage).await?;
-        let Some(saved) = tx.via_indexer_dal().ready_watch_checkpoint().await? else {
-            tx.commit().await?;
-            return Ok(());
-        };
-
-        // A proof gap pauses ingestion until restart. A replaced checkpoint still blocks withdrawals.
-        let status = self.indexer.client().check_checkpoint(saved).await?;
-        let start = match status {
-            CheckpointStatus::Active(start) => start,
-            CheckpointStatus::Replaced(block) => {
-                ViaIndexerDal::commit_displacement(tx, block).await?;
-                return Err(block.replaced().into());
-            }
-        };
-        if self.proof_gap.is_some() {
+        if tx.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return tx.commit().await.map_err(Into::into);
         }
+        let positions = tx
+            .via_indexer_dal()
+            .watch_positions()
+            .await?
+            .context("Bitcoin watch has no checkpoint. Preserve state and reconcile.")?;
+        METRICS.proof_continuity_blocked.set(i64::from(positions.payments.is_some()));
+
+        let (saved, start) = match self.open_scan(positions).await {
+            Ok(opened) => opened,
+            Err(err) => {
+                if let Some(&ReplacedBlock(block)) = err.downcast_ref() {
+                    ViaIndexerDal::commit_displacement(tx, block).await?;
+                }
+                return Err(err.into());
+            }
+        };
+        // A proof gap leaves proofs behind while payments continue.
+        // After a restart, proofs are retried up to the saved payments before payments continue.
+        let reads_proofs = positions.payments.is_none() || !self.proofs_paused;
+        let reads_payments = positions.payments.is_none() || self.proofs_paused;
         if let Some(version) =
             tx.via_protocol_versions_dal().latest_protocol_semantic_version().await?
         {
@@ -176,10 +221,12 @@ impl VerifierBtcWatch {
         }
         let height = saved.block.height;
         let wallets = tx.via_indexer_dal().wallets_at(height).await?;
-        if self
-            .withdrawal_fulfillment
-            .as_ref()
-            .is_some_and(|policy| policy.config.bridge_address != wallets.bridge)
+        // Replaying proofs uses historical wallets, which can predate a bridge rotation.
+        if reads_payments
+            && self
+                .withdrawal_fulfillment
+                .as_ref()
+                .is_some_and(|policy| policy.config.bridge_address != wallets.bridge)
         {
             return Err(anyhow::anyhow!(
                 "Withdrawal fulfillment wallet differs from the current bridge wallet"
@@ -188,6 +235,10 @@ impl VerifierBtcWatch {
         }
 
         let end = start.end_height(self.config.block_confirmations, L1_BLOCKS_CHUNK);
+        let end = match positions.payments {
+            Some(payments) if reads_proofs => end.min(payments.block.height),
+            _ => end,
+        };
         let hint_end = if end < saved.through().height { height } else { end };
         let Some((limit, rows)) = tx.via_l1_block_dal().scan_headers(height, hint_end).await?
         else {
@@ -199,7 +250,8 @@ impl VerifierBtcWatch {
         // Invalidation stays locked if the scan must roll back before recording a stop.
         tx.via_indexer_dal().lock_withdrawal_invalidation().await?;
         let wallet = wallets.bridge.script_pubkey();
-        let pending = if self.withdrawal_fulfillment.is_some() {
+        // An unread proof can still invalidate the source of a payment seen during a gap.
+        let pending = if self.withdrawal_fulfillment.is_some() && positions.payments.is_none() {
             tx.via_withdrawal_dal().pending_withdrawal_observations(wallet.as_bytes()).await?
         } else {
             Vec::new()
@@ -209,10 +261,13 @@ impl VerifierBtcWatch {
         let rechecks_saved = end > height || !pending.is_empty();
         let mut owner = None;
         let mut tx = if rechecks_saved { owner.insert(tx).start_transaction().await? } else { tx };
+        let mut progress = metrics::ScanProgress::new();
         let staged: Result<_, MessageProcessorError> = async {
-            tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet.as_bytes()).await?;
-            let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
+            if reads_payments {
+                tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet.as_bytes()).await?;
+            }
             if end <= height {
+                let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
                 if confirmed > 0 {
                     // Detector rows may arrive between scans while fulfillment continues.
                     let through = tip.min(saved.through().height);
@@ -229,31 +284,55 @@ impl VerifierBtcWatch {
                 return Ok((None, confirmed));
             }
 
-            self.indexer.update_system_wallets(wallets);
-            let mut scan = self.indexer.scan(start, end).await?;
-            message_processors::process_upgrades(&mut tx, &scan.messages, self.indexer.client())
-                .await?;
-            let deposits = message_processors::store_deposits(&mut tx, &scan.messages).await?;
-            let gap = match message_processors::process_verifier_messages(
-                &mut tx,
-                &scan.messages,
-                &mut self.indexer,
-            )
-            .await
-            {
-                Ok(()) => {
-                    let messages = std::mem::take(&mut scan.messages);
-                    message_processors::observe_withdrawals(&mut tx, messages).await?;
-                    None
-                }
-                Err(MessageProcessorError::ProofContinuityGap(gap)) => Some(gap),
-                Err(err) => return Err(err),
+            let upgrades =
+                if reads_proofs { UpgradeScanMode::Required } else { UpgradeScanMode::Ignore };
+            let withdrawals = if reads_payments {
+                WithdrawalScanMode::Required
+            } else {
+                WithdrawalScanMode::Ignore
             };
+            let mut indexer = self.indexer.clone().with_withdrawal_mode(withdrawals);
+            indexer.update_system_wallets(wallets);
+            let mut scan = indexer.scan(start, end, upgrades).await?;
+            // Proof and vote writes require a matching source header, even after a sparse import.
+            tx.via_indexer_dal().store_watch_headers(scan.checkpoint, &scan.verified, rows).await?;
+            let mut deposits = 0;
+            let mut gap = None;
+            if reads_proofs {
+                let mut proofs = tx.start_transaction().await?;
+                match stage_proofs(&mut proofs, &mut indexer, &mut scan, positions, &mut progress)
+                    .await
+                {
+                    Ok(stored) => {
+                        proofs.commit().await?;
+                        deposits = stored;
+                    }
+                    Err(MessageProcessorError::ProofContinuityGap(found)) => {
+                        proofs
+                            .rollback()
+                            .await
+                            .with_context(|| format!("Rolling back proofs blocked by {found}"))?;
+                        progress.clear();
+                        gap = Some(found);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if reads_payments {
+                let messages = std::mem::take(&mut scan.messages);
+                message_processors::observe_withdrawals(&mut tx, messages).await?;
+                if gap.is_some() || !reads_proofs {
+                    tx.via_indexer_dal().advance_payments(scan.checkpoint, &scan.wallets).await?;
+                }
+            }
 
+            // A replacement proof in this scan can invalidate a payment reaching maturity now.
+            let confirmed = if gap.is_none() && positions.payments.is_none() {
+                self.reconcile_withdrawals(&mut tx, tip, pending).await?
+            } else {
+                0
+            };
             // A proof on a discarded fork must not pause the verifier until restart.
-            tx.via_indexer_dal()
-                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
-                .await?;
             let mut minimum_tip =
                 u64::from(scan.checkpoint.block.height) + self.config.block_confirmations;
             // Fulfillment records its accepted tip independently of scan depth.
@@ -264,16 +343,8 @@ impl VerifierBtcWatch {
                 .client()
                 .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
                 .await?;
-            if let Some(gap) = gap {
-                tx.rollback()
-                    .await
-                    .with_context(|| format!("Rolling back scan blocked by {gap}"))?;
-                METRICS.proof_continuity_blocked.set(1);
-                self.proof_gap = Some(gap.clone());
-                return Err(MessageProcessorError::ProofContinuityGap(gap));
-            }
             tx.commit().await?;
-            Ok((Some((scan, deposits)), confirmed))
+            Ok((Some((scan, deposits, gap)), confirmed))
         }
         .await;
         if let Some(owner) = owner {
@@ -288,14 +359,33 @@ impl VerifierBtcWatch {
             }
         }
         let (scanned, confirmed) = staged?;
+        for (stage, value) in progress {
+            METRICS.inscriptions_processed[&stage].set(value);
+        }
         METRICS.withdrawal_confirmed.inc_by(confirmed);
-        let Some((scan, deposits)) = scanned else { return Ok(()) };
+        let Some((scan, deposits, gap)) = scanned else { return Ok(()) };
         let last = scan.checkpoint.block;
         METRICS.deposit.inc_by(deposits);
-        for wallet in scan.changed_wallets() {
-            METRICS.system_wallets[&wallet].inc();
+        // Replaying proofs rereads wallet changes already counted with the payments.
+        if reads_payments {
+            for wallet in scan.changed_wallets() {
+                METRICS.system_wallets[&wallet].inc();
+            }
+        }
+        if let Some(gap) = gap {
+            METRICS.proof_continuity_blocked.set(1);
+            self.proofs_paused = true;
+            return Err(MessageProcessorError::ProofContinuityGap(gap));
+        }
+        if reads_proofs {
+            self.proofs_paused = false;
+            if positions.payments.is_some_and(|paid| last == paid.block) {
+                METRICS.proof_continuity_blocked.set(0);
+            }
         }
         tracing::info!(
+            reads_proofs,
+            reads_payments,
             "The verifier processed Bitcoin blocks from {} to {}",
             height + 1,
             last.height
@@ -306,4 +396,21 @@ impl VerifierBtcWatch {
     fn module_name() -> &'static str {
         "via_btc_watch"
     }
+}
+
+/// A missing proof must undo every effect that relies on complete history, including the position.
+async fn stage_proofs(
+    storage: &mut Connection<'_, Verifier>,
+    indexer: &mut BitcoinInscriptionIndexer,
+    scan: &mut ScannedBlocks,
+    positions: WatchPositions,
+    progress: &mut metrics::ScanProgress,
+) -> Result<u64, MessageProcessorError> {
+    storage.via_indexer_dal().advance_proofs(positions, scan.checkpoint, &scan.wallets).await?;
+    let upgrades = std::mem::take(&mut scan.upgrades);
+    message_processors::process_upgrades(storage, upgrades, progress).await?;
+    let deposits = message_processors::store_deposits(storage, &scan.messages).await?;
+    message_processors::process_verifier_messages(storage, &scan.messages, indexer, progress)
+        .await?;
+    Ok(deposits)
 }

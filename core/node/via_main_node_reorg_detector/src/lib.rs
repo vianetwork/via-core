@@ -62,10 +62,10 @@ impl ViaMainNodeReorgDetector {
         // Committed detection remains visible if soft recovery is interrupted.
         // A fresh transaction rereads pending work under the owner, including after restart.
         if let Some((height, batch)) = reorg {
-            anyhow::ensure!(
-                batch == 0,
-                "Bitcoin recovery stopped at block {height}. Batch {batch} requires reconciliation."
-            );
+            if batch != 0 {
+                METRICS.reorg_type[&ReorgType::Hard].set(height as usize);
+                anyhow::bail!("Bitcoin recovery stopped at block {height}. Batch {batch} requires reconciliation.");
+            }
             self.complete_soft_reorg(&mut storage).await?;
         }
         Ok(())
@@ -76,6 +76,7 @@ impl ViaMainNodeReorgDetector {
     async fn fail_iteration<T>(tx: Connection<'_, Core>, err: anyhow::Error) -> anyhow::Result<T> {
         if let Some(ReplacedBlock(block)) = err.downcast_ref() {
             ViaIndexerDal::commit_displacement(tx, *block).await?;
+            METRICS.reorg_type[&ReorgType::Hard].set(block.height as usize);
         }
         Err(err)
     }
@@ -130,10 +131,6 @@ impl ViaMainNodeReorgDetector {
             Some(block) => result.context(ReplacedBlock(block))?,
             None => result?,
         };
-        if batch != 0 {
-            tracing::warn!("Hard reorg detected: affects L1 batch {batch} from block {start}");
-            METRICS.reorg_type[&ReorgType::Hard].set(start as usize);
-        }
         Ok(Some((start, batch)))
     }
 
@@ -147,12 +144,23 @@ impl ViaMainNodeReorgDetector {
             .read_checkpoint("via_btc_watch")
             .await?
             .context("Bitcoin recovery stopped. Missing reader checkpoint.")?;
-        saved.ensure_unaffected(first_removed_height)?;
+        if let Err(error) = saved.ensure_unaffected(first_removed_height) {
+            // The reader can record a displaced checkpoint before the detector sees any batch.
+            METRICS.reorg_type[&ReorgType::Hard].set(first_removed_height as usize);
+            return Err(error);
+        }
         if let Err(err) = self.btc_client.confirm_progress(Some(saved), saved, 0).await {
             return Self::fail_iteration(transaction, err).await;
         }
         transaction.via_indexer_dal().ensure_watch_coverage(Some(saved.block.height)).await?;
         let canonical_boundary = first_removed_height - 1;
+        let boundary = transaction
+            .via_l1_block_dal()
+            .recovery_boundary(canonical_boundary, self.config.reorg_window())
+            .await?;
+        if boundary.block != saved.through() {
+            self.btc_client.confirm_checkpoint(boundary).await?;
+        }
         transaction.via_l1_block_dal().delete_l1_blocks(canonical_boundary).await?;
         transaction.via_l1_block_dal().delete_l1_reorg(canonical_boundary).await?;
         // Sparse headers can hide a fork before the first mismatch. Only the scanned prefix is proved.
@@ -163,6 +171,7 @@ impl ViaMainNodeReorgDetector {
             .list_l1_batches_with_priority_txs(first_unread.try_into()?)
             .await?;
         if let Some(batch) = affected {
+            METRICS.reorg_type[&ReorgType::Hard].set(first_removed_height as usize);
             anyhow::bail!(
                 "Bitcoin recovery stopped. Checkpoint {}, first header mismatch {first_removed_height}. \
                  An executed priority transaction needs reconciliation (batch {batch}, zero if unassigned).",
@@ -203,6 +212,7 @@ mod tests {
             Some(ScanCheckpoint::at(3, hash)),
             Some(dependent),
         ] {
+            METRICS.reorg_type[&ReorgType::Hard].set(0);
             let pool = ConnectionPool::<Core>::test_pool().await;
             let mut storage = pool.connection().await?;
             if let Some(position) = saved {
@@ -221,11 +231,23 @@ mod tests {
                     || error.to_string().contains("Saved work")
             );
             assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((3, 0)));
+            let expected = if saved.is_some_and(|s| s.through().height >= 3) { 3 } else { 0 };
+            assert_eq!(METRICS.reorg_type[&ReorgType::Hard].get(), expected);
             assert_eq!(
                 storage.via_l1_block_dal().get_last_l1_block().await?,
                 Some((3, hash.to_string()))
             );
         }
+        let pool = ConnectionPool::<Core>::test_pool().await;
+        let mut storage = pool.connection().await?;
+        let tx = BTC_WATCH_OWNER.begin(&mut storage).await?;
+        let replaced = BitcoinBlock { height: 7, hash };
+        let err = ViaMainNodeReorgDetector::fail_iteration::<()>(tx, replaced.replaced())
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast::<ReplacedBlock>()?.0, replaced);
+        assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((7, 0)));
+        assert_eq!(METRICS.reorg_type[&ReorgType::Hard].get(), 7);
         Ok(())
     }
 }

@@ -633,10 +633,7 @@ impl MessageParser {
         ))
     }
 
-    #[instrument(
-        skip(self, instructions, common_fields),
-        target = "bitcoin_indexer::parser"
-    )]
+    #[instrument(skip(self, instructions, common_fields), target = "bitcoin_indexer::parser")]
     fn parse_update_bridge_proposal_message(
         &self,
         instructions: &[Instruction],
@@ -646,36 +643,16 @@ impl MessageParser {
             return None;
         }
 
-        // network unchecked is required to enable serde serialization and deserialization on the library structs
-        let verifier_p2wpkh_addresses = instructions[1..instructions.len() - 2]
-            .iter()
-            .filter_map(|instr| {
-                if let Instruction::PushBytes(bytes) = instr {
-                    std::str::from_utf8(bytes.as_bytes())
-                        .ok()
-                        .and_then(|s| s.parse::<Address<NetworkUnchecked>>().ok())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        debug!(
-            "Parsed {} verifier addresses",
-            verifier_p2wpkh_addresses.len()
-        );
-
-        let bridge_musig2_address = instructions.get(instructions.len() - 2).and_then(|instr| {
-            if let Instruction::PushBytes(bytes) = instr {
-                std::str::from_utf8(bytes.as_bytes())
-                    .ok()
-                    .and_then(|s| s.parse::<Address<NetworkUnchecked>>().ok())
-            } else {
-                None
-            }
-        })?;
-
-        debug!("Parsed bridge address");
+        let [_, _, members @ .., bridge, end] = instructions else { return None };
+        if members.is_empty() || end.opcode()? != bitcoin::opcodes::all::OP_ENDIF {
+            return None;
+        }
+        let address = |field: &Instruction<'_>| {
+            std::str::from_utf8(field.push_bytes()?.as_bytes()).ok()?.parse().ok()
+        };
+        // Dropping one malformed member would give a different set authority over the bridge.
+        let verifier_p2wpkh_addresses = members.iter().map(address).collect::<Option<Vec<_>>>()?;
+        let bridge_musig2_address = address(bridge)?;
 
         Some(FullInscriptionMessage::UpdateBridgeProposal(
             UpdateBridgeProposal {
@@ -931,10 +908,18 @@ impl MessageParser {
         // Governance reads only the first OP_RETURN and skips one byte after the tag.
         // Proposal IDs occupy the next 32 bytes. Addresses use the entire remainder.
         let output = tx.output.iter().find(|out| out.script_pubkey.is_op_return())?;
-        let data = output.script_pubkey.as_bytes().get(2..)?;
+        // A P2WSH governance address makes the payload long enough to need OP_PUSHDATA1.
+        let mut instructions = output.script_pubkey.instructions_minimal();
+        let push = instructions.nth(1)?.ok()?;
+        let data = push.push_bytes()?.as_bytes();
         let payload = |tag: &[u8]| data.strip_prefix(tag)?.get(1..);
         let proposal = |tag| Txid::from_slice(payload(tag)?.get(..32)?).ok();
-        let address = |tag| Address::from_str(std::str::from_utf8(payload(tag)?).ok()?).ok();
+        let address = |tag| {
+            if instructions.clone().next().is_some() {
+                return None;
+            }
+            Address::from_str(std::str::from_utf8(payload(tag)?).ok()?).ok()
+        };
         let inputs = || tx.input.iter().map(|input| input.previous_output).collect();
         let common = || {
             Some(CommonFields {

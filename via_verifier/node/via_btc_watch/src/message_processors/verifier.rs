@@ -9,18 +9,19 @@ use via_verifier_types::utils::convert_txid_to_h256;
 use zksync_types::H256;
 
 use super::{MessageProcessorError, ProofContinuityGap};
-use crate::metrics::{InscriptionStage, METRICS};
+use crate::metrics::{InscriptionStage, ScanProgress};
 
 pub(crate) async fn process_verifier_messages(
     storage: &mut Connection<'_, Verifier>,
     msgs: &[FullInscriptionMessage],
     indexer: &mut BitcoinInscriptionIndexer,
+    progress: &mut ScanProgress,
 ) -> Result<(), MessageProcessorError> {
     // A vote can refer to a proof seen earlier in this scan.
     for msg in msgs {
         match msg {
             FullInscriptionMessage::ProofDAReference(proof) => {
-                process_proof(storage, indexer, proof).await?;
+                process_proof(storage, indexer, proof, progress).await?;
             }
             FullInscriptionMessage::ValidatorAttestation(vote) => {
                 let hash = vote
@@ -51,8 +52,7 @@ pub(crate) async fn process_verifier_messages(
                         Some((vote.common.block_height, hash)),
                     )
                     .await?;
-                tracing::info!("New vote found for L1 batch {batch:?}");
-                METRICS.inscriptions_processed[&InscriptionStage::Vote].set(batch.0 as usize);
+                progress.insert(InscriptionStage::Vote, batch.0 as usize);
 
                 if tx
                     .via_votes_dal()
@@ -63,10 +63,9 @@ pub(crate) async fn process_verifier_messages(
                     )
                     .await?
                 {
-                    METRICS.inscriptions_processed[&InscriptionStage::Finalized]
-                        .set(batch.0 as usize);
+                    progress.insert(InscriptionStage::Finalized, batch.0 as usize);
                     tracing::info!(
-                        "Finalizing transaction {:?} for batch {batch:?}",
+                        "Staged finalization for transaction {:?} in batch {batch:?}",
                         convert_txid_to_h256(vote.common.tx_id)
                     );
                 }
@@ -82,6 +81,7 @@ async fn process_proof(
     storage: &mut Connection<'_, Verifier>,
     indexer: &mut BitcoinInscriptionIndexer,
     proof: &ProofDAReference,
+    progress: &mut ScanProgress,
 ) -> Result<(), MessageProcessorError> {
     let source_hash = proof
         .common
@@ -170,11 +170,10 @@ async fn process_proof(
             tx.via_votes_dal().delete_votable_transactions(keep).await?;
             tx.via_transactions_dal().reset_transactions(keep).await?;
             tx.commit().await?;
-            METRICS.inscriptions_processed[&InscriptionStage::Reorg].set(keep as usize);
+            progress.insert(InscriptionStage::Reorg, keep as usize);
         }
     }
 
-    METRICS.inscriptions_processed[&InscriptionStage::IndexedL1Batch].set(number as usize);
     storage
         .via_votes_dal()
         .insert_votable_transaction(
@@ -189,6 +188,6 @@ async fn process_proof(
             Some((source_height, source_hash)),
         )
         .await?;
-    tracing::info!("New votable transaction for L1 batch {number}");
+    progress.insert(InscriptionStage::IndexedL1Batch, number as usize);
     Ok(())
 }

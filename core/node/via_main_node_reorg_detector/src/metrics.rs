@@ -3,7 +3,7 @@ use vise::{Counter, EncodeLabelSet, EncodeLabelValue, Family, Gauge, Metrics};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EncodeLabelValue, EncodeLabelSet)]
 #[metrics(label = "stage", rename_all = "snake_case")]
 pub enum ReorgType {
-    /// A batch depends on the displaced branch. Recovery requires review.
+    /// Saved work depends on the displaced branch. Recovery requires review.
     Hard,
     /// Recovery discarded only headers above all consumed Bitcoin evidence.
     Soft,

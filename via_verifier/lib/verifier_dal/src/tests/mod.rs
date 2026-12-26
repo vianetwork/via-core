@@ -545,6 +545,45 @@ async fn concurrent_conflicting_first_starts_preserve_one_winner() {
     concurrent_store_admission(store_mode(false, "regtest", "g")).await;
 }
 
+#[tokio::test]
+async fn upgrade_batches_survive_migration_and_refuse_a_lossy_rollback() -> anyhow::Result<()> {
+    const DOWN: &str =
+        include_str!("../../migrations/20261226000000_upgrade_execution_batch.down.sql");
+    const UP: &str = include_str!("../../migrations/20261226000000_upgrade_execution_batch.up.sql");
+    let mut storage = create_test_connection().await;
+    let mut tx = storage.start_transaction().await?;
+    let version = via_verifier_types::protocol_version::get_sequencer_version();
+    let hash = H256::repeat_byte(3);
+    tx.via_protocol_versions_dal()
+        .save_protocol_version(version, &[1; 32], &[2; 32], hash.as_bytes(), &[4; 32])
+        .await?;
+    sqlx::Executor::execute(tx.conn(), DOWN).await?;
+    sqlx::query("UPDATE protocol_versions SET executed = TRUE").execute(tx.conn()).await?;
+    sqlx::Executor::execute(tx.conn(), UP).await?;
+    let execution = "SELECT executed, executed_l1_batch_number FROM protocol_versions";
+    let legacy: (bool, Option<i64>) = sqlx::query_as(execution).fetch_one(tx.conn()).await?;
+    assert_eq!(legacy, (true, None));
+    let mut versions = tx.via_protocol_versions_dal();
+    assert!(versions.mark_upgrade_as_executed(hash, 7).await.is_err());
+    let next = H256::repeat_byte(5);
+    versions.save_protocol_version(version, &[1; 32], &[2; 32], next.as_bytes(), &[4; 32]).await?;
+    assert!(versions.mark_upgrade_as_executed(hash, 8).await.is_err());
+    versions.mark_upgrade_as_executed(next, 8).await?;
+    let mut rollback = tx.start_transaction().await?;
+    let err = sqlx::Executor::execute(rollback.conn(), DOWN).await.unwrap_err();
+    assert!(err.to_string().contains("preserve the recorded upgrade execution batches"));
+    rollback.rollback().await?;
+    let retained: (bool, Option<i64>) = sqlx::query_as(execution).fetch_one(tx.conn()).await?;
+    assert_eq!(retained, (true, Some(8)));
+    tx.via_protocol_versions_dal()
+        .save_protocol_version(version, &[1; 32], &[2; 32], hash.as_bytes(), &[4; 32])
+        .await?;
+    let staged: (bool, Option<i64>) = sqlx::query_as(execution).fetch_one(tx.conn()).await?;
+    assert_eq!(staged, (false, None));
+    tx.rollback().await?;
+    Ok(())
+}
+
 const STORE_MODE_DOWN: &str =
     include_str!("../../migrations/20260925000000_proof_verification_store_mode.down.sql");
 const STORE_MODE_UP: &str =

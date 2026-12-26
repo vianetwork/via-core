@@ -18,9 +18,9 @@ impl BitcoinBlock {
         ReplacedBlock(self).into()
     }
 
-    pub fn check_detector(self, recorded: Option<String>) -> anyhow::Result<()> {
+    pub fn check_detector(self, recorded: &str) -> anyhow::Result<()> {
         ensure!(
-            recorded.is_some_and(|hash| hash.parse::<BlockHash>().ok() == Some(self.hash)),
+            recorded.parse::<BlockHash>().ok() == Some(self.hash),
             "Bitcoin detector and reader disagree at block {} ({}). Retry after header synchronization.",
             self.height,
             self.hash
@@ -52,18 +52,6 @@ impl ScanCheckpoint {
     /// An active checkpoint can still lack an eligible wallet rotation.
     pub fn is_caught_up(self, tip: u64, confirmations: u64) -> bool {
         tip.checked_sub(confirmations) == Some(u64::from(self.block.height))
-    }
-
-    /// The detector can see a saved dependency before it has a local header for it.
-    pub fn displaced_in(self, headers: &[(i64, BlockHash)]) -> Option<BitcoinBlock> {
-        [Some(self.block), self.required]
-            .into_iter()
-            .flatten()
-            .find(|saved| {
-                headers
-                    .iter()
-                    .any(|&(height, hash)| height == i64::from(saved.height) && hash != saved.hash)
-            })
     }
 
     pub fn into_storage(self) -> (i64, String, Option<i64>, Option<String>) {

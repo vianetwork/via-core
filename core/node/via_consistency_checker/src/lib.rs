@@ -4,39 +4,16 @@ use anyhow::Context as _;
 use bitcoin::{hashes::Hash, Address as BitcoinAddress, Txid};
 use serde::Serialize;
 use tokio::sync::watch;
-use via_btc_client::{
-    client::BitcoinClient, indexer::MessageParser, traits::BitcoinOps,
-    types::FullInscriptionMessage,
-};
+use via_btc_client::{client::BitcoinClient, types::FullInscriptionMessage};
 use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
-use zksync_eth_client::{ContractCallError, EnrichedClientError};
 use zksync_health_check::{Health, HealthStatus, HealthUpdater, ReactiveHealthCheck};
 use zksync_shared_metrics::{CheckerComponent, EN_METRICS};
-use zksync_types::{L1BatchNumber, H256};
+use zksync_types::{btc_block::BitcoinBlock, L1BatchNumber, H256};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 enum CheckError {
-    #[error("Web3 error communicating with L1")]
-    Web3(#[from] EnrichedClientError),
-    #[error("error calling L1 contract")]
-    ContractCall(#[from] ContractCallError),
-    /// Error that is caused by the main node providing incorrect information etc.
-    #[error("failed validating commit transaction")]
+    Unavailable(anyhow::Error),
     Validation(anyhow::Error),
-    /// Error that is caused by violating invariants internal to *this* node (e.g., not having expected data in Postgres).
-    #[error("internal error")]
-    Internal(anyhow::Error),
-}
-
-impl CheckError {
-    fn is_retriable(&self) -> bool {
-        match self {
-            Self::Web3(err) | Self::ContractCall(ContractCallError::EthereumGateway(err)) => {
-                err.is_retriable()
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Handler of life cycle events emitted by [`ConsistencyChecker`].
@@ -115,15 +92,9 @@ impl HandleConsistencyCheckerEvent for ConsistencyCheckerHealthUpdater {
     }
 }
 
-#[derive(Debug)]
-enum L1DataMismatchBehavior {
-    Log,
-}
-
 /// L1 commit data loaded from Postgres.
 #[derive(Debug)]
 struct LocalL1BatchCommitData {
-    // l1_batch: L1BatchWithMetadata,
     commit_tx_hash: H256,
 }
 
@@ -156,13 +127,11 @@ impl LocalL1BatchCommitData {
 
 #[derive(Debug)]
 pub struct ConsistencyChecker {
-    sequencer_address: BitcoinAddress,
     da_identifier: String,
     btc_client: Arc<BitcoinClient>,
     max_batches_to_recheck: u32,
     sleep_interval: Duration,
     event_handler: Box<dyn HandleConsistencyCheckerEvent>,
-    l1_data_mismatch_behavior: L1DataMismatchBehavior,
     pool: ConnectionPool<Core>,
     health_check: ReactiveHealthCheck,
 }
@@ -171,24 +140,21 @@ impl ConsistencyChecker {
     const DEFAULT_SLEEP_INTERVAL: Duration = Duration::from_secs(5);
 
     pub fn new(
-        sequencer_address: BitcoinAddress,
         da_identifier: String,
         btc_client: Arc<BitcoinClient>,
         max_batches_to_recheck: u32,
         pool: ConnectionPool<Core>,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let (health_check, health_updater) = ConsistencyCheckerHealthUpdater::new();
-        Ok(Self {
-            sequencer_address,
+        Self {
             da_identifier,
             btc_client,
             max_batches_to_recheck,
             sleep_interval: Self::DEFAULT_SLEEP_INTERVAL,
             event_handler: Box::new(health_updater),
-            l1_data_mismatch_behavior: L1DataMismatchBehavior::Log,
             pool,
             health_check,
-        })
+        }
     }
 
     /// Returns health check associated with this checker.
@@ -206,49 +172,32 @@ impl ConsistencyChecker {
         let commit_tx_hash = Txid::from_byte_array(hash_bytes);
         tracing::info!("Checking commit tx {commit_tx_hash} for L1 batch #{batch_number}");
 
-        let tx = self
+        let (block, message) = self
             .btc_client
-            .get_transaction(&commit_tx_hash)
+            .mined_inscription(commit_tx_hash)
             .await
-            .with_context(|| format!("receipt for tx {commit_tx_hash:?} not found on L1"))
-            .map_err(CheckError::Internal)?;
-
-        let mut parser = MessageParser::new(self.btc_client.config.network());
-        let inscriptions = parser.parse_system_transaction(&tx, 0, None);
-
-        if let Some(inscription) = inscriptions.into_iter().next() {
-            if let FullInscriptionMessage::L1BatchDAReference(msg) = inscription {
-                if msg.common.p2wpkh_address != Some(self.sequencer_address.clone()) {
-                    let err = anyhow::anyhow!(
-                        "Commit transaction {:?} was not signed by the expected sequencer address, batchNumber={}", commit_tx_hash, batch_number
-                        );
-                    return Err(CheckError::Validation(err));
-                }
-
-                if msg.input.l1_batch_index != batch_number {
-                    let err = anyhow::anyhow!(
-                        "Commit transaction {:?} does not contain the expected batchNumber, expected={}, found={}", commit_tx_hash, batch_number, msg.input.l1_batch_index
-                        );
-                    return Err(CheckError::Validation(err));
-                }
-
-                if msg.input.da_identifier != self.da_identifier {
-                    let err = anyhow::anyhow!(
-                        "Commit transaction {:?} does not contain expected `da_identifier`, expected={}, found={}", commit_tx_hash, self.da_identifier, msg.input.da_identifier
-                        );
-                    return Err(CheckError::Validation(err));
-                }
-
-                return Ok(());
-            }
-
-            let err = anyhow::anyhow!(
-                "Commit transaction {:?} does is not valid, data not found",
-                commit_tx_hash
-            );
-            return Err(CheckError::Validation(err));
+            .with_context(|| format!("Checking Bitcoin inclusion of {commit_tx_hash}"))
+            .map_err(CheckError::Unavailable)?;
+        let sequencer =
+            commitment_sequencer(&self.pool, block).await.map_err(CheckError::Unavailable)?;
+        let Some(FullInscriptionMessage::L1BatchDAReference(msg)) = message else {
+            return Err(CheckError::Validation(anyhow::anyhow!(
+                "Commit transaction {commit_tx_hash} has no batch inscription"
+            )));
+        };
+        if msg.common.p2wpkh_address != Some(sequencer) {
+            return Err(CheckError::Validation(anyhow::anyhow!(
+                "Unexpected sequencer for {commit_tx_hash} at Bitcoin height {}",
+                block.height
+            )));
         }
-
+        if msg.input.l1_batch_index != batch_number || msg.input.da_identifier != self.da_identifier
+        {
+            return Err(CheckError::Validation(anyhow::anyhow!(
+                "Commit transaction {commit_tx_hash} identifies batch {} on {}, expected {batch_number} on {}",
+                msg.input.l1_batch_index, msg.input.da_identifier, self.da_identifier
+            )));
+        }
         Ok(())
     }
 
@@ -340,17 +289,10 @@ impl ConsistencyChecker {
                 Err(CheckError::Validation(err)) => {
                     self.event_handler
                         .report_inconsistent_batch(batch_number, &err);
-                    match &self.l1_data_mismatch_behavior {
-                        L1DataMismatchBehavior::Log => {
-                            batch_number += 1; // We don't want to infinitely loop failing the check on the same batch
-                        }
-                    }
+                    batch_number += 1;
                 }
-                Err(err) if err.is_retriable() => {
-                    tracing::warn!(
-                        "Transient error while verifying L1 batch #{batch_number}; will retry after a delay: {:#}",
-                        anyhow::Error::from(err)
-                    );
+                Err(CheckError::Unavailable(err)) => {
+                    tracing::warn!("Retrying consistency check for L1 batch #{batch_number}: {err:#}");
                     if tokio::time::timeout(self.sleep_interval, stop_receiver.changed())
                         .await
                         .is_ok()
@@ -358,17 +300,38 @@ impl ConsistencyChecker {
                         break;
                     }
                 }
-                Err(other_err) => {
-                    let context =
-                        format!("failed verifying consistency of L1 batch #{batch_number}");
-                    return Err(anyhow::Error::from(other_err).context(context));
-                }
             }
         }
 
         tracing::info!("Stop signal received, consistency_checker is shutting down");
         Ok(())
     }
+}
+
+// A rotation authorizes the next block, including when a restart delayed this check.
+async fn commitment_sequencer(
+    pool: &ConnectionPool<Core>,
+    block: BitcoinBlock,
+) -> anyhow::Result<BitcoinAddress> {
+    let opening = block.height.checked_sub(1).context("Commitment cannot be in Bitcoin genesis")?;
+    let mut storage = pool.connection().await?;
+    let saved = storage
+        .via_indexer_dal()
+        .ready_watch_checkpoint()
+        .await?
+        .context("Bitcoin recovery in progress")?;
+    anyhow::ensure!(
+        saved.block.height >= block.height,
+        "Bitcoin reader has not reached block {}",
+        block.height
+    );
+    let rows = storage.via_l1_block_dal().list_l1_blocks(block.height.into(), 1).await?;
+    let (_, hash) = rows
+        .first()
+        .filter(|row| row.0 == i64::from(block.height))
+        .with_context(|| format!("Missing Bitcoin header at {}", block.height))?;
+    block.check_detector(hash)?;
+    Ok(storage.via_indexer_dal().wallets_at(opening).await?.sequencer)
 }
 
 /// Repeatedly polls the DB until there is an L1 batch with metadata. We may not have such a batch initially
@@ -402,4 +365,42 @@ async fn wait_for_l1_batch_with_metadata(
             .await
             .ok();
     }
+}
+
+#[tokio::test]
+async fn delayed_checks_use_the_sequencer_at_the_opening_of_the_mined_block() -> anyhow::Result<()>
+{
+    use bitcoin::{BlockHash, Network, ScriptBuf, WPubkeyHash};
+    use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWallets};
+
+    let pool = ConnectionPool::<Core>::test_pool().await;
+    let mut db = pool.connection().await?;
+    let address = |byte| {
+        let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]));
+        BitcoinAddress::from_script(&script, Network::Regtest).unwrap()
+    };
+    for (height, seq) in [(0, 1), (2, 2)] {
+        let wallets = SystemWallets {
+            sequencer: address(seq),
+            bridge: address(3),
+            governance: address(4),
+            verifiers: vec![address(5)],
+        };
+        db.via_indexer_dal().insert_wallets(&wallets.try_into()?, height).await?;
+    }
+    let rotation = ScanCheckpoint::at(2, BlockHash::from_byte_array([2; 32]));
+    let next = ScanCheckpoint::at(3, BlockHash::from_byte_array([3; 32]));
+    for block in [rotation.block, next.block] {
+        db.via_l1_block_dal().insert_l1_block(block.height.into(), block.hash.to_string()).await?;
+    }
+    db.via_indexer_dal().init_checkpoint("via_btc_watch", rotation).await?;
+    assert!(commitment_sequencer(&pool, next.block).await.is_err());
+    db.via_indexer_dal().advance_checkpoint("via_btc_watch", next, &Default::default()).await?;
+    assert_eq!(commitment_sequencer(&pool, next.block).await?, address(2));
+    assert_eq!(commitment_sequencer(&pool, rotation.block).await?, address(1));
+    let replaced = BitcoinBlock { hash: next.block.hash, ..rotation.block };
+    assert!(commitment_sequencer(&pool, replaced).await.is_err());
+    db.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
+    assert!(commitment_sequencer(&pool, rotation.block).await.is_err());
+    Ok(())
 }

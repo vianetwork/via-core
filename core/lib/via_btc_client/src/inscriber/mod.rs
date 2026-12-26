@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{collections::HashSet, future::Future, sync::Arc};
 
 use anyhow::{Context, Result};
 use bitcoin::{
@@ -15,15 +15,14 @@ use bitcoin::{
 use bitcoincore_rpc::RawTx;
 use secp256k1::Message;
 use tracing::{debug, info, instrument, warn};
-use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
+use zksync_types::btc_block::ScanCheckpoint;
 
 use crate::{
     client::BitcoinClient,
     inscriber::{
         fee::InscriberFeeCalculator,
         internal_type::{
-            CommitTxInputRes, CommitTxOutputRes, FinalTx, InscriberInfo, RevealTxInputRes,
-            RevealTxOutputRes,
+            CommitTxInputRes, CommitTxOutputRes, FinalTx, RevealTxInputRes, RevealTxOutputRes,
         },
         script_builder::InscriptionData,
     },
@@ -34,6 +33,10 @@ use crate::{
 
 mod fee;
 mod internal_type;
+pub use internal_type::InscriberInfo;
+mod manager;
+pub use manager::SignedInscription;
+pub mod observer;
 mod script_builder;
 pub mod test_utils;
 
@@ -121,13 +124,22 @@ impl Inscriber {
         input: &InscriptionMessage,
         recipient: Option<Recipient>,
     ) -> Result<InscriberInfo> {
+        self.prepare_with_reservations(input, recipient, HashSet::new()).await
+    }
+
+    async fn prepare_with_reservations(
+        &self,
+        input: &InscriptionMessage,
+        recipient: Option<Recipient>,
+        reserved: HashSet<OutPoint>,
+    ) -> Result<InscriberInfo> {
         let secp_ref = &self.signer.get_secp_ref();
         let internal_key = self.signer.get_internal_key()?;
         let network = self.client.get_network();
 
         let inscription_data = InscriptionData::new(input, secp_ref, internal_key, network)?;
 
-        let commit_tx_input_info = self.prepare_commit_tx_input().await?;
+        let commit_tx_input_info = self.prepare_commit_tx_input(reserved).await?;
 
         let commit_tx_output_info = self
             .prepare_commit_tx_output(
@@ -184,21 +196,13 @@ impl Inscriber {
         self.publish_inscription(input, inscriber_info).await
     }
 
-    /// Preparation may span wallet rotation.
-    /// Release reader ownership before broadcast.
-    pub async fn inscribe_at_checkpoint<Admission: Future<Output = Result<u64>>>(
-        &mut self,
-        request: &ViaBtcInscriptionRequest,
-        admit: impl FnOnce(Arc<dyn BitcoinOps>) -> Admission,
-    ) -> Result<(InscriberInfo, i64)> {
-        let bytes =
-            request.inscription_message.as_deref().context("Missing inscription payload")?;
-        let input = bincode::deserialize(bytes).context("Invalid inscription payload")?;
-        let prepared =
-            self.prepare_inscribe(&input, None).await.context("Preparing inscription")?;
-        let tip = i64::try_from(admit(self.client.clone()).await?)?;
-        let info = self.publish_inscription(input, prepared).await?;
-        Ok((info, tip))
+    // Keep the tip check lazy so the reader lock is acquired before the first RPC.
+    pub fn verified_tip(
+        &self,
+        saved: ScanCheckpoint,
+    ) -> impl Future<Output = Result<u64>> + 'static {
+        let client = self.client.clone();
+        async move { client.verified_tip(saved).await }
     }
 
     async fn publish_inscription(
@@ -212,7 +216,7 @@ impl Inscriber {
         )
         .await?;
 
-        self.insert_inscription_to_context(input, &inscriber_info)?;
+        self.insert_inscription_to_context(input, &inscriber_info);
 
         info!("Inscription process completed successfully");
         Ok(inscriber_info)
@@ -226,12 +230,7 @@ impl Inscriber {
     #[instrument(skip(self), target = "bitcoin_inscriber")]
     pub async fn sync_context_with_blockchain(&mut self) -> Result<()> {
         debug!("Syncing context with blockchain");
-        if self.context.fifo_queue.is_empty() {
-            debug!("Context queue is empty, no sync needed");
-            return Ok(());
-        }
-
-        while let Some(inscription) = self.context.fifo_queue.pop_front() {
+        while let Some(inscription) = self.context.fifo_queue.front() {
             let txid_ref = &inscription.fee_payer_ctx.fee_payer_utxo_txid;
             let res = self
                 .client
@@ -239,10 +238,9 @@ impl Inscriber {
                 .await?;
 
             if !res {
-                debug!("Transaction not confirmed, adding back to queue");
-                self.context.fifo_queue.push_front(inscription);
                 break;
             }
+            self.context.fifo_queue.pop_front();
         }
 
         debug!("Context sync completed");
@@ -250,7 +248,10 @@ impl Inscriber {
     }
 
     #[instrument(skip(self), target = "bitcoin_inscriber")]
-    async fn prepare_commit_tx_input(&self) -> Result<CommitTxInputRes> {
+    async fn prepare_commit_tx_input(
+        &self,
+        mut reserved: HashSet<OutPoint>,
+    ) -> Result<CommitTxInputRes> {
         debug!("Preparing commit transaction input");
         let mut commit_tx_inputs: Vec<TxIn> = Vec::new();
         let mut unlocked_value: Amount = Amount::ZERO;
@@ -260,82 +261,37 @@ impl Inscriber {
         let address_ref = &self.signer.get_p2wpkh_address()?;
         let mut utxos = self.client.fetch_utxos(address_ref).await?;
 
-        /*
-            adjust utxos list based on unconfirmed utxos in context
-
-            !!! Only Service should send transaction with this address otherwise it will cause a problem in this code !!!
-        */
-
-        let context_queue_len = self.context.fifo_queue.len();
-
-        let mut spent_utxos: HashMap<OutPoint, bool> = HashMap::new();
-
-        for i in 0..context_queue_len {
-            let inscription_req =
-                self.context.fifo_queue.get(i).ok_or_else(|| {
-                    anyhow::anyhow!("Failed to get inscription request from context")
-                })?;
-
-            let commit_input = inscription_req.commit_tx_input.clone();
-            let commit_input_count = commit_input.spent_utxo.len();
-
-            for j in 0..commit_input_count {
-                let tx_in = commit_input.spent_utxo.get(j);
-
-                if let Some(tx_in) = tx_in {
-                    let outpoint = tx_in.previous_output;
-
-                    spent_utxos.insert(outpoint, true);
-                }
-            }
-
-            let reveal_fee_payer_input = inscription_req.inscriber_output.commit_txid;
-
-            let reveal_fee_payer_input = OutPoint {
-                txid: reveal_fee_payer_input,
-                vout: REVEAL_TX_FEE_INPUT_INDEX,
-            };
-
-            spent_utxos.insert(reveal_fee_payer_input, true);
-
-            if i != context_queue_len - 1 {
-                let reveal_tx_change_output = inscription_req.inscriber_output.reveal_txid;
-
-                let reveal_tx_change_output = OutPoint {
-                    txid: reveal_tx_change_output,
-                    vout: REVEAL_TX_CHANGE_OUTPUT_INDEX,
-                };
-
-                spent_utxos.insert(reveal_tx_change_output, true);
+        // A standalone inscriber can chain transactions through the latest change output.
+        // Database senders instead pass the inputs reserved by signed, withheld votes.
+        let queue = &self.context.fifo_queue;
+        for (i, request) in queue.iter().enumerate() {
+            reserved.extend(
+                request.commit_tx_input.spent_utxo.iter().map(|input| input.previous_output),
+            );
+            reserved.insert(OutPoint::new(
+                request.inscriber_output.commit_txid,
+                REVEAL_TX_FEE_INPUT_INDEX,
+            ));
+            if i + 1 < queue.len() {
+                reserved.insert(OutPoint::new(
+                    request.inscriber_output.reveal_txid,
+                    REVEAL_TX_CHANGE_OUTPUT_INDEX,
+                ));
             }
         }
-
-        // iterate over utxos and filter out spent utxos and non p2wpkh utxos
-
-        utxos.retain(|utxo| {
-            let is_spent = spent_utxos.contains_key(&utxo.0);
-            let is_p2wpkh = self.is_p2wpkh(&utxo.1.script_pubkey);
-
-            !is_spent && is_p2wpkh
+        utxos.retain(|(outpoint, output)| {
+            !reserved.contains(outpoint) && self.is_p2wpkh(&output.script_pubkey)
         });
-
-        // add context available utxo (head utxo) to spendable utxos list
-        if context_queue_len > 0 {
-            if let Some(head_inscription) = self.context.fifo_queue.front() {
-                let reveal_change_output = head_inscription.inscriber_output.reveal_txid;
-
-                let reveal_change_output = OutPoint {
-                    txid: reveal_change_output,
-                    vout: head_inscription.fee_payer_ctx.fee_payer_utxo_vout,
-                };
-
-                let reveal_txout = TxOut {
-                    value: head_inscription.fee_payer_ctx.fee_payer_utxo_value,
-                    script_pubkey: self.signer.get_p2wpkh_script_pubkey().clone(),
-                };
-
-                utxos.push((reveal_change_output, reveal_txout));
-            }
+        if let Some(head) = queue.front() {
+            let change = OutPoint::new(
+                head.inscriber_output.reveal_txid,
+                head.fee_payer_ctx.fee_payer_utxo_vout,
+            );
+            let output = TxOut {
+                value: head.fee_payer_ctx.fee_payer_utxo_value,
+                script_pubkey: self.signer.get_p2wpkh_script_pubkey().clone(),
+            };
+            utxos.push((change, output));
         }
 
         for (outpoint, txout) in utxos {
@@ -801,7 +757,7 @@ impl Inscriber {
         &mut self,
         req: InscriptionMessage,
         inscriber_info: &InscriberInfo,
-    ) -> Result<()> {
+    ) {
         debug!("Inserting inscription to context");
         let inscription_request = crate::types::InscriptionRequest {
             message: req,
@@ -829,8 +785,6 @@ impl Inscriber {
 
         self.context.fifo_queue.push_back(inscription_request);
         debug!("Inscription inserted to context");
-
-        Ok(())
     }
 
     #[instrument(skip(self), target = "bitcoin_inscriber")]
@@ -989,5 +943,24 @@ mod tests {
 
         assert_ne!(res.final_commit_tx.txid, Txid::all_zeros());
         assert_ne!(res.final_reveal_tx.txid, Txid::all_zeros());
+
+        let mut client = MockBitcoinOps::new();
+        let mut replies = [
+            Err(crate::types::BitcoinError::Rpc("confirmation unavailable".into())),
+            Ok(false),
+            Ok(true),
+        ]
+        .into_iter();
+        client
+            .expect_check_tx_confirmation()
+            .times(3)
+            .returning(move |_, _| replies.next().unwrap());
+        inscriber.client = Arc::new(client);
+        assert!(inscriber.sync_context_with_blockchain().await.is_err());
+        assert_eq!(inscriber.context.fifo_queue.len(), 1);
+        inscriber.sync_context_with_blockchain().await.unwrap();
+        assert_eq!(inscriber.context.fifo_queue.len(), 1);
+        inscriber.sync_context_with_blockchain().await.unwrap();
+        assert!(inscriber.context.fifo_queue.is_empty());
     }
 }

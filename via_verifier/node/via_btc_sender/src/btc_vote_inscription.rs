@@ -5,7 +5,9 @@ use via_btc_client::{
     traits::Serializable,
     types::{InscriptionMessage, ValidatorAttestationInput, Vote},
 };
-use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
+use via_verifier_dal::{
+    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+};
 use zksync_config::ViaBtcSenderConfig;
 use zksync_types::via_verifier_btc_inscription_operations::ViaVerifierBtcInscriptionRequestType;
 
@@ -47,14 +49,23 @@ impl ViaVoteInscription {
         Ok(())
     }
 
-    pub async fn loop_iteration(&mut self, storage: &mut Connection<'_, Verifier>) -> anyhow::Result<()> {
-        if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+    pub async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+    ) -> anyhow::Result<()> {
+        // Avoid waiting behind a Bitcoin scan on every idle poll.
+        if self.get_voting_operation(storage).await?.is_none() {
+            return Ok(());
+        }
+        let mut transaction = BTC_WATCH_OWNER.begin(storage).await?;
+        if transaction.via_indexer_dal().watch_blocked().await? {
             return Ok(());
         }
 
-        if let Some((votable_transaction_id, vote, tx_id)) = self.get_voting_operation(storage).await? {
+        if let Some((votable_transaction_id, vote, tx_id)) =
+            self.get_voting_operation(&mut transaction).await?
+        {
             tracing::info!("New voting operation ready to be processed");
-            let mut transaction = storage.start_transaction().await?;
             let inscription_message = self.construct_voting_inscription_message(vote, tx_id)?;
 
             let inscription_request = transaction

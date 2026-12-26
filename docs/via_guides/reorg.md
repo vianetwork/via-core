@@ -14,7 +14,8 @@ The reader saves a block's height and hash in the same transaction as the effect
 its approval matters even though the reader rejects it. For example, an approval in block 43 can be rejected because the
 proposal was mined in 44. If only 44 disappears, that decision loses its evidence. The reader keeps the furthest such
 dependency until its scan position reaches it. This dependency can be at the tip even for a reader that waits for
-confirmations.
+confirmations. This applies to bridge changes and, on the main node and verifier, protocol upgrades. A later proposal
+needs a new approval. If the proposal is unavailable or unmined, the reader waits for evidence and retries.
 
 ## What happens after a fork
 
@@ -22,20 +23,24 @@ confirmations.
   or if a scan cannot establish a single chain. A confirmed replacement of saved work takes precedence.
 - For a fork above the scan position and every saved dependency, the detector can discard unread headers after
   rechecking the retained chain. The main and external nodes handle this in the detector. The verifier uses its
-  reverter. Both paths require a marker with no affected batch. The first header mismatch can come after a gap. On main
-  and external nodes, any executed deposit above the scan position or at an unknown Bitcoin height blocks cleanup, even
-  before it belongs to a batch. For example, an external node may have executed a deposit from block 44 while its reader
-  is at 43. If only 45 changes, the Bitcoin reader stays paused until an operator reconciles the payment. The external
-  node can serve its API, but sync waits at the first L2 block that needs an unconfirmed deposit. A matching header for
-  44 alone cannot prove that the payment was in that block. Preserve the marker.
+  reverter. Both paths require a marker with no affected batch. Bitcoin must confirm the highest retained header within
+  the detector window. If none survives in that window, leave the marker in place and reconcile the store. The first
+  header mismatch can come after a gap. On main and external nodes, any executed deposit above the scan position or at
+  an unknown Bitcoin height blocks cleanup, even before it belongs to a batch. For example, an external node may have
+  executed a deposit from block 44 while its reader is at 43. If only 45 changes, the Bitcoin reader stays paused until
+  an operator reconciles the payment. The external node can serve its API, but sync waits at the first L2 block that
+  needs an unconfirmed deposit. A matching header for 44 alone cannot prove that the payment was in that block. Preserve
+  the marker.
 - If the fork reaches saved work, the nodes keep a recovery marker in `via_l1_reorg`. The running main node can still
   execute deposits already in its queue. Reconcile those deposits along with work that was signed, sent or executed.
 - The [payment history reader](../../via_indexer/README.md#if-payment-history-stops-updating) records a stop in its own
   database. It can replace its view after proving a fork of at most 100 stored blocks and replaying all affected wallet
   decisions and payments. The old records remain visible until the replacement commits. A restart can resume the replay.
   A gap, an older stop without repair evidence or a disagreement during a restore needs investigation.
-- If the main server or a default external node finds a replacement of saved work on startup, the process exits. Its API
-  stays unavailable, as does the main server's sequencer. Check the recovery marker before planning a restart.
+- If the main server or a default external node finds a replacement of saved work on startup, the process exits after
+  saving the stop. Its API stays unavailable, as does the main server's sequencer. This includes starting the state
+  keeper on its own. If the marker write fails, initialization retries that write with the original evidence. Avoid
+  interrupting the process while the write is pending. A restart can miss a branch that Bitcoin has switched back from.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy
   row. Stop all previous writers before migration and arrange a separately reviewed upgrade.
 
@@ -76,17 +81,31 @@ Check outstanding proof inscriptions before retiring a sequencer. A main sender 
 address stops updating confirmations, even for inscriptions it already sent. The reader can keep advancing past votes
 for those proofs.
 
+## An inscription is overdue
+
+The [batch and vote senders](../adr/0029-save-inscriptions-before-broadcast.md) save one signed commit and reveal before
+dispatch. Check both Bitcoin transaction IDs, the sender wallet, the reader position and any recovery marker. The saved
+height records admission. The node may have crashed before sending either transaction. If a pair cannot confirm, later
+work can wait indefinitely. Preserve the history even when neither transaction is visible to the local Bitcoin node. An
+earlier submission may still confirm.
+
+The verifier withholds a vote when its proof is replaced. Its signed bytes and funding inputs stay reserved. A new vote
+needs other funds. Before upgrading, reconcile any sends the previous version may have broadcast without recording, and
+investigate multiple attempts for a single unconfirmed request. Never delete an attempt to force a new signature.
+
 ## Read-only checks
 
 On each main, external or verifier database, inspect the scan position and any recovery marker. The reader records a
-displaced block with batch number zero. On main and external nodes this can stop progress without changing the hard
-reorg gauge. Look for `Bitcoin reorg detection or recovery failed` in the detector logs. The verifier detector logs
-`Bitcoin reader stopped` after saving a replacement found on a failed check. Its reorg counters can stay flat.
+displaced block with batch number zero. That number alone cannot establish that recovery is safe. The main and external
+detectors set the hard reorg gauge when the marker reaches saved work or an executed deposit blocks cleanup. The
+verifier detector reports the start height again when it sees a pending marker. It counts a newly detected replacement
+once. A restart or a marker written by another component can therefore leave the counters flat. Check the database even
+if no counter changed.
 
 ```sql
-SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
+SELECT module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
 FROM via_indexer_metadata
-WHERE module = 'via_btc_watch';
+WHERE module IN ('via_btc_watch', 'via_btc_withdrawals');
 
 SELECT l1_block_number, l1_batch_number FROM via_l1_reorg ORDER BY l1_block_number;
 ```
@@ -139,14 +158,27 @@ withdrawal binding before reconciliation. A mismatch pauses processing even with
 
 ### Verifier progress and proof-gap pause
 
-If the reader finds a proof whose parent batch is missing, it rolls back the scan and pauses. The gauge
-`via_verifier_btc_watch_proof_continuity_blocked` is 1 while paused. Alert on
-`via_verifier_btc_watch_proof_continuity_blocked == 1`. Setting up that alert and its delivery is an infrastructure
-task. A verifier that answers HTTP requests can still be paused, so check this gauge, not only the health endpoint. Only
-proofs from the configured sequencer address can trigger the pause.
+If a sequencer proof has a missing parent, the verifier keeps `via_btc_watch` at the last complete scan. Proofs, votes,
+deposits and protocol upgrades wait there. After checking the Bitcoin branch, the reader can still save wallet changes,
+payment observations and holds. The temporary `via_btc_withdrawals` row records how far those checks got. While it
+exists, the verifier pauses voting, signing, submission and payment reconciliation. A wallet mismatch or unavailable
+Bitcoin evidence can also stop observation.
 
-Before restarting a paused verifier, find out which proof is missing and why. Keep proof verdicts, votes, withdrawal
-obligations and signing risk as they are. A restart clears only the in-memory proof pause. Missing history pauses the
-reader again. A durable recovery marker survives. Re-reading old history needs a separately approved procedure and a
-rehearsal on a copy of the database. Never mark batches final by hand, and never move the position forward to get past
-the pause. [ADR 0007](../adr/0007-serialize-verifier-scans-and-cap-recovery.md) explains the decision.
+Alert on `via_verifier_btc_watch_proof_continuity_blocked == 1`. Check the two rows above even if HTTP health is green.
+Preserve both positions, their required blocks, payment evidence and signing history. Keep Bitcoin block bodies
+available from the earlier position. A shorter local chain pauses recovery. A confirmed replacement affecting either
+position or its dependencies requires reconciliation.
+
+Find out which proof is missing and why. A restart retries proof history in groups of up to 50 blocks, using the wallets
+at the start of each group. A persistent gap leaves the payment position intact and observation can continue. When both
+scans reach the same block, one transaction removes the temporary row and retains the furthest required block.
+Reconciliation can resume on the next poll. Never advance a position, delete the temporary row or mark a batch final by
+hand. Repairs to the stored prefix need separate approval and a rehearsal on a copy. See
+[ADR 0010](../adr/0010-commit-each-scan-group-with-its-position.md#interim-verifier-behavior).
+
+If the verifier reports that it cannot locate an executed protocol upgrade, a replacement would remove verified batches
+and an older execution has no recorded batch. Keep the database and batch data intact. Check the first upgrade log
+against the registered transaction hash and the accepted proof history. Arrange a reviewed repair before resuming. Do
+not clear the execution flag or guess a batch number.
+[ADR 0026](../adr/0026-pause-new-patches-of-registered-protocol-versions.md) describes which execution records the
+verifier can safely rewind.

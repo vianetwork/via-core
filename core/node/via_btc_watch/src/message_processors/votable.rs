@@ -7,12 +7,13 @@ use via_consensus::consensus::BATCH_FINALIZATION_THRESHOLD;
 use zksync_dal::{Connection, Core, CoreDal};
 
 use super::convert_txid_to_h256;
-use crate::metrics::{InscriptionStage, METRICS};
+use crate::metrics::{InscriptionStage, ScanProgress};
 
 pub(crate) async fn process_votes(
     storage: &mut Connection<'_, Core>,
     msgs: &[FullInscriptionMessage],
     indexer: &mut BitcoinInscriptionIndexer,
+    progress: &mut ScanProgress,
 ) -> anyhow::Result<()> {
     for msg in msgs {
         let FullInscriptionMessage::ValidatorAttestation(attestation_msg) = msg else {
@@ -46,9 +47,7 @@ pub(crate) async fn process_votes(
             .insert_vote(l1_batch_number.0, &proof[..], &p2wpkh_address.to_string(), is_ok)
             .await?;
 
-        tracing::info!("New vote found for L1 batch {:?}", l1_batch_number);
-
-        METRICS.inscriptions_processed[&InscriptionStage::Vote].set(l1_batch_number.0 as usize);
+        progress.insert(InscriptionStage::Vote, l1_batch_number.0 as usize);
         if storage
             .via_votes_dal()
             .finalize_transaction_if_needed(
@@ -59,7 +58,7 @@ pub(crate) async fn process_votes(
             .await?
         {
             tracing::info!(
-                "Finalizing transaction with tx_id: {:?} and block number: {:?}",
+                "Staged finalization for transaction {:?} in batch {:?}",
                 convert_txid_to_h256(attestation_msg.common.tx_id),
                 l1_batch_number
             );

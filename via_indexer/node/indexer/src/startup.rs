@@ -31,8 +31,19 @@ pub(super) async fn initialize(
         let repair = match history {
             History::Repair(repair) => repair,
             History::Ready(saved) => {
-                if open_saved(bootstrap, transaction, saved).await? {
-                    return Ok(());
+                match open_saved(bootstrap, transaction, saved).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        drop(storage);
+                        return Err(ViaIndexerDal::retry_displacement(
+                            pool,
+                            error,
+                            std::time::Duration::from_secs(5),
+                            std::future::pending::<()>(),
+                        )
+                        .await);
+                    }
                 }
                 transaction = HISTORY_OWNER.begin(&mut storage).await?;
                 dal = transaction.via_indexer_dal();
@@ -61,7 +72,7 @@ async fn open_saved(
     // A confirmed replacement must survive even if the wallets cannot be read.
     if let Ok(CheckpointStatus::Replaced(block)) = status {
         tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-        ViaIndexerDal::commit_displacement(transaction, MODULE, block).await?;
+        ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block).await?;
         return Ok(false);
     }
 

@@ -85,7 +85,7 @@ async fn lock_wallet(storage: &mut Connection<'_, Verifier>, wallet: &[u8]) -> a
 
 // Admission must see any recovery marker committed while waiting for the invalidation gate.
 // Recording an observation or preserving an already produced signature remains possible during a hold.
-async fn lock_for_admission(
+async fn lock_for_observation(
     storage: &mut Connection<'_, Verifier>,
     wallet: &[u8],
 ) -> anyhow::Result<()> {
@@ -93,6 +93,23 @@ async fn lock_for_admission(
     ensure!(
         storage.via_l1_block_dal().has_reorg_in_progress().await?.is_none(),
         "Bitcoin recovery in progress. Withdrawal admission paused."
+    );
+    Ok(())
+}
+
+async fn lock_for_admission(
+    storage: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+) -> anyhow::Result<()> {
+    lock_for_observation(storage, wallet).await?;
+    // Recording a payment protects its inputs even if an unread proof might invalidate its source.
+    ensure!(
+        storage
+            .via_indexer_dal()
+            .read_checkpoint(crate::via_indexer_dal::PAYMENT_MODULE)
+            .await?
+            .is_none(),
+        "Withdrawal admission paused until proofs catch up with payments"
     );
     Ok(())
 }
@@ -495,6 +512,37 @@ impl ViaWithdrawalDal<'_, '_> {
         let result = expected(&mut tx, wallet, references).await?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    /// An observed payment must remain readable for reconciliation even when it blocks sharing.
+    pub async fn recheck_withdrawal_sources(
+        &mut self,
+        wallet: &[u8],
+        admitted: &[WithdrawalRequest],
+        txid: bitcoin::Txid,
+    ) -> anyhow::Result<()> {
+        ensure!(!admitted.is_empty(), "Missing admitted withdrawals");
+        let references: Vec<_> = admitted.iter().map(|request| request.id.clone()).collect();
+        let mut tx = self.storage.start_transaction().await?;
+        lock_for_admission(&mut tx, wallet).await?;
+        ensure!(
+            expected(&mut tx, wallet, &references).await? == admitted,
+            "Withdrawal requests changed before sending shares"
+        );
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM via_withdrawal_holds
+             WHERE wallet=$1 AND reference=ANY($2) AND (reason<>'observation' OR source<>$3))
+             OR EXISTS(SELECT 1 FROM via_withdrawal_legacy_holds WHERE reference=ANY($2))",
+        )
+        .bind(wallet)
+        .bind(&references)
+        .bind(txid.as_byte_array().as_slice())
+        .instrument("withdrawal_share_holds")
+        .fetch_one(&mut tx)
+        .await?;
+        ensure!(!blocked, "Withdrawal held for another payment or reconciliation");
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn get_finalized_block_and_non_processed_withdrawal(
@@ -1168,7 +1216,7 @@ impl ViaWithdrawalDal<'_, '_> {
 
     pub async fn verify_withdrawal_wallet(&mut self, wallet: &[u8]) -> anyhow::Result<()> {
         let mut tx = self.storage.start_transaction().await?;
-        lock_for_admission(&mut tx, wallet).await?;
+        lock_for_observation(&mut tx, wallet).await?;
         tx.commit().await?;
         Ok(())
     }

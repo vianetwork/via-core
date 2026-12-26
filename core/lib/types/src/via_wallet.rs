@@ -1,6 +1,6 @@
 use std::{collections::HashMap, str::FromStr};
 
-use bitcoin::{hashes::Hash, Address, Txid};
+use bitcoin::{hashes::Hash, Address, AddressType, Txid};
 use serde::{Deserialize, Serialize};
 
 use crate::via_bootstrap::BootstrapState;
@@ -15,6 +15,14 @@ pub enum WalletRole {
 }
 
 impl WalletRole {
+    pub fn accepts(self, address: &Address) -> bool {
+        match self {
+            Self::Sequencer | Self::Verifier => address.address_type() == Some(AddressType::P2wpkh),
+            Self::Bridge => address.address_type() == Some(AddressType::P2tr),
+            Self::Gov => matches!(address.address_type(), Some(AddressType::P2wsh | AddressType::P2wpkh)),
+        }
+    }
+
     pub fn all_roles() -> &'static [WalletRole] {
         &[
             WalletRole::Sequencer,

@@ -13,7 +13,7 @@ mod verifier;
 mod withdrawal;
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("proof continuity gap: expected batch {expected_batch} after {canonical_parent:?}, observed batch {observed_batch} with parent {observed_parent:?}, proof {proof_txid:?} at Bitcoin {source_height}/{source_hash}; ingestion paused, reconcile canonical history before restarting")]
+#[error("proof continuity gap: expected batch {expected_batch} after {canonical_parent:?}, observed batch {observed_batch} with parent {observed_parent:?}, proof {proof_txid:?} at Bitcoin {source_height}/{source_hash}. Proofs paused. Reconcile canonical history before restarting")]
 pub(super) struct ProofContinuityGap {
     pub expected_batch: u32,
     pub canonical_parent: Option<H256>,

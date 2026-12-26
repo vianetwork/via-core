@@ -693,6 +693,68 @@ async fn restart_cannot_authorize_an_earlier_proof_with_a_new_verifier_set() -> 
 }
 
 #[tokio::test]
+async fn restoring_the_original_verifiers_does_not_authorize_an_intervening_vote(
+) -> anyhow::Result<()> {
+    use zksync_types::via_wallet::SystemWalletsDetails;
+
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let pool = fixture.verifier.pool.clone();
+    let mut db = pool.connection().await?;
+    let original = db.via_indexer_dal().watch_wallets().await?;
+    let mut rotated = original.clone();
+    let voter = via_test_utils::bitcoin_chain::p2wpkh(9);
+    rotated.verifiers.push(voter.clone());
+    let id: i64 = sqlx::query_scalar(
+        "UPDATE via_votable_transactions
+         SET source_l1_block_number = proof_l1_block_number, source_l1_block_hash = proof_l1_block_hash
+         WHERE l1_batch_number = 9 RETURNING id",
+    )
+        .fetch_one(db.conn()).await?;
+    sqlx::query("DELETE FROM via_votes WHERE votable_transaction_id = $1")
+        .bind(id)
+        .execute(db.conn())
+        .await?;
+    for (height, wallets) in [(2, rotated), (3, original.clone())] {
+        let saved = {
+            let mut chain = fixture.chain.lock().unwrap();
+            chain.block(height, 0, vec![]);
+            chain.checkpoint(height)
+        };
+        let mut changes = SystemWalletsDetails::try_from(wallets)?;
+        for wallet in changes.0.values_mut() {
+            wallet.txid = bitcoin::Txid::from_str(&format!("{height:064x}"))?;
+        }
+        let mut scan = BTC_WATCH_OWNER.begin(&mut db).await?;
+        scan.via_l1_block_dal()
+            .insert_l1_block(height.into(), saved.block.hash.to_string())
+            .await?;
+        if height == 3 {
+            scan.via_votes_dal()
+                .insert_vote(id, &voter.to_string(), true, Some((height, saved.block.hash)))
+                .await?;
+        }
+        scan.via_indexer_dal().advance_checkpoint("via_btc_watch", saved, &changes).await?;
+        scan.commit().await?;
+    }
+    let wallets = initialize(pool, fixture.client.clone(), true).await?;
+    assert_eq!(wallets, original);
+    fixture.verifier.indexer =
+        BitcoinInscriptionIndexer::new(fixture.client.clone(), Arc::new(wallets));
+    assert_verdict_blocked(&mut fixture, &mut db, "verifier set changed").await;
+
+    // The vote watcher can also reach the tally after a local verdict.
+    sqlx::query("UPDATE via_votable_transactions SET l1_batch_status = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(db.conn())
+        .await?;
+    assert_eq!(db.via_votes_dal().get_vote_count(id).await?, (0, 1, 1));
+    assert!(!db.via_votes_dal().finalize_transaction_if_needed(id, 1.0, 1).await?);
+    assert!(db.via_votes_dal().verifier_set_unchanged(0, 1).await?);
+    assert!(db.via_votes_dal().verifier_set_unchanged(3, 3).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn incomplete_proof_evidence_cannot_authorize_a_verdict() -> anyhow::Result<()> {
     let mut fixture = lifecycle_fixture(true, false).await;
     let mut db = fixture.verifier.pool.connection().await?;
@@ -868,6 +930,14 @@ async fn a_later_database_error_rolls_back_the_development_marker_and_effects() 
             .await
             .unwrap();
     assert!(finalized);
+    let batch: Option<i64> = sqlx::query_scalar(
+        "SELECT executed_l1_batch_number FROM protocol_versions WHERE upgrade_tx_hash = $1",
+    )
+    .bind(upgrade.as_bytes())
+    .fetch_one(storage.conn())
+    .await
+    .unwrap();
+    assert_eq!(batch, Some(BATCH));
     assert_eq!(
         storage.via_protocol_versions_dal().get_in_progress_upgrade_tx_hash().await.unwrap(),
         None
@@ -1150,6 +1220,50 @@ async fn initialize(
         dev_mode,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_checks_payment_evidence_but_opens_with_the_proof_wallets() -> anyhow::Result<()> {
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let mut db = fixture.verifier.pool.connection().await?;
+    let proof_wallets = db.via_indexer_dal().watch_wallets().await?;
+    let pool = fixture.verifier.pool.clone();
+    let mut rotated = proof_wallets.clone();
+    rotated.verifiers.push(via_test_utils::bitcoin_chain::p2wpkh(9));
+    let payment = {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.block(2, 0, vec![]);
+        chain.block(3, 0, vec![]);
+        let mut payment = chain.checkpoint(2);
+        payment.required = Some(chain.checkpoint(3).block);
+        payment
+    };
+    let mut owner = BTC_WATCH_OWNER.begin(&mut db).await?;
+    owner.via_indexer_dal().advance_payments(payment, &rotated.clone().try_into()?).await?;
+    owner.commit().await?;
+    let positions = db.via_indexer_dal().watch_positions().await?.unwrap();
+    assert_eq!(positions.payments, Some(payment));
+    assert_eq!(initialize(pool.clone(), fixture.client.clone(), true).await?, proof_wallets);
+    assert_eq!(db.via_indexer_dal().wallets_at(2).await?, rotated);
+    assert_eq!(db.via_indexer_dal().ready_watch_checkpoint().await?, None);
+
+    // The local Bitcoin node may fall back to the exact proof height during restart.
+    fixture.chain.lock().unwrap().canonical.retain(|height, _| *height <= 1);
+    let before = durable_effects(&mut db).await;
+    fixture.verifier.loop_iteration(&mut db).await?;
+    assert_eq!(durable_effects(&mut db).await, before);
+    assert!(initialize(pool.clone(), fixture.client.clone(), true).await.is_err());
+    assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.canonical.insert(2, payment.block.hash);
+        chain.block(3, 1, vec![]);
+    }
+    let error = initialize(pool, fixture.client, true).await.unwrap_err();
+    assert!(error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
+    assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, Some((3, 0)));
+    assert_eq!(db.via_indexer_dal().watch_positions().await?, Some(positions));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

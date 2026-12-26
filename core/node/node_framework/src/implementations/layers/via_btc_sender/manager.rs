@@ -58,6 +58,7 @@ impl WiringLayer for ViaInscriptionManagerLayer {
             master_pool,
             self.config,
             self.watch_confirmations,
+            input.btc_client_resource.sender_observer.map(|client| client as _),
         );
         Ok(Output {
             via_btc_inscription_manager,

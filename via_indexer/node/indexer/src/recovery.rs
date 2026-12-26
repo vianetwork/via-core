@@ -27,15 +27,14 @@ impl L1Indexer {
         repair: Repair,
     ) -> anyhow::Result<()> {
         let mut dal = transaction.via_indexer_dal();
+        METRICS.last_indexed_block_number.set(repair.original.block.height as usize);
         let Some(saved) = staged_checkpoint(&mut dal, &repair).await? else {
             ensure!(!repair.rebuild, "Waiting for history bootstrap before rebuilding");
             return self.prepare_fork(transaction, &repair, None).await;
         };
-        let CheckpointStatus::Active(start) = self.client.check_history_checkpoint(saved).await?
-        else {
+        let CheckpointStatus::Active(start) = self.check_tip(saved).await? else {
             return self.prepare_fork(transaction, &repair, Some(saved)).await;
         };
-        METRICS.current_block_number.set(start.tip as usize);
         if saved.block.height < repair.target {
             let end = start.end_height(0, L1_BLOCKS_CHUNK).min(repair.target);
             ensure!(end > saved.block.height, "Waiting for Bitcoin to reach the saved position");
@@ -107,11 +106,8 @@ impl L1Indexer {
             }
         };
         let anchor = dal.replay_anchor(fork).await?;
-        let active = self
-            .client
-            .check_history_checkpoint(anchor)
-            .await
-            .context("Checking the retained Bitcoin history")?;
+        let active =
+            self.check_tip(anchor).await.context("Checking the retained Bitcoin history")?;
         ensure!(matches!(active, CheckpointStatus::Active(_)), "History replay anchor changed");
         if repair.rebuild {
             dal.rewind_rebuild(MODULE, anchor).await?;

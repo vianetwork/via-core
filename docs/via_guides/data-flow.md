@@ -250,31 +250,11 @@ onto the Bitcoin blockchain. This component:
 
 check [DEV.md](../../core/lib/via_btc_client/DEV.md) for more detail about the inscription data structure.
 
-The inscription process is handled by the
-[`btc_inscription_manager.rs`](../../core/node/via_btc_sender/src/btc_inscription_manager.rs), which implements the core
-logic for creating and managing inscriptions.
-
-**Implementation Details**:
-
-The Bitcoin sender implementation includes several sophisticated components not mentioned in the high-level overview:
-
-- **Inscription Components**: The system actually uses multiple components for inscription handling:
-
-  - `ViaBtcInscriptionAggregator` - Aggregates related batches for inscription
-  - `ViaBtcInscriptionManager` - Manages the actual inscription process
-
-- **Fee Estimation and Tracking**: The system carefully calculates and tracks fees:
-
-  ```rust
-  let actual_fees = inscribe_info.reveal_tx_output_info._reveal_fee + inscribe_info.commit_tx_output_info.commit_tx_fee;
-  ```
-
-- **Blockchain Synchronization**: Before creating inscriptions, the system synchronizes its state with the Bitcoin
-  blockchain:
-
-  ```rust
-  self.sync_context_with_blockchain().await?;
-  ```
+The [main sender](../../core/node/via_btc_sender/src/btc_inscription_manager.rs) and the verifier use the
+[same admission and retry logic](../../core/lib/via_btc_client/src/inscriber/manager.rs). They save the signed commit
+and reveal together before sending either transaction. After a lost reply they check authorization again and can resend
+only the saved pair. [ADR 0029](../adr/0029-save-inscriptions-before-broadcast.md) explains how an unresolved pair
+affects later requests.
 
 #### Inscription Process
 
