@@ -212,6 +212,7 @@ impl ViaIndexerDal<'_, '_> {
         module: &str,
         anchor: ScanCheckpoint,
     ) -> anyhow::Result<()> {
+        // The shared checkpoint writer must target the copy even if the caller did not select it.
         self.use_rebuild().await?;
         sqlx::query!(
             "WITH d AS (DELETE FROM via_history_rebuild.deposits WHERE block_number > $1),
@@ -221,7 +222,8 @@ impl ViaIndexerDal<'_, '_> {
              UPDATE via_history_rebuild.history_blocks
              SET deposits = NULL, withdrawals = NULL, wallets = NULL, effect_hash = NULL,
                  required_height = NULL, required_hash = NULL
-             WHERE height > $1 AND height <= $2",
+             WHERE height > $1 AND height <= $2
+               AND num_nonnulls(deposits, withdrawals, wallets, effect_hash, required_height, required_hash) > 0",
             i64::from(anchor.block.height),
             i64::from(anchor.through().height)
         )

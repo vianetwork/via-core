@@ -69,20 +69,18 @@ impl ViaIndexerDal<'_, '_> {
     ) -> anyhow::Result<Option<u32>> {
         let row = sqlx::query!(
             r#"
-            WITH actual AS (
-                SELECT * FROM history_effects WHERE height >= $1
-            ), expected AS (
-                SELECT height, deposits, withdrawals, wallets, required_height, required_hash, effect_hash
-                FROM history_blocks
-                WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL OR required_height IS NOT NULL
-            ), coverage AS (
+            WITH coverage AS (
                 SELECT max(a.height) AS newest, coalesce(bool_or(
                     (coalesce(a.deposits, 0), coalesce(a.withdrawals, 0), coalesce(a.wallets, 0),
                      CASE WHEN e.required_height IS NULL THEN a.effect_hash ELSE
                          sha256(int8send(e.height) || int8send(e.required_height) || e.required_hash || coalesce(a.effect_hash, ''::bytea))
                      END) IS DISTINCT FROM (e.deposits, e.withdrawals, e.wallets, e.effect_hash)
                 ), FALSE) AS mismatch
-                FROM actual a FULL JOIN expected e USING (height)
+                FROM (SELECT * FROM history_effects WHERE height >= $1) a
+                FULL JOIN (
+                    SELECT * FROM history_blocks
+                    WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL OR required_height IS NOT NULL
+                ) e USING (height)
             ), path AS (
                 SELECT *, lag(hash) OVER (ORDER BY height) AS prev FROM history_blocks
             )
@@ -95,12 +93,12 @@ impl ViaIndexerDal<'_, '_> {
                 count(*) AS "headers!", min(height) AS first, max(height) AS last,
                 max(height) FILTER (WHERE deposits IS NOT NULL) AS scanned,
                 count(deposits) AS "processed!",
-                coalesce(bool_or(prev IS NOT NULL AND parent_hash <> prev), FALSE) AS "broken!",
+                coalesce(bool_or(prev IS NOT NULL AND parent_hash <> prev), FALSE) OR
                 EXISTS(SELECT 1 FROM history_blocks b
                        WHERE b.required_height IS NOT NULL AND (b.deposits IS NULL OR NOT EXISTS (
                            SELECT 1 FROM history_blocks r
                            WHERE (r.height, r.hash) = (b.required_height, b.required_hash)
-                       ))) AS "missing_dependency!"
+                       ))) AS "broken!"
             FROM path
             "#,
             replay_from.map(i64::from).unwrap_or(i64::MIN)
@@ -121,10 +119,7 @@ impl ViaIndexerDal<'_, '_> {
         };
         let height = i64::from(saved.block.height);
         let through = i64::from(saved.through().height);
-        ensure!(
-            !row.broken && !row.missing_dependency,
-            IncompleteHistory("Missing or disconnected Bitcoin ancestry")
-        );
+        ensure!(!row.broken, IncompleteHistory("Missing or disconnected Bitcoin ancestry"));
         if let Some(first) = replay_from.map(i64::from) {
             ensure!(
                 row.headers == through - first + 1
@@ -147,25 +142,23 @@ impl ViaIndexerDal<'_, '_> {
                 return Ok(None);
             }
         }
-        let (Some(first), Some(last)) = (row.first, row.last) else {
-            // A hashed checkpoint from before the ledger needs an independent comparison.
-            return Ok(Some(height.max(row.newest.unwrap_or_default()).try_into()?));
-        };
-        ensure!(
-            row.headers == last - first + 1,
-            IncompleteHistory("Missing or disconnected Bitcoin ancestry")
-        );
-        let target =
-            height.max(row.newest.unwrap_or_default()).max(row.scanned.unwrap_or_default());
-        if target != height
-            || row.scanned != Some(height)
-            || row.processed != height - first + 1
-            || last != through
-            || row.mismatch
-        {
-            return Ok(Some(target.try_into()?));
+        let target = height.max(row.newest.max(row.scanned).unwrap_or_default());
+        // A checkpoint without a ledger still needs a rebuild from the configured bootstrap.
+        if let (Some(first), Some(last)) = (row.first, row.last) {
+            ensure!(
+                row.headers == last - first + 1,
+                IncompleteHistory("Missing or disconnected Bitcoin ancestry")
+            );
+            if target == height
+                && row.scanned == Some(height)
+                && row.processed == height - first + 1
+                && last == through
+                && !row.mismatch
+            {
+                self.check_position(saved).await?;
+                return Ok(None);
+            }
         }
-        self.check_position(saved).await?;
-        Ok(None)
+        Ok(Some(target.try_into()?))
     }
 }

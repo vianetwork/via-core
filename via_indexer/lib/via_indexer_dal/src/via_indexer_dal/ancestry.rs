@@ -38,24 +38,18 @@ impl ViaIndexerDal<'_, '_> {
             "Incomplete verified history path"
         );
         // A verified extension can be much longer than the scan, so bound the bind buffers.
-        let mut parent = &opening.block;
+        let mut previous = &opening.block;
         let mut payments = payments.iter();
         for page in blocks.chunks(1024) {
+            let before_page = hash_bytes(previous);
             let mut heights = Vec::with_capacity(page.len());
             let mut hashes = Vec::with_capacity(page.len());
-            let mut parents = Vec::with_capacity(page.len());
             for block in page {
-                if parent.height == end && prior.height > end {
-                    parent = &prior;
-                }
-                ensure!(
-                    parent.height.checked_add(1) == Some(block.height),
-                    "History path has a gap"
-                );
+                let height = if previous.height == end { tail } else { previous.height };
+                ensure!(height.checked_add(1) == Some(block.height), "History path has a gap");
                 heights.push(i64::from(block.height));
-                hashes.push(hash_bytes(block));
-                parents.push(hash_bytes(parent));
-                parent = block;
+                hashes.push(block.hash.as_byte_array());
+                previous = block;
             }
             // PostgreSQL pads the shorter payment arrays with NULL for verified but unread blocks.
             let (deposits, withdrawals): (Vec<_>, Vec<_>) = payments
@@ -63,6 +57,7 @@ impl ViaIndexerDal<'_, '_> {
                 .take(page.len())
                 .map(|counts| (counts.deposits, counts.withdrawals))
                 .unzip();
+            // The first block after a gap must point to the last block of the prior proof.
             // Only the last processed block can add wallet rows or a new dependency.
             // Bind even a decision with no payments to both heights and its later block hash.
             let result = sqlx::query!(
@@ -71,12 +66,14 @@ impl ViaIndexerDal<'_, '_> {
                 SELECT *,
                        CASE WHEN h = $6 THEN $7::bigint WHEN h < $6 AND h < $9 THEN $9 END AS required_height,
                        CASE WHEN h = $6 THEN $8::bytea WHEN h < $6 AND h < $9 THEN $10::bytea END AS required_hash
-                FROM unnest($1::bigint[], $2::bytea[], $3::bytea[], $4::integer[], $5::integer[])
+                FROM unnest($1::bigint[], $2::bytea[], array_prepend($3::bytea, trim_array($2::bytea[], 1)),
+                            $4::integer[], $5::integer[])
                     AS b(h, hash, parent, deposits, withdrawals)
             )
             INSERT INTO history_blocks AS old
                 (height, hash, parent_hash, deposits, withdrawals, wallets, required_height, required_hash, effect_hash)
-            SELECT h, hash, parent, b.deposits, b.withdrawals,
+            SELECT h, hash, CASE WHEN $9 > $6 AND h = $9 + 1 THEN $10 ELSE parent END,
+                   b.deposits, b.withdrawals,
                    CASE WHEN h <= $6 THEN coalesce(e.wallets, 0)::int END,
                    required_height, required_hash,
                    CASE WHEN required_height IS NULL THEN e.effect_hash ELSE
@@ -94,7 +91,7 @@ impl ViaIndexerDal<'_, '_> {
             WHERE old.hash = EXCLUDED.hash AND old.parent_hash = EXCLUDED.parent_hash
               AND old.deposits IS NULL
             "#,
-                &heights, &hashes as &[&[u8]], &parents as &[&[u8]],
+                &heights, &hashes as &[&[u8; 32]], before_page,
                 &deposits, &withdrawals, i64::from(end),
                 next.required.map(|b| i64::from(b.height)), next.required.as_ref().map(hash_bytes),
                 i64::from(prior.height), hash_bytes(&prior)
