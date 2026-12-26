@@ -252,9 +252,13 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
 
     let original = active.lock().unwrap().canonical.clone();
     active.lock().unwrap().block(1, 1, vec![]);
-    let error = reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
-    assert!(error.is::<ReplacedBlock>(), "{error:#}");
-    assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+    for error in [
+        reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err(),
+        fixture.initializer(false).indexer_wallets().await.unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+        assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original[&1]);
+    }
     active.lock().unwrap().canonical = original;
 
     sqlx::raw_sql("DROP TRIGGER reject_commit ON indexer_metadata; DROP FUNCTION reject_commit();")
@@ -416,6 +420,7 @@ async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
     assert_eq!(fixture.checkpoint().await?, 1);
     metadata.delete_metadata().await?;
     assert!(metadata.advance_checkpoint(module, saved, &Default::default()).await.is_err());
+    assert!(metadata.stop_history(module).await.is_err());
     assert_eq!(fixture.checkpoint().await?, 0);
     Ok(())
 }

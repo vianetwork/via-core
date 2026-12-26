@@ -57,10 +57,15 @@ impl ViaIndexerDal<'_, '_> {
     }
 
     pub async fn stop_history(&mut self, module: &str) -> DalResult<()> {
-        sqlx::query!("UPDATE indexer_metadata SET stopped = TRUE WHERE module = $1", module)
-            .instrument("stop_history")
-            .execute(self.storage)
-            .await?;
+        let updated =
+            sqlx::query!("UPDATE indexer_metadata SET stopped = TRUE WHERE module = $1", module)
+                .instrument("stop_history")
+                .execute(self.storage)
+                .await?;
+        if updated.rows_affected() != 1 {
+            return Err(Instrumented::new("stop_history")
+                .constraint_error(anyhow::anyhow!("Missing history checkpoint for {module}")));
+        }
         Ok(())
     }
 

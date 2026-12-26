@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context;
 use via_btc_client::{
     bootstrap::ViaBootstrap,
     client::{BitcoinClient, CheckpointStatus},
@@ -7,7 +8,7 @@ use via_btc_client::{
 use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Indexer, IndexerDal};
 use zksync_config::configs::via_consensus::ViaGenesisConfig;
 use zksync_dal::ConnectionPool;
-use zksync_types::via_wallet::SystemWallets;
+use zksync_types::{btc_block::ReplacedBlock, via_wallet::SystemWallets};
 
 #[derive(Debug)]
 pub struct ViaIndexerStorageInitializer {
@@ -47,8 +48,12 @@ impl ViaIndexerStorageInitializer {
                 if let CheckpointStatus::Replaced(block) =
                     self.bootstrap.client.check_checkpoint(saved).await?
                 {
-                    transaction.via_indexer_dal().stop_history(self.module).await?;
-                    transaction.commit().await?;
+                    transaction
+                        .via_indexer_dal()
+                        .stop_history(self.module)
+                        .await
+                        .context(ReplacedBlock(block))?;
+                    transaction.commit().await.context(ReplacedBlock(block))?;
                     return Err(block.replaced());
                 }
                 let wallets = transaction.via_indexer_dal().wallets_at(saved.block.height).await?;
