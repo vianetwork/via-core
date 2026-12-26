@@ -8,8 +8,10 @@ use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
 use super::BitcoinClient;
 use crate::{indexer::MessageParser, traits::BitcoinOps, types::FullInscriptionMessage};
 
-// Keep up to 32 KiB of immutable links per client. Longer paths remain valid for one scan.
+// Ordinary readers keep 32 KiB of immutable links.
 const CACHED_HASHES: usize = 1024;
+// History can reuse up to 320,000 bytes across 100-block scans of a late proposal.
+const HISTORY_CACHED_HASHES: usize = 10_000;
 
 #[derive(Debug)]
 pub enum CheckpointStatus {
@@ -284,7 +286,8 @@ impl BitcoinClient {
             }
             lowest
         } else {
-            branch.path = Some(Arc::new(SavedPath { end, parents: Vec::new() }));
+            let count = HISTORY_CACHED_HASHES.min((end.height - first) as usize);
+            branch.path = Some(Arc::new(SavedPath { end, parents: Vec::with_capacity(count) }));
             end
         };
         while last.height > first {
@@ -602,7 +605,7 @@ impl BitcoinClient {
         self.walk(branch, saved.block, first).await?;
         // A newly proved extension can seed the next opening walk.
         if capture == Capture::History && last.height > end.height {
-            let count = CACHED_HASHES.min((last.height - block.height) as usize);
+            let count = HISTORY_CACHED_HASHES.min((last.height - block.height) as usize);
             let mut parents = Vec::with_capacity(count);
             parents.extend(
                 branch.verified[scanned..].iter().rev().skip(1).take(count).map(|b| b.hash),
@@ -615,6 +618,13 @@ impl BitcoinClient {
                 });
             }
             self.cache_path(Arc::new(SavedPath { end: last, parents }));
+        } else if capture == Capture::History && end.height > block.height {
+            // After a restart the opening walk proves these links before the scan selects history.
+            if let Some(path) = branch.path.take().filter(|p| {
+                (CACHED_HASHES + 1..=HISTORY_CACHED_HASHES).contains(&p.parents.capacity())
+            }) {
+                self.cache_path(path);
+            }
         }
         Ok(ScanCheckpoint { block, required: Some(last).filter(|p| p.height > block.height) })
     }
