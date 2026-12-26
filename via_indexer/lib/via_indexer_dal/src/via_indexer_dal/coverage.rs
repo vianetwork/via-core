@@ -82,7 +82,7 @@ impl ViaIndexerDal<'_, '_> {
                     WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL OR required_height IS NOT NULL
                 ) e USING (height)
             ), path AS (
-                SELECT *, lag(hash) OVER (ORDER BY height) AS prev FROM history_blocks
+                SELECT *, lag(hash) OVER (ORDER BY height ROWS UNBOUNDED PRECEDING) AS prev FROM history_blocks
             )
             SELECT
                 -- A completed repair can survive a restore that lost every active row.
@@ -93,7 +93,7 @@ impl ViaIndexerDal<'_, '_> {
                 count(*) AS "headers!", min(height) AS first, max(height) AS last,
                 max(height) FILTER (WHERE deposits IS NOT NULL) AS scanned,
                 count(deposits) AS "processed!",
-                coalesce(bool_or(prev IS NOT NULL AND parent_hash <> prev), FALSE) OR
+                count(*) FILTER (WHERE parent_hash <> prev) > 0 OR
                 EXISTS(SELECT 1 FROM history_blocks b
                        WHERE b.required_height IS NOT NULL AND (b.deposits IS NULL OR NOT EXISTS (
                            SELECT 1 FROM history_blocks r

@@ -76,8 +76,9 @@ impl ViaIndexerDal<'_, '_> {
                     FROM (SELECT * FROM history_blocks WHERE height <= coalesce($3, $1)) a
                     FULL JOIN (SELECT * FROM via_history_rebuild.history_blocks WHERE height <= coalesce($3, $1)) b
                         USING (height)
-                    WHERE (a.hash, a.parent_hash) IS DISTINCT FROM (b.hash, b.parent_hash)
-                       OR (a.height <= $1 AND ROW(a.*) IS DISTINCT FROM ROW(b.*))
+                    WHERE CASE WHEN a.height <= $1 THEN ROW(a.*) IS DISTINCT FROM ROW(b.*)
+                               ELSE (a.hash, a.parent_hash) IS DISTINCT FROM (b.hash, b.parent_hash)
+                          END
                 ) THEN 'stored Bitcoin ancestry'
             END AS "conflict?"
             "#,
