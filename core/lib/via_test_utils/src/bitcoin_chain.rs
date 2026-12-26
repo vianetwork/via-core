@@ -635,7 +635,13 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     // Prime the upper links only. The lower endpoint can be on another branch.
     let mut upper = saved;
     upper.block = state.lock().unwrap().0.checkpoint(4).block;
+    let middle = state.lock().unwrap().0.checkpoint(5).block;
+    upper.required = Some(middle);
     assert_eq!(client.verified_tip(upper).await?, 6);
+    state.lock().unwrap().1.clear();
+    upper.required = Some(late);
+    assert_eq!(client.verified_tip(upper).await?, 6);
+    assert_eq!(state.lock().unwrap().1, [4, 6]);
     let mut other = saved;
     other.block.hash = state.lock().unwrap().0.block(1, 11, vec![]);
     let error = client.verified_tip(other).await.unwrap_err();
@@ -654,6 +660,18 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     state.lock().unwrap().1.clear();
     assert_eq!(client.verified_tip(saved).await?, 6);
     assert_eq!(state.lock().unwrap().1, [2, 6]);
+
+    // A retry can still use the parents of block 5 after its successor changes.
+    let mut earlier = saved;
+    earlier.required = Some(middle);
+    state.lock().unwrap().0.block(6, 11, vec![]);
+    state.lock().unwrap().1.clear();
+    let CheckpointStatus::Active(start) = client.check_history_checkpoint(earlier).await? else {
+        anyhow::bail!("The saved endpoint did not change");
+    };
+    assert_eq!(state.lock().unwrap().1, [2, 5]);
+    assert_eq!(start.opening_path()?.last(), earlier.required.as_ref());
+    start.check_saved_headers(vec![(6, canonical[&6].to_string())])?;
 
     state.lock().unwrap().0.canonical.remove(&6);
     let error = client.verified_tip(saved).await.unwrap_err();
