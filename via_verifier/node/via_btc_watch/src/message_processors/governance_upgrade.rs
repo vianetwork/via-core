@@ -31,33 +31,34 @@ pub(crate) async fn process_upgrades(
             let FullInscriptionMessage::SystemContractUpgradeProposal(proposal) = message else {
                 continue;
             };
-            let input = proposal.input;
-            if input.version < get_sequencer_version() {
-                tracing::info!("Ignoring older protocol upgrade {}", input.version);
-                continue;
-            }
-            tracing::info!("Received protocol upgrade {}", input.version);
-            let hash = ViaProtocolUpgrade::default()
-                .get_canonical_tx_hash(input.version, input.system_contracts)?;
-            upgrades.push((
-                input.version,
-                input.bootloader_code_hash,
-                input.default_account_code_hash,
-                hash,
-                input.recursion_scheduler_level_vk_hash,
-            ));
+            upgrades.push(proposal.input);
         }
     }
 
-    for (version, bootloader, account, hash, scheduler) in upgrades {
+    for input in upgrades {
+        let version = input.version;
+        let registered = storage
+            .via_protocol_versions_dal()
+            .latest_semantic_version()
+            .await
+            .map_err(DalError::generalize)?
+            .context("Missing registered Via protocol version")?;
+        if !ViaProtocolUpgrade::should_stage(registered, version)?
+            || version < get_sequencer_version()
+        {
+            tracing::info!("Ignoring older or registered protocol upgrade {version}");
+            continue;
+        }
+        let hash =
+            ViaProtocolUpgrade::default().get_canonical_tx_hash(version, input.system_contracts)?;
         storage
             .via_protocol_versions_dal()
             .save_protocol_version(
                 version,
-                bootloader.as_bytes(),
-                account.as_bytes(),
+                input.bootloader_code_hash.as_bytes(),
+                input.default_account_code_hash.as_bytes(),
                 hash.as_bytes(),
-                scheduler.as_bytes(),
+                input.recursion_scheduler_level_vk_hash.as_bytes(),
             )
             .await
             .map_err(DalError::generalize)?;

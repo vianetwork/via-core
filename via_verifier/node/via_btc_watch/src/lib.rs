@@ -10,7 +10,8 @@ use via_btc_client::{
 };
 use via_musig2::{transaction_builder::TransactionBuilder, types::TransactionBuilderConfig};
 use via_verifier_dal::{
-    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_types::{
     protocol_version::check_if_supported_sequencer_version,
@@ -133,6 +134,10 @@ impl VerifierBtcWatch {
                 Err(err) => {
                     METRICS.errors.inc();
                     tracing::error!("Error processing new blocks: {err:?}");
+                    if let MessageProcessorError::Internal(err) = err {
+                        drop(storage);
+                        ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
+                    }
                 }
             }
         }
@@ -156,8 +161,7 @@ impl VerifierBtcWatch {
         let start = match status {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
-                tx.via_indexer_dal().stop_at_replaced_block(block).await?;
-                tx.commit().await?;
+                ViaIndexerDal::commit_displacement(tx, block).await?;
                 return Err(block.replaced().into());
             }
         };
@@ -272,13 +276,16 @@ impl VerifierBtcWatch {
             Ok((Some((scan, deposits)), confirmed))
         }
         .await;
-        if let Some(mut owner) = owner {
-            if let Err(MessageProcessorError::Internal(err)) = &staged {
-                if let Some(ReplacedBlock(block)) = err.downcast_ref() {
-                    owner.via_indexer_dal().record_displaced_checkpoint(*block).await?;
-                }
+        if let Some(owner) = owner {
+            let replaced = match &staged {
+                Err(MessageProcessorError::Internal(err)) => err.downcast_ref::<ReplacedBlock>(),
+                _ => None,
+            };
+            if let Some(ReplacedBlock(block)) = replaced {
+                ViaIndexerDal::commit_displacement(owner, *block).await?;
+            } else {
+                owner.commit().await?;
             }
-            owner.commit().await?;
         }
         let (scanned, confirmed) = staged?;
         METRICS.withdrawal_confirmed.inc_by(confirmed);

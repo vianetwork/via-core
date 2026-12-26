@@ -411,6 +411,8 @@ Agent use was decided on 2026-10-21 in [issue #417](https://github.com/vianetwor
   protocol-sensitive code; tool errors (exit 2) are diagnosed separately. Naming the exact
   check command follows
   [Sutura's AGENTS.md](https://github.com/telekom/sutura/blob/1a33166e0042f4e5843be1b1634fc0a5de763413/AGENTS.md#L38-L45).
+  Superseded in part on 2026-12-26: agents may merge equivalent main-node and verifier copies without
+  asking.
 
 CI reporting and rollout were decided on 2026-10-21 in
 [issue #418](https://github.com/vianetwork/via-core/issues/418):

@@ -16,6 +16,12 @@ impl ViaState {
         Self { btc_client, confirmations: config.block_confirmations }
     }
 
+    /// Callers holding database locks must roll back staged writes before saving a replacement.
+    pub async fn is_caught_up(&self, saved: ScanCheckpoint) -> anyhow::Result<bool> {
+        let tip = self.btc_client.verified_tip(saved).await?;
+        Ok(saved.is_caught_up(tip, self.confirmations))
+    }
+
     /// The caller can recheck the same position after slow proof or network work.
     pub async fn synchronized_checkpoint(
         &self,
@@ -34,9 +40,7 @@ impl ViaState {
             let Some(saved) = storage.via_indexer_dal().ready_watch_checkpoint().await? else {
                 return Ok(None);
             };
-            let tip = self.btc_client.verified_tip(saved).await?;
-            Ok((tip.checked_sub(self.confirmations) == Some(u64::from(saved.block.height)))
-                .then_some(saved))
+            Ok(self.is_caught_up(saved).await?.then_some(saved))
         };
         let result = tokio::select! {
             biased;

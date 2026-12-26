@@ -218,7 +218,8 @@ impl ViaNodeBuilder {
         ));
         self.node.add_layer(ViaInscriptionManagerLayer::new(
             btc_sender_config,
-            wallet.clone(),
+            wallet,
+            try_load_config!(self.configs.via_btc_watch_config).block_confirmations,
         ));
         Ok(self)
     }

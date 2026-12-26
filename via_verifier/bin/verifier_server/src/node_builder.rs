@@ -101,10 +101,11 @@ impl ViaNodeBuilder {
         self.node.add_layer(ViaBtcVoteInscriptionLayer::new(
             self.configs.via_btc_sender_config.clone(),
         ));
-        self.node.add_layer(ViaInscriptionManagerLayer::new(
-            self.configs.via_btc_sender_config.clone(),
+        self.node.add_layer(ViaInscriptionManagerLayer {
+            sender_config: self.configs.via_btc_sender_config.clone(),
             wallet,
-        ));
+            watch_confirmations: self.configs.via_btc_watch_config.block_confirmations,
+        });
         Ok(self)
     }
 

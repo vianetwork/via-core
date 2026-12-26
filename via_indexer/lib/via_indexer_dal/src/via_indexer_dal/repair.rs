@@ -123,8 +123,9 @@ impl ViaIndexerDal<'_, '_> {
             rebuild_target.map(i64::from)
         )
         .instrument("pause_history")
-        .fetch_one(self.storage)
-        .await?;
+        .fetch_optional(self.storage)
+        .await?
+        .with_context(|| format!("Missing history checkpoint or already stopped for {module}"))?;
         Ok(row.id)
     }
 

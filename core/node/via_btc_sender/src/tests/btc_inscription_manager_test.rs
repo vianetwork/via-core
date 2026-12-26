@@ -5,7 +5,9 @@ pub(crate) mod tests {
     use zksync_config::ViaBtcSenderConfig;
     use zksync_dal::{ConnectionPool, Core, CoreDal};
     use zksync_node_test_utils::l1_batch_metadata_to_commitment_artifacts;
-    use zksync_types::{btc_inscription_operations::ViaBtcInscriptionRequestType};
+    use zksync_types::{
+        btc_block::ScanCheckpoint, btc_inscription_operations::ViaBtcInscriptionRequestType,
+    };
 
     use crate::tests::utils::{
         create_l1_batch, default_l1_batch_metadata, get_btc_sender_config,
@@ -81,6 +83,25 @@ pub(crate) mod tests {
         // Create a commit proof inscription request
         run_aggregator(pool.clone(), config.clone()).await;
 
+        let mut manager =
+            get_inscription_manager_mock(pool.clone(), config.clone(), mock_btc_ops_config.clone())
+                .await;
+        let err = manager.loop_iteration(&mut aggregator_test.storage).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not caught up"), "{err:#}");
+        assert!(aggregator_test
+            .storage
+            .btc_sender_dal()
+            .list_inflight_inscription_ids()
+            .await
+            .unwrap()
+            .is_empty());
+        let saved = ScanCheckpoint::at(3, "03".repeat(32).parse().unwrap());
+        aggregator_test
+            .storage
+            .via_indexer_dal()
+            .advance_checkpoint("via_btc_watch", saved, &Default::default())
+            .await
+            .unwrap();
         run_manager(pool.clone(), config.clone(), mock_btc_ops_config.clone()).await;
 
         assert_inflight_request(

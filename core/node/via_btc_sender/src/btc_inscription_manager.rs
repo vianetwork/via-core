@@ -16,40 +16,41 @@ use crate::metrics::METRICS;
 pub struct ViaBtcInscriptionManager {
     inscriber: Inscriber,
     config: ViaBtcSenderConfig,
+    watch_confirmations: u64,
     pool: ConnectionPool<Core>,
 }
 
 impl ViaBtcInscriptionManager {
-    pub async fn new(
-        inscriber: Inscriber, pool: ConnectionPool<Core>, config: ViaBtcSenderConfig,
-    ) -> anyhow::Result<Self> {
-        Ok(Self { inscriber, config, pool })
+    pub fn new(
+        inscriber: Inscriber,
+        pool: ConnectionPool<Core>,
+        config: ViaBtcSenderConfig,
+        watch_confirmations: u64,
+    ) -> Self {
+        Self { inscriber, config, pool, watch_confirmations }
     }
 
+    // jscpd:ignore-start The main sender owns its polling and shutdown independently of the verifier and aggregator.
     pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(self.config.poll_interval());
-        let pool = self.pool.clone();
 
         while !*stop_receiver.borrow_and_update() {
             tokio::select! {
                 _ = timer.tick() => { /* continue iterations */ }
                 _ = stop_receiver.changed() => break,
             }
+            let mut storage = self.pool.connection_tagged("via_btc_sender").await?;
+            // jscpd:ignore-end
 
-            let mut storage = pool.connection_tagged("via_btc_sender").await?;
-
-            match self.loop_iteration(&mut storage).await {
-                Ok(()) => {}
-                Err(err) => {
-                    METRICS.manager_errors.inc();
-                    tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
-                    drop(storage);
-                    zksync_dal::via_indexer_dal::ViaIndexerDal::retry_inscription_stop(
-                        &pool, err, timer.period(), stop_receiver.changed(),
-                    )
-                    .await
-                    .context("Main Bitcoin sender stopped before confirming the recovery marker")?;
-                }
+            if let Err(err) = self.loop_iteration(&mut storage).await {
+                METRICS.manager_errors.inc();
+                tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
+                drop(storage);
+                zksync_dal::via_indexer_dal::ViaIndexerDal::retry_displacement(
+                    &self.pool, err, timer.period(), stop_receiver.changed(),
+                )
+                .await
+                .context("Main Bitcoin sender stopped before confirming the recovery marker")?;
             }
         }
 
@@ -191,11 +192,19 @@ impl ViaBtcInscriptionManager {
         let (saved, wallets) = indexer.inscription_source().await?;
         wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
 
+        let watch_confirmations = self.watch_confirmations;
         let latency = METRICS.broadcast_time.start();
         let (inscribe_info, sent_at_block) = self
             .inscriber
             .inscribe_at_checkpoint(tx, |client| async move {
-                indexer.admit_inscription(saved, &wallets, client.verified_tip(saved)).await
+                indexer
+                    .admit_inscription(
+                        saved,
+                        &wallets,
+                        watch_confirmations,
+                        client.verified_tip(saved),
+                    )
+                    .await
             })
             .await
             .inspect_err(|_| {

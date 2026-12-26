@@ -17,7 +17,11 @@ pub struct DetectorWindow {
 }
 
 pub enum HeaderUpdate {
-    ReplacedFrom(i64),
+    /// Only a proved conflict with saved work must survive a failed detector commit.
+    ReplacedFrom {
+        height: i64,
+        displaced: Option<BitcoinBlock>,
+    },
     Append(Vec<(i64, BlockHash)>),
 }
 
@@ -127,6 +131,17 @@ impl DetectorWindow {
         let tip = match self.prove(&check, stored, first, last).await {
             Ok(tip) => tip,
             Err(_) => {
+                // Only a previously proved path ending at a saved hash can identify its ancestors.
+                // Compare replies already received as well as those from the fallback below.
+                if let Some(anchor) = saved.and_then(|s| {
+                    [s.through(), s.block].into_iter().find_map(|block| {
+                        self.linked.binary_search(&(i64::from(block.height), block.hash)).ok()
+                    })
+                }) {
+                    for &(height, hash) in &self.linked[..anchor] {
+                        check.observe(height, hash);
+                    }
+                }
                 // A node may no longer know an orphan. Height reads establish the earliest mismatch.
                 let current = client
                     .fetch_hashes(range, check.concurrency, |h, hash| check.observe(h, hash))
@@ -155,7 +170,7 @@ impl DetectorWindow {
                     if let Some(block) = replaced.filter(|_| height > last) {
                         return Err(block.replaced());
                     }
-                    return Ok(HeaderUpdate::ReplacedFrom(height));
+                    return Ok(HeaderUpdate::ReplacedFrom { height, displaced: replaced });
                 }
                 let row = *current.last().context("Missing detector tip")?;
                 let tip = check.headers(std::iter::once((last, Some(row.1)))).await?.remove(0);

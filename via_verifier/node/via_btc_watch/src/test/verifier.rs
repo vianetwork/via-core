@@ -47,7 +47,7 @@ async fn vote(storage: &mut Connection<'_, Verifier>, accepted: bool) -> anyhow:
         .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
         .await?
         .unwrap();
-    let (number, proof) = storage
+    let (number, proof, _) = storage
         .via_votes_dal()
         .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
         .await?

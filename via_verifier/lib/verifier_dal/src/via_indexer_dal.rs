@@ -50,5 +50,26 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
+    /// A zero batch can also mean a deposit was observed but has no batch yet.
+    /// Header cleanup may proceed only when the checkpoint covers the reader's effects.
+    pub async fn ensure_watch_coverage(&mut self, height: Option<u32>) -> anyhow::Result<()> {
+        let uncovered: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (SELECT 1 FROM via_transactions WHERE $1::bigint IS NULL OR l1_block_number > $1)
+                OR EXISTS (SELECT 1 FROM via_wallets WHERE $1::bigint IS NULL OR l1_block_number > $1)
+                OR EXISTS (SELECT 1 FROM via_votable_transactions
+                           WHERE $1 IS NULL OR source_l1_block_number > $1 OR proof_l1_block_number > $1)
+                OR EXISTS (SELECT 1 FROM via_votes WHERE $1 IS NULL OR source_l1_block_number > $1)
+                OR EXISTS (SELECT 1 FROM via_withdrawal_inclusions WHERE $1 IS NULL OR block_height > $1)
+            "#,
+        )
+        .bind(height.map(i64::from))
+        .instrument("ensure_watch_coverage")
+        .fetch_one(self.storage)
+        .await?;
+        anyhow::ensure!(!uncovered, "Bitcoin checkpoint does not cover stored verifier activity. Preserve the store and reconcile.");
+        Ok(())
+    }
+
     zksync_db_connection::bitcoin_checkpoint_queries!(watch, Verifier, stop_at_replaced_block);
 }

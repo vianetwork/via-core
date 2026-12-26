@@ -9,7 +9,10 @@ use via_btc_client::{
 };
 use zksync_types::btc_block::ReplacedBlock;
 use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
-use zksync_dal::{via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Core, CoreDal};
+use zksync_dal::{
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Core, CoreDal,
+};
 
 #[cfg(test)]
 mod test;
@@ -66,6 +69,8 @@ impl BtcWatch {
                 Err(err) => {
                     METRICS.errors.inc();
                     tracing::error!("Failed to process new blocks: {err:#}");
+                    drop(storage);
+                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -82,8 +87,7 @@ impl BtcWatch {
         let start = match self.indexer.client().check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
             CheckpointStatus::Replaced(block) => {
-                tx.via_indexer_dal().record_displaced_checkpoint(block).await?;
-                tx.commit().await?;
+                ViaIndexerDal::commit_displacement(tx, block).await?;
                 return Err(block.replaced());
             }
         };
@@ -134,9 +138,10 @@ impl BtcWatch {
         .await;
         if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
         {
-            owner.via_indexer_dal().record_displaced_checkpoint(*block).await?;
+            ViaIndexerDal::commit_displacement(owner, *block).await?;
+        } else {
+            owner.commit().await?;
         }
-        owner.commit().await?;
         let (scan, deposits) = staged?;
         let last = scan.checkpoint.block;
         METRICS.deposit.inc_by(deposits);

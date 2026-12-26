@@ -96,8 +96,9 @@ nonces. Persist the complete public signature result before export.
 
 On restart, incomplete attempts retire without reconstructing secret nonces. Only locally unsigned, unexposed attempts
 may release their reservations. Exposed or possibly signed attempts remain held. Signed recovery uses durable public
-results; finalized recovery rebroadcasts identical transaction bytes until accepted canonical inclusion. A local
-inclusion-less observation is not a reason to suppress that exact rebroadcast.
+results. Finalized recovery retries the identical transaction bytes until accepted canonical inclusion, subject to the
+same reader, ownership and wallet checks as the first broadcast. A local observation without inclusion blocks a new
+round but still permits exact rebroadcast. A pause preserves the original transaction and all holds.
 
 An unfinished live round does not expire by age. This prevents slow peers from causing repeated exposure of fresh
 requests and inputs. N-of-N progress can stop after a participant loses its nonce, even if it returns. Restoring a

@@ -344,10 +344,19 @@ impl BitcoinClient {
             && expected.map_or(true, |h| raw.height == h as usize)
         {
             let height = u32::try_from(raw.height)?;
-            // A confirmed transaction proves this block was active before the header read.
-            // Its parent is permanent, but an inactive header cannot prove an active successor.
-            if matches!(source, HeaderSource::Transaction { confirmed: true, .. }) {
-                branch.observe_link(BitcoinBlock { height, hash }, checked_parent(&raw)?)?;
+            // An inactive header can prove its parent but never an active successor.
+            // Only a saved block has an independently known height if its header is malformed.
+            let parent = match source {
+                HeaderSource::Transaction { confirmed: true, .. } => Some(checked_parent(&raw)?),
+                HeaderSource::Block(_)
+                    if branch.saved.is_some_and(|s| height <= s.through().height) =>
+                {
+                    checked_parent(&raw).ok()
+                }
+                _ => None,
+            };
+            if let Some(parent) = parent {
+                branch.observe_link(BitcoinBlock { height, hash }, parent)?;
             }
             // Core can know a header above its active tip. Only a different active hash proves replacement.
             let active = self.block_at(height).await.with_context(|| {

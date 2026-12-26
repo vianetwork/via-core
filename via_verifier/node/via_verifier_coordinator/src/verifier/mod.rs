@@ -15,6 +15,7 @@ use via_musig2::{
     Signer,
 };
 use via_verifier_dal::{
+    via_indexer_dal::ViaIndexerDal,
     withdrawals_dal::{WithdrawalAttemptRecord, WithdrawalAttemptState},
     Connection, ConnectionPool, Verifier, VerifierDal,
 };
@@ -140,6 +141,7 @@ impl ViaWithdrawalVerifier {
             if let Err(error) = self.iteration(&mut owner, &wallet).await {
                 crate::metrics::METRICS.errors.inc();
                 tracing::error!("Withdrawal signing deferred: {error:#}");
+                ViaIndexerDal::retry_displacement(&pool, error, timer.period(), stop.changed()).await?;
             }
         }
         self.live = None;
@@ -179,7 +181,7 @@ impl ViaWithdrawalVerifier {
         owner: &mut Connection<'_, Verifier>,
         wallet: &[u8],
     ) -> anyhow::Result<()> {
-        let saved = self.state.synchronized_checkpoint(owner).await?.context(
+        let saved = owner.via_indexer_dal().ready_watch_checkpoint().await?.context(
             "Withdrawal submission paused. Check Bitcoin reader progress and recovery markers.",
         )?;
         Self::check_owner(owner, wallet).await?;
@@ -192,13 +194,23 @@ impl ViaWithdrawalVerifier {
                 tx.via_indexer_dal().watch_checkpoint().await? == saved,
                 "Bitcoin checkpoint changed before withdrawal submission"
             );
-            self.check_wallets(&mut tx, saved.block.height).await
+            self.check_wallets(&mut tx, saved.block.height).await?;
+            anyhow::ensure!(
+                self.state.is_caught_up(saved).await?,
+                "Bitcoin reader fell behind before withdrawal submission"
+            );
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         // The signer keeps this connection between polls. Release the admission locks on failure too.
         if let Err(error) = checked {
-            tx.rollback().await.context("Releasing withdrawal submission locks")?;
-            return Err(error);
+            // Release the wallet and shared invalidation locks before taking reader ownership.
+            if let Err(rollback) = tx.rollback().await {
+                return Err(error
+                    .context(rollback)
+                    .context("Releasing withdrawal submission locks"));
+            }
+            return owner.via_indexer_dal().retain_displacement(Err(error)).await;
         }
         tx.commit().await?;
         Ok(())
@@ -342,6 +354,10 @@ impl ViaWithdrawalVerifier {
                 }
                 .await;
                 if let Err(error) = recovered {
+                    // Retry a failed stop write even if Bitcoin switches back before the next poll.
+                    if error.is::<zksync_types::btc_block::ReplacedBlock>() {
+                        return Err(error);
+                    }
                     Self::check_owner(owner, wallet).await?;
                     crate::metrics::METRICS.errors.inc();
                     tracing::error!(round = %hex::encode(&record.round_id), "Withdrawal recovery deferred: {error:#}");

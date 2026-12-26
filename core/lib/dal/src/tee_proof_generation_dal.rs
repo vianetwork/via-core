@@ -292,7 +292,7 @@ impl TeeProofGenerationDal<'_, '_> {
                 tp.l1_batch_number = $1
             "#,
             _,
-            "ORDER BY tp.l1_batch_number ASC, tp.tee_type ASC"
+            " ORDER BY tp.l1_batch_number ASC, tp.tee_type ASC"
             ],
             match(&tee_type) {
                 Some(tee_type) =>

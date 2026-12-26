@@ -71,6 +71,13 @@ proof-free approval. Other returned outcomes record no new verdict, so the selec
 retry. It records no new rejections under [ADR 0016](../docs/adr/0016-record-only-completed-proof-verdicts.md). Existing
 negative rows, votes and holds are not repaired by this policy.
 
+For a proof included at Bitcoin height `p`, the verifier checks the height and hash against the local header and loads
+the wallets through `p - 1`. A rotation in `p` first takes effect in the next block. Before a verdict, the verifier
+checks that the opening verifier list and the list loaded at startup both match the saved checkpoint. Missing or
+conflicting evidence pauses the verdict. Preserve the proof, votes and holds for reconciliation. This check covers the
+local verdict only. Keep bridge approvals out of Bitcoin while an earlier proof remains open, as required by
+[the bridge approval decision](../docs/adr/0023-check-bridge-proposals-at-the-approval-block.md).
+
 - The watermark query reads canonical indexed and positive-approval maxima in one database snapshot.
   `via_verifier_zk_last_indexed_l1_batch` names indexed progress; `via_verifier_zk_last_valid_l1_batch` names positive
   local approval, including development approvals and retained legacy positives. Neither is a cryptographically verified
@@ -190,8 +197,9 @@ beyond all consumed evidence when no batch is affected and the saved chain still
 [read-only checks](../docs/via_guides/reorg.md#read-only-checks).
 
 The signer rechecks the scan position and wallets before submitting a nonce or share. The voter checks the Bitcoin chain
-and revalidates the scan position and wallets under the reader lock after preparing its inscription. A rotation or
-recovery marker cannot recall a message already handed to the network.
+and revalidates the scan position and wallets under the reader lock after preparing its inscription. Both use the last
+eligible block, `tip - block_confirmations`. A rotation can still be waiting for confirmations. A rotation or recovery
+marker cannot recall a message already handed to the network.
 
 The database binds one active withdrawal wallet and one chain, network and protocol. Before reconciling withdrawals, the
 reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch or a
@@ -294,10 +302,11 @@ Restarting is not a safe way to reclaim the exposed round's inputs.
 
 On restart, incomplete rounds retire without recreating their secret nonces. Reservations may release only for retired,
 locally unsigned **and unexposed** attempts. Exposed or possibly signed attempts retain holds even when no payment is
-visible. Signed recovery uses stored public transcripts and shares; finalized recovery rebroadcasts the identical stored
-transaction bytes until canonical inclusion, without a fresh fee estimate or repricing. A no-inclusion self-broadcast
-observation does not suppress exact rebroadcast. Per-record recovery failures are logged without releasing that record's
-risk.
+visible. Signed recovery uses stored public transcripts and shares. Finalized recovery retries the identical stored
+transaction bytes without repricing. An unconfirmed local observation blocks a new round but allows exact rebroadcast. A
+recovery marker, a lagging reader or a wallet mismatch pauses both submission and rebroadcast. Preserve the stored
+attempts and holds even if the signer has never sent the bytes. If saving a confirmed replacement fails, the signer
+retries that stop before resuming work. An interrupted or unconfirmed save requires reconciliation.
 
 **Never automatically release exposed/signed holds because of timeout, mempool eviction, RPC absence, local abandonment,
 restart, reorg, a new round ID or fresh inputs.** None proves that an earlier payment cannot land. There is no automatic

@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use zksync_dal::transactions_dal::TransactionSource;
 use zksync_node_framework_derive::FromContext;
 use zksync_state_keeper::{
     io::seal_logic::l2_block_seal_subtasks::L2BlockSealProcess, L2BlockSealerTask, OutputHandler,
@@ -37,10 +38,7 @@ use crate::{
 pub struct OutputHandlerLayer {
     l2_legacy_shared_bridge_addr: Option<Address>,
     l2_block_seal_queue_capacity: usize,
-    /// Whether transactions should be pre-inserted to DB.
-    /// Should be set to `true` for EN's IO as EN doesn't store transactions in DB
-    /// before they are included into L2 blocks.
-    pre_insert_txs: bool,
+    transaction_source: TransactionSource,
     /// Whether protective reads persistence is enabled.
     /// May be set to `false` for nodes that do not participate in the sequencing process (e.g. external nodes)
     /// or run `vm_runner_protective_reads` component.
@@ -70,13 +68,13 @@ impl OutputHandlerLayer {
         Self {
             l2_legacy_shared_bridge_addr,
             l2_block_seal_queue_capacity,
-            pre_insert_txs: false,
+            transaction_source: TransactionSource::Mempool,
             protective_reads_persistence_enabled: false,
         }
     }
 
-    pub fn with_pre_insert_txs(mut self, pre_insert_txs: bool) -> Self {
-        self.pre_insert_txs = pre_insert_txs;
+    pub fn with_transaction_source(mut self, source: TransactionSource) -> Self {
+        self.transaction_source = source;
         self
     }
 
@@ -113,9 +111,7 @@ impl WiringLayer for OutputHandlerLayer {
             self.l2_block_seal_queue_capacity,
         )
         .await?;
-        if self.pre_insert_txs {
-            persistence = persistence.with_tx_insertion();
-        }
+        persistence = persistence.with_transaction_source(self.transaction_source);
         if !self.protective_reads_persistence_enabled {
             persistence = persistence.without_protective_reads();
         }

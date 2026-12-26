@@ -1,5 +1,5 @@
-# AGENTS.md
+# via_reorg
 
-This crate owns L1 reorg comparison logic shared by the main-node and verifier
-detectors. Keep comparison helpers pure, dependency-free and testable in
-isolation. Keep both detectors' call sites thin.
+The [shared Bitcoin reader](../../../docs/adr/0011-shared-reader-in-via-reorg-with-copied-ldk-walk.md) belongs here,
+without LDK or BDK dependencies. Keep comparisons pure. Match sparse rows by height and hash. Leave database access to
+thin node adapters.

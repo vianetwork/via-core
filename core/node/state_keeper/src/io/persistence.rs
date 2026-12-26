@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
-use zksync_dal::{ConnectionPool, Core, CoreDal};
+use zksync_dal::{transactions_dal::TransactionSource, ConnectionPool, Core, CoreDal};
 use zksync_shared_metrics::{BlockStage, APP_METRICS};
 use zksync_types::{u256_to_h256, writes::TreeWrite, Address, ProtocolVersionId};
 
@@ -29,7 +29,7 @@ struct Completable<T> {
 pub struct StateKeeperPersistence {
     pool: ConnectionPool<Core>,
     l2_legacy_shared_bridge_addr: Option<Address>,
-    pre_insert_txs: bool,
+    transaction_source: TransactionSource,
     insert_protective_reads: bool,
     commands_sender: mpsc::Sender<Completable<L2BlockSealCommand>>,
     latest_completion_receiver: Option<oneshot::Receiver<()>>,
@@ -92,7 +92,7 @@ impl StateKeeperPersistence {
         let this = Self {
             pool,
             l2_legacy_shared_bridge_addr,
-            pre_insert_txs: false,
+            transaction_source: TransactionSource::Mempool,
             insert_protective_reads: true,
             commands_sender,
             latest_completion_receiver: None,
@@ -101,8 +101,8 @@ impl StateKeeperPersistence {
         Ok((this, sealer))
     }
 
-    pub fn with_tx_insertion(mut self) -> Self {
-        self.pre_insert_txs = true;
+    pub fn with_transaction_source(mut self, source: TransactionSource) -> Self {
+        self.transaction_source = source;
         self
     }
 
@@ -189,7 +189,12 @@ impl StateKeeperOutputHandler for StateKeeperPersistence {
 
     async fn handle_l2_block(&mut self, updates_manager: &UpdatesManager) -> anyhow::Result<()> {
         let command = updates_manager
-            .seal_l2_block_command(self.l2_legacy_shared_bridge_addr, self.pre_insert_txs);
+            .seal_l2_block_command(self.l2_legacy_shared_bridge_addr, self.transaction_source);
+        if command.has_via_deposits() {
+            // Report the block to sync observers only after the deposit check commits.
+            self.wait_for_all_commands().await;
+            return command.seal(self.pool.clone()).await;
+        }
         self.submit_l2_block(command).await;
         Ok(())
     }
@@ -575,7 +580,9 @@ mod tests {
             StateKeeperPersistence::new(pool.clone(), Some(Address::default()), 1)
                 .await
                 .unwrap();
-        persistence = persistence.with_tx_insertion().without_protective_reads();
+        persistence = persistence
+            .with_transaction_source(TransactionSource::External)
+            .without_protective_reads();
         let mut output_handler = OutputHandler::new(Box::new(persistence));
         tokio::spawn(l2_block_sealer.run());
 
@@ -619,7 +626,8 @@ mod tests {
 
         // The first command should be successfully submitted immediately.
         let mut updates_manager = create_updates_manager();
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
         persistence.submit_l2_block(seal_command).await;
 
         // The second command should lead to blocking
@@ -627,7 +635,8 @@ mod tests {
             timestamp: 2,
             virtual_blocks: 1,
         });
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
         {
             let submit_future = persistence.submit_l2_block(seal_command);
             futures::pin_mut!(submit_future);
@@ -655,7 +664,8 @@ mod tests {
             timestamp: 3,
             virtual_blocks: 1,
         });
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
         persistence.submit_l2_block(seal_command).await;
         let command = sealer.commands_receiver.recv().await.unwrap();
         command.completion_sender.send(()).unwrap();
@@ -673,8 +683,8 @@ mod tests {
         // 5 L2 block sealing commands can be submitted without blocking.
         let mut updates_manager = create_updates_manager();
         for i in 1..=5 {
-            let seal_command =
-                updates_manager.seal_l2_block_command(Some(Address::default()), false);
+            let seal_command = updates_manager
+                .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
             updates_manager.push_l2_block(L2BlockParams {
                 timestamp: i,
                 virtual_blocks: 1,

@@ -1,13 +1,59 @@
+use std::time::Duration;
+
 use tokio::sync::mpsc;
+use zksync_dal::{ConnectionPool, Core, CoreDal};
 use zksync_state_keeper::io::{L1BatchParams, L2BlockParams};
 use zksync_types::{L1BatchNumber, L2BlockNumber};
 
 use super::{fetcher::FetchedTransaction, metrics::QUEUE_METRICS};
 
 #[derive(Debug)]
-pub struct ActionQueueSender(mpsc::Sender<SyncAction>);
+pub struct ActionQueueSender {
+    sender: mpsc::Sender<SyncAction>,
+    bitcoin_reader: Option<ConnectionPool<Core>>,
+}
 
 impl ActionQueueSender {
+    pub fn with_bitcoin_reader(mut self, pool: ConnectionPool<Core>) -> Self {
+        self.bitcoin_reader = Some(pool);
+        self
+    }
+
+    async fn wait_for_deposits(&self, actions: &[SyncAction]) -> anyhow::Result<()> {
+        let Some(pool) = &self.bitcoin_reader else {
+            return Ok(());
+        };
+        let deposits: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                SyncAction::Tx(tx) if tx.0.is_l1() => Some(&tx.0),
+                _ => None,
+            })
+            .collect();
+        if deposits.is_empty() {
+            return Ok(());
+        }
+
+        // Keep the entire block out of the VM while waiting and release the connection between polls.
+        let mut waiting = false;
+        loop {
+            let ready = pool
+                .connection_tagged("sync_layer")
+                .await?
+                .via_transactions_dal()
+                .deposits_ready(&deposits)
+                .await?;
+            if ready {
+                return Ok(());
+            }
+            if !waiting {
+                tracing::warn!(deposit = ?deposits[0].hash(), count = deposits.len(), "Waiting for the local Bitcoin reader before importing an L2 block");
+                waiting = true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Pushes a set of actions to the queue.
     ///
     /// Requires that the actions are in the correct order: starts with a new open L1 batch / L2 block,
@@ -21,14 +67,19 @@ impl ActionQueueSender {
     /// operating a node if some of the `actions` may be lost.
     pub async fn push_actions(&self, actions: Vec<SyncAction>) -> anyhow::Result<()> {
         Self::check_action_sequence(&actions)?;
+        tokio::select! {
+            biased;
+            _ = self.sender.closed() => anyhow::bail!("node action processor stopped"),
+            result = self.wait_for_deposits(&actions) => result?,
+        }
         for action in actions {
-            self.0
+            self.sender
                 .send(action)
                 .await
                 .map_err(|_| anyhow::anyhow!("node action processor stopped"))?;
             QUEUE_METRICS
                 .action_queue_size
-                .set(self.0.max_capacity() - self.0.capacity());
+                .set(self.sender.max_capacity() - self.sender.capacity());
         }
         Ok(())
     }
@@ -38,7 +89,7 @@ impl ActionQueueSender {
     /// Useful to simulate situations where only a part of the sequence was executed on the node.
     #[cfg(test)]
     pub async fn push_action_unchecked(&self, action: SyncAction) -> anyhow::Result<()> {
-        self.0
+        self.sender
             .send(action)
             .await
             .map_err(|_| anyhow::anyhow!("node action processor stopped"))?;
@@ -93,7 +144,10 @@ impl ActionQueue {
         const ACTION_CAPACITY: usize = 32_768; // TODO: Make it configurable.
 
         let (sender, receiver) = mpsc::channel(ACTION_CAPACITY);
-        let sender = ActionQueueSender(sender);
+        let sender = ActionQueueSender {
+            sender,
+            bitcoin_reader: None,
+        };
         let this = Self {
             receiver,
             peeked: None,

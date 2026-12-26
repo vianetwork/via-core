@@ -99,8 +99,7 @@ pub fn vote_for(proof: bitcoin::Txid) -> Transaction {
     )
 }
 
-pub fn packed_version(minor: ProtocolVersionId) -> Vec<u8> {
-    let version = ProtocolSemanticVersion { minor, ..ProtocolSemanticVersion::default() };
+fn packed_version(version: ProtocolSemanticVersion) -> Vec<u8> {
     let mut bytes = vec![0; 32];
     version.pack().to_big_endian(&mut bytes);
     bytes
@@ -262,6 +261,24 @@ impl Chain {
         approval
     }
 
+    // Both readers use this synthetic proposal with an explicit version for replay and patch tests.
+    // https://github.com/vianetwork/via-core/blob/d7612c678a8a06c7cb5357a4839d627e3a7e3999/core/node/via_btc_watch/src/test/checkpoint.rs#L95-L105
+    pub fn upgrade(
+        &mut self,
+        governance: &Address,
+        version: ProtocolSemanticVersion,
+    ) -> Transaction {
+        let proposal = inscription(
+            b"SystemContractUpgradeProposal",
+            vec![packed_version(version), vec![2; 32], vec![3; 32], vec![4; 32]],
+        );
+        let id = proposal.compute_txid();
+        let mut payload = b"VIA_PROTOCOL:UPGRADE\0".to_vec();
+        payload.extend(id.to_byte_array());
+        self.transactions.insert(id.to_string(), proposal);
+        self.approval(governance, &payload)
+    }
+
     /// `governance` hands governance to `new`.
     pub fn governance_update(&mut self, governance: &Address, new: &Address) -> Transaction {
         let mut payload = b"VIA_PROTOCOL:GOV\0".to_vec();
@@ -337,7 +354,7 @@ impl Chain {
     pub fn bootstrap_at(&mut self, height: u32, wallets: &SystemWallets) -> ViaGenesisConfig {
         let mut fields = vec![
             height.to_be_bytes().to_vec(),
-            packed_version(ProtocolVersionId::Version27),
+            packed_version(ProtocolSemanticVersion::new(ProtocolVersionId::Version27, 0.into())),
             vec![1; 32],
             vec![2; 32],
             vec![3; 32],
@@ -627,6 +644,104 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
         let lost = error.downcast::<ReplacedBlock>()?.0;
         assert_eq!(lost, if fork == 2 { saved.block } else { late });
         state.lock().unwrap().0.canonical = canonical.clone();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_inactive_saved_header_still_identifies_its_parent() -> anyhow::Result<()> {
+    use via_btc_client::client::CheckpointStatus;
+
+    for (fork, switch_back, invalid_parent) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let mut chain = Chain::default();
+        for height in 1..=4 {
+            chain.block(height, 0, vec![]);
+        }
+        let mut saved = chain.checkpoint(2);
+        let required = chain.checkpoint(4).block;
+        saved.required = Some(required);
+        let original = chain.canonical.clone();
+        if fork {
+            chain.block(3, 10, vec![]);
+            chain.block(4, 10, vec![]);
+        }
+        let source = std::sync::Mutex::new(chain);
+        let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
+            let mut chain = source.lock().unwrap();
+            let mut reply = chain.answer(&request);
+            if request["method"] == "getblockheader" {
+                if reply["height"] == 2 && !(invalid_parent && fork) {
+                    chain.canonical.remove(&4);
+                } else if reply["height"] == 4 && invalid_parent {
+                    reply["previousblockhash"] = json!(BlockHash::all_zeros());
+                } else if reply["height"] == 4 && switch_back {
+                    chain.canonical.clone_from(&original);
+                }
+            }
+            reply
+        })?;
+        let client = regtest_client(&server.url("watch"));
+        let result = client.check_checkpoint(saved).await;
+        if fork {
+            assert!(
+                matches!(result, Ok(CheckpointStatus::Replaced(block)) if block == required),
+                "{result:?}"
+            );
+        } else {
+            // The node fell behind without ever contradicting the saved path.
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_detector_comparison_uses_only_links_to_the_saved_block() -> anyhow::Result<()>
+{
+    use std::sync::Mutex;
+
+    use via_btc_client::client::{DetectorWindow, HeaderUpdate};
+    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
+    use zksync_types::btc_block::ReplacedBlock;
+
+    let mut chain = Chain::default();
+    for height in 1..=4 {
+        chain.block(height, 0, vec![]);
+    }
+    let saved = chain.checkpoint(4);
+    let rows = (1..=4).map(|h| (i64::from(h), chain.canonical[&h].to_string())).collect::<Vec<_>>();
+    let source = Arc::new(Mutex::new(chain));
+    let live = source.clone();
+    let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
+        live.lock().unwrap().answer(&request)
+    })?;
+    let client = regtest_client(&server.url("detector"));
+    let config = ViaReorgDetectorConfig::for_tests();
+    let mut window = DetectorWindow::default();
+    let initial = window.check(&client, &config, 1..=4, &rows, Some(saved)).await?;
+    assert!(matches!(initial, HeaderUpdate::Append(blocks) if blocks.is_empty()));
+    let other = {
+        let mut chain = source.lock().unwrap();
+        chain.block(3, 10, vec![]);
+        chain.block(4, 10, vec![]);
+        let other = chain.checkpoint(4);
+        chain.canonical.remove(&4);
+        other
+    };
+    for checkpoint in [other, saved] {
+        let error = window
+            .check(&client, &config, 3..=4, &[], Some(checkpoint))
+            .await
+            .err()
+            .expect("the tip is unavailable");
+        let lost = error.downcast_ref::<ReplacedBlock>().map(|r| r.0);
+        assert_eq!(lost, (checkpoint == saved).then_some(saved.block), "{error:#}");
     }
     Ok(())
 }

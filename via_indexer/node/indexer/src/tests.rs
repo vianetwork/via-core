@@ -277,11 +277,12 @@ async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> any
 
     let original = active.lock().unwrap().canonical.clone();
     active.lock().unwrap().block(1, 1, vec![]);
-    let error = reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
-    let startup = fixture.initializer(false).indexer_wallets().await.unwrap_err();
-    for failure in [error, startup] {
-        assert!(failure.is::<ReplacedBlock>(), "{failure:#}");
-        assert!(format!("{failure:#}").contains("commit rejected"), "{failure:#}");
+    for error in [
+        reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err(),
+        fixture.initializer(false).indexer_wallets().await.unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+        assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original[&1]);
     }
     assert!(!fixture.stopped().await?);
     active.lock().unwrap().canonical = original;
@@ -438,6 +439,8 @@ async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
+    use via_indexer_dal::via_indexer_dal::{ViaIndexerDal, HISTORY_OWNER};
+
     let fixture = Fixture::new(|_, _| {}).await?;
     let mut storage = fixture.pool.connection().await?;
     let mut metadata = storage.via_indexer_dal();
@@ -447,6 +450,10 @@ async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
     assert_eq!(fixture.checkpoint().await?, 1);
     metadata.delete_metadata().await?;
     assert!(metadata.advance_checkpoint(module, saved, &Default::default()).await.is_err());
+    let owner = HISTORY_OWNER.begin(&mut storage).await?;
+    let error = ViaIndexerDal::commit_displacement(owner, module, saved.block).await.unwrap_err();
+    assert!(format!("{error:#}").contains("Missing history checkpoint"), "{error:#}");
+    assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.block);
     assert_eq!(fixture.checkpoint().await?, 0);
     Ok(())
 }
