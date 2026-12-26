@@ -94,6 +94,12 @@ acknowledgment retries the identical batch and verifies durable equality; it doe
 complete public transcript before marking possible signing, then commit `may_have_signed` before consuming secret
 nonces. Persist the complete public signature result before export.
 
+Before sending saved shares,
+[recheck the withdrawal sources](../adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md). This includes the
+first send and every retry. A coordinator restoring an unfinished signed attempt publishes its public nonce transcript
+and waits for the local signer to pass the same check. If a request cannot be verified, withhold the shares and keep the
+original attempt and reservations.
+
 On restart, incomplete attempts retire without reconstructing secret nonces. Only locally unsigned, unexposed attempts
 may release their reservations. Exposed or possibly signed attempts remain held. Signed recovery uses durable public
 results. Finalized recovery retries the identical transaction bytes until accepted canonical inclusion, subject to the

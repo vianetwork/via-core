@@ -15,11 +15,11 @@ use via_musig2::{
     Signer,
 };
 use via_verifier_dal::{
-    via_indexer_dal::ViaIndexerDal,
-    withdrawals_dal::{WithdrawalAttemptRecord, WithdrawalAttemptState},
-    Connection, ConnectionPool, Verifier, VerifierDal,
+    via_indexer_dal::ViaIndexerDal, withdrawals_dal::WithdrawalAttemptState, Connection,
+    ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_state::sync::ViaState;
+use via_verifier_types::withdrawal::WithdrawalRequest;
 use via_withdrawal_client::client::WithdrawalClient;
 use zksync_config::{
     configs::{
@@ -31,10 +31,13 @@ use zksync_types::via_roles::ViaNodeRole;
 
 use crate::{
     auth::{random_id, Binding, Envelope, MAX_BODY},
+    metrics::METRICS,
     sessions::withdrawal::WithdrawalSession,
     traits::ISession,
     transport::{self, TransportVersion},
-    types::{NoncePair, PartialSignaturePair, SessionOperation, SigningSessionResponse},
+    types::{
+        AdmittedContent, NoncePair, PartialSignaturePair, SessionOperation, SigningSessionResponse,
+    },
     utils::{decode_nonce, decode_signature, encode_nonce, encode_signature},
 };
 
@@ -44,7 +47,31 @@ pub(crate) struct CachedShares {
     pub nonces: PublicTranscript,
     pub shares: BTreeMap<usize, PartialSignaturePair>,
 }
-use crate::types::AdmittedContent;
+
+struct PendingShares<'a> {
+    snapshot: &'a SigningSessionResponse,
+    cached: &'a CachedShares,
+    expected: &'a [WithdrawalRequest],
+}
+
+impl PendingShares<'_> {
+    async fn recheck_source(
+        &self,
+        tx: &mut Connection<'_, Verifier>,
+        wallet: &[u8],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.expected.is_empty(), "Missing admitted withdrawals");
+        let references: Vec<_> = self.expected.iter().map(|request| request.id.clone()).collect();
+        let current =
+            tx.via_withdrawal_dal().load_expected_withdrawals(wallet, &references).await?;
+        anyhow::ensure!(
+            current == self.expected,
+            "Withdrawal requests changed before sending shares"
+        );
+        Ok(())
+    }
+}
+
 struct LiveRound {
     id: [u8; 32],
     content: Vec<u8>,
@@ -62,6 +89,7 @@ pub struct ViaWithdrawalVerifier {
     client: reqwest::Client,
     via_bridge_config: ViaBridgeConfig,
     state: ViaState,
+    share_source_check: vise::Gauge,
     live: Option<LiveRound>,
 }
 
@@ -105,6 +133,7 @@ impl ViaWithdrawalVerifier {
             client: reqwest::Client::new(),
             via_bridge_config,
             state,
+            share_source_check: METRICS.withdrawal_share_source_check.clone(),
             live: None,
         })
     }
@@ -176,10 +205,11 @@ impl ViaWithdrawalVerifier {
         wallets.is_valid_bridge_address(self.via_bridge_config.bridge_address()?)
     }
 
-    async fn check_submission(
+    async fn admit_submission(
         &self,
         owner: &mut Connection<'_, Verifier>,
         wallet: &[u8],
+        pending: Option<PendingShares<'_>>,
     ) -> anyhow::Result<()> {
         let saved = owner.via_indexer_dal().ready_watch_checkpoint().await?.context(
             "Withdrawal submission paused. Check Bitcoin reader progress and recovery markers.",
@@ -189,7 +219,13 @@ impl ViaWithdrawalVerifier {
         // Recheck the position and roles under the same invalidation lock as withdrawal admission.
         let mut tx = owner.start_transaction().await?;
         let checked = async {
-            tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet).await?;
+            if let Some(shares) = &pending {
+                let source = shares.recheck_source(&mut tx, wallet).await;
+                self.share_source_check.set(if source.is_ok() { 1 } else { -1 });
+                source.context("Cannot verify withdrawal sources before sending shares")?;
+            } else {
+                tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet).await?;
+            }
             anyhow::ensure!(
                 tx.via_indexer_dal().watch_checkpoint().await? == saved,
                 "Bitcoin checkpoint changed before withdrawal submission"
@@ -199,6 +235,18 @@ impl ViaWithdrawalVerifier {
                 self.state.is_caught_up(saved).await?,
                 "Bitcoin reader fell behind before withdrawal submission"
             );
+            // Hold the invalidation lock through the bounded request so a rollback cannot overtake the send.
+            if let Some(shares) = pending {
+                self.request(
+                    "POST",
+                    "/session/signature",
+                    shares.snapshot.round_id,
+                    shares.snapshot.content_hash,
+                    serde_json::to_vec(&shares.cached.shares)?,
+                    shares.snapshot.transport,
+                )
+                .await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -319,6 +367,14 @@ impl ViaWithdrawalVerifier {
         Ok(snapshot)
     }
 
+    async fn matches_domain(&self, wallet: &[u8], bound: &AdmittedContent) -> anyhow::Result<bool> {
+        Ok(bound.wallet == wallet
+            && bound.network == self.btc_client.get_network()
+            && bound.chain_id == self.withdrawal_session.chain_id().await?
+            && bound.participants == self.via_bridge_config.verifiers_pub_keys
+            && bound.tweak == self.verifier_config.bridge_address_merkle_root)
+    }
+
     async fn iteration(
         &mut self,
         owner: &mut Connection<'_, Verifier>,
@@ -342,11 +398,7 @@ impl ViaWithdrawalVerifier {
                 let recovered: anyhow::Result<()> = async {
                     let bound: AdmittedContent = bincode::deserialize(&record.content)?;
                     anyhow::ensure!(
-                        bound.wallet == wallet
-                            && bound.network == self.btc_client.get_network()
-                            && bound.chain_id == self.withdrawal_session.chain_id().await?
-                            && bound.participants == self.via_bridge_config.verifiers_pub_keys
-                            && bound.tweak == self.verifier_config.bridge_address_merkle_root,
+                        self.matches_domain(wallet, &bound).await?,
                         "Changed finalized recovery domain"
                     );
                     let operation: SessionOperation = bincode::deserialize(&bound.proposal)?;
@@ -377,12 +429,7 @@ impl ViaWithdrawalVerifier {
             .await?;
             snapshot = self.snapshot().await?;
         }
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.id != snapshot.round_id)
-        {
-            let old = self.live.take().unwrap();
+        if let Some(old) = self.live.take_if(|live| live.id != snapshot.round_id) {
             let record = owner
                 .via_withdrawal_dal()
                 .get_withdrawal_attempt(wallet, &old.id)
@@ -411,7 +458,7 @@ impl ViaWithdrawalVerifier {
             "Changed participant count"
         );
         let operation: SessionOperation = bincode::deserialize(&snapshot.session_op)?;
-        let messages = operation.get_message_to_sign();
+        let SessionOperation::Withdrawal(candidate, messages, _) = &operation;
         anyhow::ensure!(!messages.is_empty(), "Empty signing round");
         validate_transcript(&snapshot.nonces, messages.len(), snapshot.required_signers)?;
         validate_transcript(
@@ -423,47 +470,45 @@ impl ViaWithdrawalVerifier {
             .via_withdrawal_dal()
             .get_withdrawal_attempt(wallet, &snapshot.round_id)
             .await?;
-        let record = if let Some(record) = existing {
+        let (record, expected) = if let Some(record) = existing {
             let bound: AdmittedContent = bincode::deserialize(&record.content)?;
             anyhow::ensure!(
                 record.content == snapshot.authorized_content
                     && bound.proposal == snapshot.session_op
-                    && bound.wallet == wallet
-                    && bound.chain_id == self.withdrawal_session.chain_id().await?
-                    && bound.network == self.btc_client.get_network()
-                    && bound.participants == self.via_bridge_config.verifiers_pub_keys
-                    && bound.tweak == self.verifier_config.bridge_address_merkle_root,
+                    && self.matches_domain(wallet, &bound).await?,
                 "Changed admitted context"
             );
-            record
+            (record, bound.expected)
         } else {
             let expected = self
                 .withdrawal_session
                 .authorize_withdrawal(&operation)
                 .await?;
-            let content = bincode::serialize(&AdmittedContent {
+            let admitted = AdmittedContent {
                 proposal: snapshot.session_op.clone(),
                 network: self.btc_client.get_network(),
                 chain_id: self.withdrawal_session.chain_id().await?,
                 wallet: wallet.to_vec(),
                 participants: self.via_bridge_config.verifiers_pub_keys.clone(),
                 tweak: self.verifier_config.bridge_address_merkle_root.clone(),
-                expected: expected.clone(),
-            })?;
+                expected,
+            };
+            let content = bincode::serialize(&admitted)?;
             anyhow::ensure!(
                 content == snapshot.authorized_content,
                 "Coordinator expected snapshot or wallet domain differs"
             );
-            owner
+            let record = owner
                 .via_withdrawal_dal()
                 .admit_withdrawal_attempt(
                     wallet,
                     &snapshot.round_id,
                     &content,
-                    &expected,
-                    &operation.get_unsigned_bridge_tx().utxos,
+                    &admitted.expected,
+                    &candidate.utxos,
                 )
-                .await?
+                .await?;
+            (record, admitted.expected)
         };
         if record.state == WithdrawalAttemptState::Retired {
             anyhow::bail!("Retired round cannot recreate nonce");
@@ -474,7 +519,7 @@ impl ViaWithdrawalVerifier {
         if let Some(bytes) = &record.public_signatures {
             let cached: CachedShares = serde_json::from_slice(bytes)?;
             return self
-                .publish_cached(owner, wallet, &snapshot, &operation, &record, &cached)
+                .publish_cached(owner, wallet, &snapshot, &operation, &expected, &cached)
                 .await;
         }
         if record.state == WithdrawalAttemptState::MayHaveSigned {
@@ -530,8 +575,10 @@ impl ViaWithdrawalVerifier {
         let nonce_bytes = &live.public_nonces;
         let own_nonces: BTreeMap<usize, NoncePair> = serde_json::from_slice(nonce_bytes)?;
         let index = self.signer_index()?;
-        if !contains_batch(&snapshot.nonces, &own_nonces, index)? {
-            self.check_submission(owner, wallet).await?;
+        if !contains_batch(&snapshot.nonces, &own_nonces, index, |pair| &pair.nonce)
+            .context("Coordinator substituted local nonce")?
+        {
+            self.admit_submission(owner, wallet, None).await?;
             self.request(
                 "POST",
                 "/session/nonce",
@@ -548,14 +595,9 @@ impl ViaWithdrawalVerifier {
         }
         // Decode and receive the full transcript before making signing risk durable.
         // Invalid public data must not strand an otherwise unsigned reservation.
-        let signers = self
-            .live
-            .as_mut()
-            .unwrap()
-            .signers
-            .as_mut()
-            .context("Round nonce already consumed")?;
-        for (input, signer) in signers.iter_mut().enumerate() {
+        let signers = &mut self.live.as_mut().unwrap().signers;
+        let active = signers.as_mut().context("Round nonce already consumed")?;
+        for (input, signer) in active.iter_mut().enumerate() {
             for (other, nonce) in &snapshot.nonces[&input] {
                 if *other != index {
                     signer.receive_nonce(
@@ -575,13 +617,7 @@ impl ViaWithdrawalVerifier {
             .via_withdrawal_dal()
             .mark_withdrawal_may_have_signed(wallet, &snapshot.round_id, &record.content)
             .await?;
-        let mut signers = self
-            .live
-            .as_mut()
-            .unwrap()
-            .signers
-            .take()
-            .context("Round nonce already consumed")?;
+        let mut signers = signers.take().context("Round nonce already consumed")?;
         let mut shares = BTreeMap::new();
         for (input, signer) in signers.iter_mut().enumerate() {
             shares.insert(
@@ -598,8 +634,7 @@ impl ViaWithdrawalVerifier {
             .via_withdrawal_dal()
             .persist_withdrawal_signatures(wallet, &snapshot.round_id, &record.content, &bytes)
             .await?;
-        self.publish_cached(owner, wallet, &snapshot, &operation, &record, &cached)
-            .await
+        self.publish_cached(owner, wallet, &snapshot, &operation, &expected, &cached).await
     }
 
     async fn publish_cached(
@@ -608,7 +643,7 @@ impl ViaWithdrawalVerifier {
         wallet: &[u8],
         snapshot: &SigningSessionResponse,
         operation: &SessionOperation,
-        record: &WithdrawalAttemptRecord,
+        expected: &[WithdrawalRequest],
         cached: &CachedShares,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -616,29 +651,13 @@ impl ViaWithdrawalVerifier {
             "Coordinator changed signed nonce transcript"
         );
         let index = self.signer_index()?;
-        let mut submitted = true;
-        for (input, pair) in &cached.shares {
-            match snapshot.signatures.get(input).and_then(|m| m.get(&index)) {
-                Some(value) => {
-                    anyhow::ensure!(value == &pair.signature, "Coordinator changed cached share")
-                }
-                None => submitted = false,
-            }
+        if !contains_batch(&snapshot.signatures, &cached.shares, index, |pair| &pair.signature)
+            .context("Coordinator changed cached share")?
+        {
+            let pending = PendingShares { snapshot, cached, expected };
+            return self.admit_submission(owner, wallet, Some(pending)).await;
         }
-        if !submitted {
-            self.check_submission(owner, wallet).await?;
-            self.request(
-                "POST",
-                "/session/signature",
-                snapshot.round_id,
-                snapshot.content_hash,
-                serde_json::to_vec(&cached.shares)?,
-                snapshot.transport,
-            )
-            .await?;
-            return Ok(());
-        }
-        let messages = operation.get_message_to_sign();
+        let SessionOperation::Withdrawal(candidate, messages, _) = operation;
         if !complete(
             &snapshot.signatures,
             messages.len(),
@@ -646,7 +665,7 @@ impl ViaWithdrawalVerifier {
         ) {
             return Ok(());
         }
-        let mut transaction = operation.get_unsigned_bridge_tx().tx;
+        let mut transaction = candidate.tx.clone();
         for (input, message) in messages.iter().enumerate() {
             let nonces = snapshot.nonces[&input]
                 .iter()
@@ -693,7 +712,7 @@ impl ViaWithdrawalVerifier {
         let bytes = bitcoin::consensus::serialize(&transaction);
         owner
             .via_withdrawal_dal()
-            .finalize_withdrawal_attempt(wallet, &snapshot.round_id, &record.content, &bytes)
+            .finalize_withdrawal_attempt(wallet, &snapshot.round_id, &snapshot.authorized_content, &bytes)
             .await?;
         crate::metrics::METRICS
             .session_time
@@ -716,7 +735,8 @@ impl ViaWithdrawalVerifier {
             return Ok(());
         }
         let transaction: Transaction = bitcoin::consensus::deserialize(bytes)?;
-        let authorized = operation.get_unsigned_bridge_tx().tx;
+        let SessionOperation::Withdrawal(candidate, ..) = operation;
+        let authorized = &candidate.tx;
         anyhow::ensure!(
             transaction.version == authorized.version
                 && transaction.lock_time == authorized.lock_time
@@ -733,7 +753,7 @@ impl ViaWithdrawalVerifier {
                     }),
             "Finalized transaction differs from authorized proposal"
         );
-        self.check_submission(owner, wallet).await?;
+        self.admit_submission(owner, wallet, None).await?;
         self.btc_client
             .broadcast_signed_transaction(&hex::encode(bytes))
             .await?;
@@ -772,16 +792,19 @@ fn complete(transcript: &PublicTranscript, inputs: usize, signers: usize) -> boo
             .values()
             .all(|values| values.len() == signers && values.keys().copied().eq(0..signers))
 }
-fn contains_batch(
+
+// A missing input permits replay only if every contribution already present matches.
+fn contains_batch<T>(
     transcript: &PublicTranscript,
-    own: &BTreeMap<usize, NoncePair>,
+    own: &BTreeMap<usize, T>,
     signer: usize,
+    encoded: impl Fn(&T) -> &str,
 ) -> anyhow::Result<bool> {
     let mut present = true;
     for (input, pair) in own {
         match transcript.get(input).and_then(|values| values.get(&signer)) {
             Some(value) => {
-                anyhow::ensure!(value == &pair.nonce, "Coordinator substituted local nonce")
+                anyhow::ensure!(value == encoded(pair), "Contribution differs at input {input}")
             }
             None => present = false,
         }

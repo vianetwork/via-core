@@ -291,6 +291,19 @@ reservations survive restart even when another verifier signed first. Coin selec
 reservations and observed inputs. Nonces and shares are persisted as complete public batches before export; the durable
 `may_have_signed` marker precedes irreversible nonce consumption.
 
+Before each share submission, including a retry after restart, the signer
+[checks every original request again](../docs/adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md). An
+invalidated batch, an unreadable source or any changed request pauses that submission. The coordinator restores an
+unfinished round's public nonces and waits for its own signer to pass the same check. Preserve the saved shares and
+reservations. The same shares can be sent once the original requests and all other checks pass. An earlier submission
+may already have reached a peer.
+
+Monitor `via_verifier_coordinator_withdrawal_share_source_check` separately on the coordinator and verifier. It reports
+the last check in this process. A value of `-1` means the signer withheld shares. Inspect the source batch, request,
+reader progress and recovery markers. A value of `0` means no check yet. A value of `1` means the source matched. It
+cannot establish delivery or payment. A restart can clear the local reading and a refusal between scrapes may go unseen.
+Verify alert delivery and the no-data case before enabling signing.
+
 An unfinished in-memory round does not expire by age. Slow polling, source-import latency or a peer's temporary
 admission failure keeps the same proposal and nonce transcript rather than repeatedly exposing fresh requests and
 inputs. A positive observation of the proposed payment permits the next round, without releasing the earlier payment's
