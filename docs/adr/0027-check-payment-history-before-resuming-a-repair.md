@@ -25,6 +25,9 @@ Check the original history, earlier dependencies and opening wallets before acce
 history independently from the configured bootstrap transaction. Preserve both copies if they disagree or if a stop
 lacks the evidence needed to resume. Never infer a missing checksum from the restored rows alone.
 
+Treat the checksum encoding as stored data. A change to the fields, their order or their encoding must explain how to
+verify older evidence before upgrading it. Preserve mismatches for independent replay and reconciliation.
+
 The checks cost storage and verification time. They help detect accidentally mixed copies. They cannot authenticate a
 backup or protect against replacing the data and its evidence together. Preserve one consistent recovery point across
 both schemas. These checks do not authorize changes to balances, votes, withdrawals or signing.
