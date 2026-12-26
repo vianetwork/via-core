@@ -204,6 +204,12 @@ duration, reads from a pruned Bitcoin node and recovery costs need measurement a
 
 ## Decision before implementation
 
+In a separate nine-case SQL exercise, the rule compared the proof and vote positions, required the exact proof and both
+blocks on the accepted path, then checked sender readiness. An earlier proof with a late confirmation left the vote
+waiting. Restoring readiness made it count. Only the proof-first order passed within one block. A later, unknown or
+different proof and replacement of either block all left the vote out. These were synthetic inputs to the proposed rule.
+The current reader still follows the restart tests above.
+
 Start with prospective evidence only. Keep the existing confirmation requirement for counting until the common maturity
 and exact-proof rules are in place. Decide how to handle a missing sender binding, conflicting votes and pre-upgrade
 history separately. In particular, a vote backed by an earlier canonical proof must never be treated like a vote for a

@@ -10,8 +10,8 @@ boundaries. Topic notes retain detailed evidence; ADRs own accepted consequentia
 
 ## Notes
 
-- [Votes seen before local confirmation](early-vote-recovery.md) compares ordered evidence, delayed counting,
-  bounded queues and replay. It includes a synthetic storage comparison and the open decisions.
+- [Votes seen before local confirmation](early-vote-recovery.md) compares ordered evidence, delayed counting, bounded
+  queues and replay. It includes a synthetic storage comparison and the open decisions.
 - [Verifier checkpoints and proof
   continuity](verifier-checkpoint-and-proof-continuity.md): why a reorg made
   the verifier skip the proof for batch 265, what established software does
