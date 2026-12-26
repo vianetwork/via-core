@@ -26,8 +26,7 @@ async fn a_missing_or_substituted_replayed_deposit_cannot_replace_the_original(
         assert_error(fixture.poll().await, reason);
         fixture.assert_paused(reason, Hold::Retry).await?;
         // Replanning after another fork must preserve the changed copy too.
-        let mut next = Chain::default();
-        next.bootstrap(&fixture_wallets());
+        let (mut next, _, _) = bootstrapped_chain();
         next.block(2, 2, vec![]);
         let alternate = server(next)?;
         assert_error(fixture.poll_at(&alternate.url("second-fork")).await, reason);
@@ -118,8 +117,7 @@ async fn a_changed_original_cannot_be_replaced_before_planning_or_publishing() -
             // A running reader checks the copy's opening wallets before publication.
             ("UPDATE via_wallets SET address = 'invalid' WHERE role = 'Bridge'", opening),
         ] {
-            let (fixture, source, _) = Fixture::two_deposits().await?;
-            let original = fixture.deposits().await?;
+            let (fixture, source, original) = Fixture::two_deposits().await?;
             source.lock().unwrap().block(3, 1, vec![]);
             if staged {
                 fixture.stage_replay().await?;
@@ -148,8 +146,7 @@ async fn a_gap_found_on_startup_leaves_a_durable_stop_on_either_branch() -> anyh
         (parent, false, Hold::Dispute),
         (skipped, false, Hold::Dispute),
     ] {
-        let (fixture, source, _) = Fixture::two_deposits().await?;
-        let original = fixture.deposits().await?;
+        let (fixture, source, original) = Fixture::two_deposits().await?;
         if displaced {
             source.lock().unwrap().block(3, 1, vec![]);
         }
@@ -164,8 +161,7 @@ async fn a_gap_found_on_startup_leaves_a_durable_stop_on_either_branch() -> anyh
 
 #[tokio::test]
 async fn a_later_restore_cannot_push_a_payment_beyond_the_rebuild_target() -> anyhow::Result<()> {
-    let (fixture, source, _) = Fixture::two_deposits().await?;
-    let original = fixture.deposits().await?;
+    let (fixture, source, original) = Fixture::two_deposits().await?;
     let saved = source.lock().unwrap().checkpoint(2);
     fixture.rewind_position(saved).await?;
     let mut store = fixture.pool.connection().await?;
@@ -186,7 +182,7 @@ async fn a_later_restore_cannot_push_a_payment_beyond_the_rebuild_target() -> an
     let reason = "history beyond the replay target";
     fixture.assert_kept(&original, reason, Hold::Dispute).await?;
     assert_error(fixture.open(false).await, reason);
-    assert_eq!(fixture.deposit_ids("via_history_rebuild.deposits").await?.len(), 1);
+    assert_eq!(fixture.deposit_ids("via_history_rebuild.deposits").await?, original[..1]);
     Ok(())
 }
 
@@ -269,9 +265,7 @@ async fn a_replay_without_its_source_is_not_an_empty_database() -> anyhow::Resul
 #[tokio::test]
 async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
 ) -> anyhow::Result<()> {
-    let wallets = fixture_wallets();
-    let mut chain = Chain::default();
-    let genesis = chain.bootstrap(&wallets);
+    let (mut chain, genesis, wallets) = bootstrapped_chain();
     // The bootstrap covers block 1 but its transaction first appears in block 3.
     let bootstrap = chain.transactions[&genesis.bootstrap_txids[0]].clone();
     chain.block(1, 1, vec![]);
@@ -283,7 +277,7 @@ async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
     let reason = "Saved Bitcoin position differs from the stored path";
     fixture.assert_paused(reason, Hold::Retry).await?;
     assert_error(fixture.poll().await, "No retained history");
-    assert!(fixture.open(true).await.is_err());
+    assert_error(fixture.open(true).await, "History repair is pending");
     fixture.assert_kept(&[], reason, Hold::Retry).await?;
     assert_eq!(fixture.wallets_after(1).await?, wallets);
     Ok(())
@@ -291,10 +285,8 @@ async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
 
 #[tokio::test]
 async fn a_bootstrap_replacement_during_restart_survives_a_switch_back() -> anyhow::Result<()> {
-    let (mut fixture, source, _) = Fixture::two_deposits().await?;
-    let original = fixture.deposits().await?;
-    let mut branch = Chain::default();
-    let genesis = branch.bootstrap(&fixture_wallets());
+    let (mut fixture, source, original) = Fixture::two_deposits().await?;
+    let (mut branch, genesis, _) = bootstrapped_chain();
     let bootstrap = branch.transactions[&genesis.bootstrap_txids[0]].clone();
     branch.block(1, 1, vec![bootstrap]);
     branch.block(2, 1, vec![]);
@@ -325,8 +317,7 @@ async fn a_bootstrap_replacement_during_restart_survives_a_switch_back() -> anyh
 }
 
 async fn two_bootstraps(same_block: bool) -> anyhow::Result<(Fixture, String)> {
-    let mut chain = Chain::default();
-    let genesis = chain.bootstrap(&fixture_wallets());
+    let (mut chain, genesis, _) = bootstrapped_chain();
     let first = chain.transactions[&genesis.bootstrap_txids[0]].clone();
     let mut other = first.clone();
     other.lock_time = LockTime::from_consensus(17);
@@ -338,8 +329,7 @@ async fn two_bootstraps(same_block: bool) -> anyhow::Result<(Fixture, String)> {
     } else {
         chain.block(2, 0, vec![other]);
     }
-    let (fixture, _) = Fixture::switchable(chain, genesis).await?;
-    Ok((fixture, other_id))
+    Ok((Fixture::start(server(chain)?, genesis).await?, other_id))
 }
 
 #[tokio::test]
@@ -356,9 +346,7 @@ async fn configuring_another_mined_bootstrap_does_not_stop_the_saved_branch() ->
 
 #[tokio::test]
 async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Result<()> {
-    let mut chain = Chain::default();
-    let wallets = fixture_wallets();
-    let mut genesis = chain.bootstrap(&wallets);
+    let (mut chain, mut genesis, wallets) = bootstrapped_chain();
     let normalized = genesis.bootstrap_txids[0].clone();
     let mut bootstrap = chain.transactions.remove(&normalized).unwrap();
     // A wrapped witness input includes the redeem script in the Bitcoin transaction ID.
@@ -381,7 +369,9 @@ async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Re
     assert_eq!(fixture.reopen_wallets().await?, wallets);
     // The normalized ID alone cannot locate this transaction on Bitcoin.
     fixture.genesis.bootstrap_txids[0] = normalized;
-    assert!(fixture.open(false).await.is_err());
+    let error = assert_error(fixture.open(false).await, "Cannot verify Bitcoin bootstrap");
+    assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))), "{error:#}");
+    assert!(!fixture.stopped().await?);
     Ok(())
 }
 
@@ -481,13 +471,9 @@ async fn missing_checksums_are_not_recreated_from_the_rows_being_checked() -> an
     let erased = "UPDATE history_blocks SET effect_hash = NULL WHERE deposits > 0";
     assert_eq!(fixture.execute(erased).await?, 1);
     fixture.assert_kept(&[original], "stored Bitcoin ancestry", Hold::Dispute).await?;
-    let copies: (bool, bool) = sqlx::query_as(
-        "SELECT original.effect_hash IS NULL, replay.effect_hash IS NOT NULL
-         FROM history_blocks original JOIN via_history_rebuild.history_blocks replay USING (height)
-         WHERE original.deposits > 0",
-    )
-    .fetch_one(fixture.pool.connection().await?.conn())
-    .await?;
-    assert_eq!(copies, (true, true));
+    let sql = "SELECT original.effect_hash IS NULL, replay.effect_hash IS NOT NULL
+               FROM history_blocks original JOIN via_history_rebuild.history_blocks replay USING (height)
+               WHERE original.deposits > 0";
+    assert_eq!(fixture.row::<(bool, bool)>(sql).await?, (true, true));
     Ok(())
 }

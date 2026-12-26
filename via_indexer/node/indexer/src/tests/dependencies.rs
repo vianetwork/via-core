@@ -38,7 +38,8 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
 ) -> anyhow::Result<()> {
     let old = fixture_wallets();
     let (chain, genesis) = Chain::late_approvals(&old);
-    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+    let canonical = chain.canonical.clone();
+    let fixture = Fixture::start(server(chain)?, genesis).await?;
     fixture.scan(&[2]).await?;
     let mut storage = fixture.pool.connection().await?;
     let middle = "SELECT height, xmin::text FROM history_blocks WHERE height BETWEEN 4 AND 9 ORDER BY height";
@@ -52,7 +53,6 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
             .fetch_all(storage.conn())
             .await?;
     assert_eq!(hashes.len(), 12);
-    let canonical = source.lock().unwrap().canonical.clone();
     for (height, hash, parent) in hashes {
         let height = u32::try_from(height)?;
         assert_eq!(hash, canonical[&height].to_byte_array());
@@ -128,10 +128,8 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
         fixture.poll().await?;
         // Only 104 changed, but the approval at 2 depends on it.
         // The replay therefore starts at 2 and needs more than one batch.
-        let planned: i64 = sqlx::query_scalar("SELECT replay_from FROM history_repairs")
-            .fetch_one(fixture.pool.connection().await?.conn())
-            .await?;
-        assert_eq!(planned, 2);
+        let plan = "SELECT replay_from FROM history_repairs";
+        assert_eq!(fixture.row::<(i64,)>(plan).await?, (2,));
         // The second fork can replace many more blocks while leaving that starting point intact.
         let replacement = {
             let mut chain = source.lock().unwrap();
@@ -142,21 +140,14 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
         };
         // Restart with the approval replayed but the payments still in the original history.
         fixture.poll().await?;
-        let progress: i64 = sqlx::query_scalar(
-            "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata",
-        )
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
-        assert_eq!(progress, 2);
+        let progress = "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata";
+        assert_eq!(fixture.row::<(i64,)>(progress).await?, (2,));
         assert_eq!(fixture.deposits().await?, original);
         if displaced == 100 {
             fixture.recover().await?;
             assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, replacement));
-            let range: (i64, i64) =
-                sqlx::query_as("SELECT min(height), max(height) FROM archived_blocks")
-                    .fetch_one(fixture.pool.connection().await?.conn())
-                    .await?;
-            assert_eq!(range, (2, 104));
+            let range = "SELECT min(height), max(height) FROM archived_blocks";
+            assert_eq!(fixture.row::<(i64, i64)>(range).await?, (2, 104));
             assert!(fixture.deposits().await?.is_empty());
         } else {
             fixture.assert_paused("exceeds the history repair limit", Hold::Dispute).await?;

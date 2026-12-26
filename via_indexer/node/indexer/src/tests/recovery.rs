@@ -7,7 +7,7 @@ use crate::withdrawal_restart::payment;
 mod restores;
 
 fn switch_after_header(
-    source: Arc<std::sync::Mutex<Chain>>,
+    source: SharedChain,
     hash: bitcoin::BlockHash,
     switch: impl Fn(&mut Chain) + Send + Sync + 'static,
 ) -> anyhow::Result<BitcoinRpcServer> {
@@ -23,30 +23,29 @@ fn switch_after_header(
 }
 
 impl Fixture {
-    async fn two_deposits() -> anyhow::Result<(Self, Arc<std::sync::Mutex<Chain>>, Transaction)> {
-        let old = fixture_wallets();
-        let mut chain = Chain::default();
-        let genesis = chain.bootstrap(&old);
-        let first = deposit(&old.bridge, 10);
-        chain.block(2, 0, vec![first.clone()]);
-        chain.block(3, 0, vec![deposit(&old.bridge, 11)]);
+    /// Return the payment IDs in block order so a fork can check exactly which ones survived.
+    async fn two_deposits() -> anyhow::Result<(Self, SharedChain, [String; 2])> {
+        let (mut chain, genesis, old) = bootstrapped_chain();
+        let [first, second] = [10, 11].map(|nonce| deposit(&old.bridge, nonce));
+        let ids = [&first, &second].map(|tx| tx.compute_txid().to_string());
+        chain.block(2, 0, vec![first]);
+        chain.block(3, 0, vec![second]);
         let (fixture, source) = Fixture::switchable(chain, genesis).await?;
         fixture.scan(&[3]).await?;
-        Ok((fixture, source, first))
+        assert_eq!(fixture.deposits().await?, ids);
+        Ok((fixture, source, ids))
     }
 
     async fn staged_fork() -> anyhow::Result<(Self, String, String)> {
-        let old = fixture_wallets();
-        let mut chain = Chain::default();
-        let genesis = chain.bootstrap(&old);
-        let first = deposit(&old.bridge, 10);
-        let next = deposit(&old.bridge, 11);
-        chain.block(2, 0, vec![first.clone()]);
+        let (mut chain, genesis, wallets) = bootstrapped_chain();
+        let [first, next] = [10, 11].map(|nonce| deposit(&wallets.bridge, nonce));
+        let [old, new] = [&first, &next].map(|tx| tx.compute_txid().to_string());
+        chain.block(2, 0, vec![first]);
         let (fixture, source) = Fixture::switchable(chain, genesis).await?;
         fixture.scan(&[2]).await?;
-        source.lock().unwrap().block(2, 1, vec![next.clone()]);
+        source.lock().unwrap().block(2, 1, vec![next]);
         fixture.stage_replay().await?;
-        Ok((fixture, first.compute_txid().to_string(), next.compute_txid().to_string()))
+        Ok((fixture, old, new))
     }
 
     /// A one-batch fork takes two polls to plan and scan before publication.
@@ -66,17 +65,14 @@ async fn publication_is_atomic_across_a_rejected_commit_and_two_restarts() -> an
     assert_error(fixture.poll().await, "commit rejected");
     assert_eq!(fixture.deposits().await?, [old.as_str()]);
     assert!(fixture.stopped().await?);
-    let mut observer = fixture.pool.connection().await?;
     let counts = "SELECT (SELECT count(*) FROM archived_deposits),
                          (SELECT count(*) FROM via_history_rebuild.deposits),
                          (SELECT count(*) FROM history_repairs WHERE published_at IS NOT NULL)";
-    let before: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(observer.conn()).await?;
-    assert_eq!(before, (0, 1, 0));
+    assert_eq!(fixture.row::<(i64, i64, i64)>(counts).await?, (0, 1, 0));
     fixture.allow_commit().await?;
     fixture.recover().await?;
     fixture.recover().await?;
-    let after: (i64, i64, i64) = sqlx::query_as(counts).fetch_one(observer.conn()).await?;
-    assert_eq!(after, (1, 0, 1));
+    assert_eq!(fixture.row::<(i64, i64, i64)>(counts).await?, (1, 0, 1));
     assert_eq!(fixture.deposit_ids("archived_deposits").await?, [old]);
     assert_eq!(fixture.deposits().await?, [new]);
     Ok(())
@@ -143,14 +139,11 @@ async fn a_stale_snapshot_cannot_take_ownership_after_publication() -> anyhow::R
     let mut connection = fixture.pool.connection().await?;
     let mut stale = connection.start_transaction().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(stale.conn()).await?;
-    let query = "SELECT encode(tx_id, 'hex') FROM deposits";
-    let before: String = sqlx::query_scalar(query).fetch_one(stale.conn()).await?;
-    assert_eq!(before, old);
+    assert_eq!(deposits_on(stale.conn(), "deposits").await?, [old.as_str()]);
 
     fixture.recover().await?;
     assert_eq!(fixture.deposits().await?, [new]);
-    let after: String = sqlx::query_scalar(query).fetch_one(stale.conn()).await?;
-    assert_eq!(after, old);
+    assert_eq!(deposits_on(stale.conn(), "deposits").await?, [old]);
     let error = HISTORY_OWNER.acquire(&mut stale).await.unwrap_err().generalize();
     assert!(format!("{error:#}").contains("READ COMMITTED"), "{error:#}");
     stale.rollback().await?;
@@ -162,21 +155,17 @@ async fn cached_queries_return_to_visible_history_after_replay_rollback_and_comm
 ) -> anyhow::Result<()> {
     let (fixture, old, new) = Fixture::staged_fork().await?;
     let mut connection = fixture.pool.connection().await?;
-    let query = "SELECT encode(tx_id, 'hex') FROM deposits";
     for commit in [false, true] {
-        let visible: String = sqlx::query_scalar(query).fetch_one(connection.conn()).await?;
-        assert_eq!(visible, old);
+        assert_eq!(deposits_on(connection.conn(), "deposits").await?, [old.as_str()]);
         let mut tx = HISTORY_OWNER.begin(&mut connection).await?;
         tx.via_indexer_dal().use_rebuild().await?;
-        let staged: String = sqlx::query_scalar(query).fetch_one(tx.conn()).await?;
-        assert_eq!(staged, new);
+        assert_eq!(deposits_on(tx.conn(), "deposits").await?, [new.as_str()]);
         if commit {
             tx.commit().await?;
         } else {
             tx.rollback().await?;
         }
-        let visible: String = sqlx::query_scalar(query).fetch_one(connection.conn()).await?;
-        assert_eq!(visible, old);
+        assert_eq!(deposits_on(connection.conn(), "deposits").await?, [old.as_str()]);
     }
     Ok(())
 }
@@ -204,8 +193,7 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
     for (replace_parent, reason) in
         [(false, "History replay anchor changed"), (true, "Checking active Bitcoin ancestry")]
     {
-        let (fixture, source, _) = Fixture::two_deposits().await?;
-        let original = fixture.deposits().await?;
+        let (fixture, source, original) = Fixture::two_deposits().await?;
         let previous = source.lock().unwrap().canonical.clone();
         let fork = {
             let mut chain = source.lock().unwrap();
@@ -226,12 +214,9 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
         assert_error(fixture.poll_at(&server.url("walk")).await, reason);
         assert!(fixture.stopped().await?);
         assert_eq!(fixture.deposits().await?, original);
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT replay_from IS NULL AND conflict IS NULL FROM history_repairs WHERE published_at IS NULL",
-        )
-        .fetch_one(fixture.pool.connection().await?.conn())
-        .await?;
-        assert!(waiting);
+        let sql = "SELECT replay_from, conflict FROM history_repairs WHERE published_at IS NULL";
+        let pending: (Option<i64>, Option<String>) = fixture.row(sql).await?;
+        assert_eq!(pending, (None, None));
         fixture.recover().await?;
         assert!(fixture.deposits().await?.is_empty());
     }
@@ -240,12 +225,11 @@ async fn a_branch_change_during_the_fork_walk_cannot_seed_a_replay() -> anyhow::
 
 #[tokio::test]
 async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::Result<()> {
-    let (fixture, source, first) = Fixture::two_deposits().await?;
-    let original = fixture.deposits().await?;
+    let (fixture, source, original) = Fixture::two_deposits().await?;
     source.lock().unwrap().block(3, 1, vec![]);
     fixture.stage_replay().await?;
     let replacement = deposit(&fixture_wallets().bridge, 13);
-    let expected = [first.compute_txid().to_string(), replacement.compute_txid().to_string()];
+    let expected = [original[0].clone(), replacement.compute_txid().to_string()];
     let server = BitcoinRpcServer::new(None, false, move |_, request| {
         let mut chain = source.lock().unwrap();
         if request["method"] == "getblockhash" && request["params"][0] == 3 {
@@ -256,12 +240,9 @@ async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::R
     assert_error(fixture.poll_at(&server.url("publication")).await, "replaced by");
     assert!(fixture.stopped().await?);
     assert_eq!(fixture.deposits().await?, original);
-    let counts: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM archived_blocks), (SELECT count(*) FROM via_history_rebuild.history_blocks)",
-    )
-    .fetch_one(fixture.pool.connection().await?.conn())
-    .await?;
-    assert_eq!(counts, (0, 1));
+    let sql = "SELECT (SELECT count(*) FROM archived_blocks),
+                      (SELECT count(*) FROM via_history_rebuild.history_blocks)";
+    assert_eq!(fixture.row::<(i64, i64)>(sql).await?, (0, 1));
     fixture.recover().await?;
     assert_eq!(fixture.deposits().await?, expected);
     Ok(())
@@ -269,45 +250,45 @@ async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::R
 
 #[tokio::test]
 async fn a_second_fork_replans_from_the_visible_branch_before_publishing() -> anyhow::Result<()> {
-    let (fixture, source, first) = Fixture::two_deposits().await?;
-    let original = fixture.deposits().await?;
+    let (fixture, source, original) = Fixture::two_deposits().await?;
     source.lock().unwrap().block(3, 1, vec![deposit(&fixture_wallets().bridge, 12)]);
     fixture.stage_replay().await?;
     assert_eq!(fixture.deposits().await?, original);
     // The second fork also replaces the block used to seed the first replay.
     {
         let mut next = source.lock().unwrap();
+        let block = next.block_by_hash(next.canonical[&2]);
+        let first = block.txdata.iter().find(|tx| tx.compute_txid().to_string() == original[0]);
+        let first = first.context("Missing original deposit in block 2")?.clone();
         next.block(2, 2, vec![]);
-        next.block(3, 2, vec![first.clone()]);
+        next.block(3, 2, vec![first]);
     }
     fixture.recover().await?;
-    assert_eq!(fixture.deposits().await?, [first.compute_txid().to_string()]);
-    assert_eq!(fixture.deposit_ids("archived_deposits").await?.len(), 2);
+    assert_eq!(fixture.deposits().await?, original[..1]);
+    assert_eq!(fixture.deposit_ids("archived_deposits").await?, original);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_restore_keeps_the_agreed_prefix_with_or_without_a_second_fork() -> anyhow::Result<()> {
     for second_fork in [false, true] {
-        let (fixture, source, first) = Fixture::two_deposits().await?;
+        let (fixture, source, original) = Fixture::two_deposits().await?;
         let saved = source.lock().unwrap().checkpoint(2);
-        let mut expected = fixture.deposits().await?;
-        assert_eq!(expected.len(), 2);
         fixture.rewind_position(saved).await?;
         if second_fork {
             fixture.open(false).await?;
             fixture.poll().await?;
             assert!(fixture.stopped().await?);
             source.lock().unwrap().block(3, 1, vec![]);
-            expected = vec![first.compute_txid().to_string()];
         }
+        let expected = if second_fork { &original[..1] } else { &original[..] };
         let recovered = fixture.recover().await;
         assert!(recovered.is_ok(), "second_fork={second_fork} {recovered:?}");
         assert_eq!(fixture.checkpoint().await?, 3, "second_fork={second_fork}");
         assert_eq!(fixture.deposits().await?, expected, "second_fork={second_fork}");
         // The verified prefix is shared by the old and new histories.
         let archived = fixture.deposit_ids("archived_deposits").await?;
-        assert_eq!(archived.len(), 1, "second_fork={second_fork}");
+        assert_eq!(archived, original[1..], "second_fork={second_fork}");
     }
     Ok(())
 }
@@ -325,9 +306,7 @@ async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::R
         .await?)
     }
 
-    let old = fixture_wallets();
-    let mut chain = Chain::default();
-    let genesis = chain.bootstrap(&old);
+    let (mut chain, genesis, old) = bootstrapped_chain();
     let [a, b] = [10, 11].map(|n| deposit(&old.bridge, n));
     chain.block(2, 0, vec![a.clone(), b.clone()]);
     let (fixture, source) = Fixture::switchable(chain, genesis).await?;
@@ -348,8 +327,7 @@ async fn reordered_deposits_at_the_same_height_match_a_fresh_scan() -> anyhow::R
         assert_eq!((position.block_number(), position.vout()), (2, 0));
         assert_eq!(&order[position.tx_index() as usize], new_id);
     }
-    let fresh = Fixture { pool: ConnectionPool::<Indexer>::test_pool().await, ..fixture };
-    fresh.open(false).await?;
+    let fresh = Fixture::start(fixture.server, fixture.genesis).await?;
     fresh.scan(&[2]).await?;
     assert_eq!(replayed, rows(&fresh).await?);
     Ok(())
@@ -369,9 +347,9 @@ async fn two_deposit_messages_for_one_transaction_count_as_one_stored_payment() 
     })
     .await?;
     fixture.scan(&[2]).await?;
-    let row: (i32, String) = sqlx::query_as(
-        "SELECT deposits, receiver FROM history_blocks JOIN deposits ON height = block_number WHERE height = 2"
-    ).fetch_one(fixture.pool.connection().await?.conn()).await?;
+    let sql = "SELECT deposits, receiver FROM history_blocks
+               JOIN deposits ON height = block_number WHERE height = 2";
+    let row: (i32, String) = fixture.row(sql).await?;
     assert_eq!(row, (1, format!("0x{}", "08".repeat(20))));
     fixture.open(false).await?;
     assert!(!fixture.stopped().await?);
@@ -400,14 +378,10 @@ async fn fork_after_rotation_replays_remined_outputs_and_keeps_old_payments() ->
     fixture.recover().await?;
     assert_eq!(fixture.wallets_after(4).await?, old);
     assert_eq!(fixture.checkpoint().await?, 4);
-    let rows: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE block_number=2), count(*) FILTER (WHERE block_number=3),
-                count(*) FILTER (WHERE block_number=4), (SELECT count(*) FROM archived_withdrawals)
-         FROM withdrawals",
-    )
-    .fetch_one(fixture.pool.connection().await?.conn())
-    .await?;
-    assert_eq!(rows, (2, 0, 7, 8));
+    let sql = "SELECT count(*) FILTER (WHERE block_number=2), count(*) FILTER (WHERE block_number=3),
+                      count(*) FILTER (WHERE block_number=4), (SELECT count(*) FROM archived_withdrawals)
+               FROM withdrawals";
+    assert_eq!(fixture.row::<(i64, i64, i64, i64)>(sql).await?, (2, 0, 7, 8));
     fixture.scan(&[4]).await?;
     Ok(())
 }
@@ -427,14 +401,9 @@ async fn mixed_restore_archives_an_abandoned_wallet_and_both_later_outputs() -> 
     fixture.recover().await?;
     assert_eq!(fixture.position().await?, source.lock().unwrap().checkpoint(3));
     assert_eq!(fixture.wallets_after(3).await?, old);
-    let rows: (i64, i64, bool) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM withdrawals), (SELECT count(*) FROM archived_withdrawals),
-                EXISTS(SELECT 1 FROM archived_wallets WHERE address = $1 AND l1_block_number = 3)",
-    )
-    .bind(taproot(4).to_string())
-    .fetch_one(fixture.pool.connection().await?.conn())
-    .await?;
-    assert_eq!(rows, (0, 2, true));
+    let sql = "SELECT (SELECT count(*) FROM withdrawals), (SELECT count(*) FROM archived_withdrawals),
+                      (SELECT address FROM archived_wallets WHERE role = 'Bridge' AND l1_block_number = 3)";
+    assert_eq!(fixture.row::<(i64, i64, String)>(sql).await?, (0, 2, taproot(4).to_string()));
     Ok(())
 }
 
@@ -450,13 +419,9 @@ async fn a_hashed_store_without_ancestry_needs_one_verified_rebuild() -> anyhow:
     fixture.genesis.bootstrap_txids = txids;
     fixture.recover().await?;
     fixture.recover().await?;
-    let rows: (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM history_blocks), (SELECT count(*) FROM history_repairs),
-                (SELECT count(*) FROM archived_deposits)",
-    )
-    .fetch_one(fixture.pool.connection().await?.conn())
-    .await?;
-    assert_eq!(rows, (2, 1, 0));
+    let sql = "SELECT (SELECT count(*) FROM history_blocks),
+                      (SELECT count(*) FROM history_repairs), (SELECT count(*) FROM archived_deposits)";
+    assert_eq!(fixture.row::<(i64, i64, i64)>(sql).await?, (2, 1, 0));
     assert_eq!(fixture.deposits().await?, [id]);
     Ok(())
 }
@@ -473,9 +438,10 @@ async fn an_earlier_wallet_disagreement_preserves_both_copies_and_blocks_reset(
         .bind(old.to_string())
         .execute(storage.conn())
         .await?;
-    fixture.assert_paused("conflict (wallets)", Hold::Dispute).await?;
-    for reset in [false, true] {
-        assert!(fixture.open(reset).await.is_err());
+    let conflict = "conflict (wallets)";
+    fixture.assert_paused(conflict, Hold::Dispute).await?;
+    for (reset, reason) in [(false, conflict), (true, "History repair is pending")] {
+        assert_error(fixture.open(reset).await, reason);
         assert!(fixture.stopped().await?);
         assert_eq!(fixture.wallets_after(1).await?.bridge, taproot(4));
         let kept: bool = sqlx::query_scalar(
@@ -506,10 +472,11 @@ async fn a_missing_or_moved_earlier_deposit_keeps_both_histories_for_inspection(
         .await?;
         fixture.scan(&[3]).await?;
         assert_eq!(fixture.execute(damage).await?, 1, "{damage}");
-        fixture.assert_paused("conflict (deposits)", Hold::Dispute).await?;
+        let reason = "conflict (deposits)";
+        fixture.assert_paused(reason, Hold::Dispute).await?;
         assert_eq!(fixture.deposits().await?.len(), visible, "{damage}");
         assert_eq!(fixture.deposit_ids("via_history_rebuild.deposits").await?, [id]);
-        assert!(fixture.open(false).await.is_err());
+        assert_error(fixture.open(false).await, reason);
     }
     Ok(())
 }

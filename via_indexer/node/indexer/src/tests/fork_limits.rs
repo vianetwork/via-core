@@ -18,13 +18,10 @@ impl Fixture {
         anyhow::bail!("History did not reach Bitcoin block {}", tip.height)
     }
 
+    // The reader rejects stopped checkpoints, but a refusal must preserve both fields.
     pub(super) async fn saved_block(&self) -> anyhow::Result<BitcoinBlock> {
-        let mut storage = self.pool.connection().await?;
-        let (height, hash): (i64, String) = sqlx::query_as(
-            "SELECT last_indexer_l1_block, last_indexer_l1_hash FROM indexer_metadata",
-        )
-        .fetch_one(storage.conn())
-        .await?;
+        let sql = "SELECT last_indexer_l1_block, last_indexer_l1_hash FROM indexer_metadata";
+        let (height, hash): (i64, String) = self.row(sql).await?;
         Ok(BitcoinBlock { height: height.try_into()?, hash: hash.parse()? })
     }
 
@@ -48,15 +45,13 @@ struct Fork {
 impl Fork {
     /// Bitcoin replaces the last `displaced` saved blocks and ends `growth` blocks higher.
     async fn new(displaced: u32, growth: u32) -> anyhow::Result<Self> {
-        let wallets = fixture_wallets();
+        let (mut chain, genesis, wallets) = bootstrapped_chain();
         let [kept, dropped, moved, added] = [1, 2, 3, 4].map(|n| deposit(&wallets.bridge, n));
         let (first, last) = (COMMON + 1, COMMON + displaced);
         let end = last + growth;
         let original = [(COMMON, kept.clone()), (first, dropped), (last, moved.clone())];
         let replacement = [(COMMON, kept), (first, moved), (end, added)];
 
-        let mut chain = Chain::default();
-        let genesis = chain.bootstrap(&wallets);
         let old_tip = mine(&mut chain, 0, COMMON..=last, &original);
         let (fixture, source) = Fixture::switchable(chain, genesis).await?;
         fixture.scan_to(old_tip).await?;
@@ -77,8 +72,9 @@ impl Fork {
     }
 
     async fn assert_refused(&self, reason: &str, hold: Hold) -> anyhow::Result<()> {
-        let error = self.fixture.poll().await.unwrap_err();
-        assert!(error.is::<ReplayPending>(), "{error:#}");
+        assert_replay_pending(self.fixture.poll().await, self.old_tip);
+        // Exercise the running reader's fork walk before startup can reject a gap on its own.
+        assert_error(self.fixture.poll().await, reason);
         // A restart must not get past the refusal.
         for _ in 0..2 {
             self.fixture.assert_paused(reason, hold).await?;
