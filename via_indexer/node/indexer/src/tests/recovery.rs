@@ -11,13 +11,9 @@ fn switch_after_header(
     hash: bitcoin::BlockHash,
     switch: impl Fn(&mut Chain) + Send + Sync + 'static,
 ) -> anyhow::Result<BitcoinRpcServer> {
-    let trigger = hash.to_string();
-    BitcoinRpcServer::new(None, false, move |_, request| {
-        let mut chain = source.lock().unwrap();
-        let reply = chain.answer(&request);
-        if request["method"] == "getblockheader" && request["params"][0] == trigger {
-            switch(&mut chain);
-        }
+    reply_to(source, "getblockheader", json!(hash), move |chain, request| {
+        let reply = chain.answer(request);
+        switch(chain);
         reply
     })
 }
@@ -244,12 +240,9 @@ async fn a_fork_at_the_final_bitcoin_check_rolls_back_publication() -> anyhow::R
     fixture.stage_replay().await?;
     let replacement = deposit(&fixture_wallets().bridge, 13);
     let expected = [original[0].clone(), replacement.compute_txid().to_string()];
-    let server = BitcoinRpcServer::new(None, false, move |_, request| {
-        let mut chain = source.lock().unwrap();
-        if request["method"] == "getblockhash" && request["params"][0] == 3 {
-            chain.block(3, 2, vec![replacement.clone()]);
-        }
-        chain.answer(&request)
+    let server = reply_to(source, "getblockhash", json!(3), move |chain, req| {
+        chain.block(3, 2, vec![replacement.clone()]);
+        chain.answer(req)
     })?;
     assert_error(fixture.poll_at(&server.url("publication")).await, "replaced by");
     assert!(fixture.stopped().await?);

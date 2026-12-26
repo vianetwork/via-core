@@ -174,15 +174,11 @@ async fn a_displaced_proposal_rolls_back_the_replay_batch() -> anyhow::Result<()
     fixture.rewind_position(saved).await?;
     fixture.open(false).await?;
     fixture.poll().await?;
-    // The final check sees a different block after the scanner wrote the deposit.
-    let server = BitcoinRpcServer::new(None, false, move |_, request| {
-        let mut chain = source.lock().unwrap();
-        if request["method"] == "getblockhash" && request["params"][0] == 3 {
-            let replacement = chain.block(3, 1, vec![]);
-            chain.canonical.insert(3, saved.through().hash);
-            return serde_json::json!(replacement);
-        }
-        chain.answer(&request)
+    // Only the final check sees the different block.
+    let server = reply_to(source, "getblockhash", json!(3), move |chain, _| {
+        let replacement = chain.block(3, 1, vec![]);
+        chain.canonical.insert(3, saved.through().hash);
+        json!(replacement)
     })?;
     assert_replay_pending(fixture.poll_at(&server.url("replay")).await, saved.through());
     let progress = "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata";

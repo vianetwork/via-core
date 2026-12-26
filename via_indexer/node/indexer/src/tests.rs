@@ -2,6 +2,7 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
+use serde_json::{json, Value};
 use via_btc_client::{bootstrap::ViaBootstrap, types::BitcoinError};
 use via_indexer_dal::{
     via_indexer_dal::{History, HistoryStop, IncompleteHistory, HISTORY_OWNER},
@@ -61,6 +62,23 @@ fn bootstrapped_chain() -> (Chain, ViaGenesisConfig, SystemWallets) {
 fn server(chain: Chain) -> anyhow::Result<BitcoinRpcServer> {
     BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, request| {
         chain.answer(&request)
+    })
+}
+
+/// Override one Bitcoin lookup while the rest of the scan reads the active chain.
+fn reply_to(
+    source: SharedChain,
+    method: &'static str,
+    key: Value,
+    reply: impl Fn(&mut Chain, &Value) -> Value + Send + Sync + 'static,
+) -> anyhow::Result<BitcoinRpcServer> {
+    BitcoinRpcServer::new(None, false, move |_, request| {
+        let mut chain = source.lock().unwrap();
+        if request["method"] == method && request["params"][0] == key {
+            reply(&mut chain, &request)
+        } else {
+            chain.answer(&request)
+        }
     })
 }
 
@@ -325,20 +343,15 @@ impl Fixture {
         checkpoint: u64,
     ) -> anyhow::Result<()> {
         // Only one header reply names the replacement. Restart sees the original branch.
-        let server = BitcoinRpcServer::new(None, false, move |_, req| {
-            let mut chain = source.lock().unwrap();
-            if req["method"] == "getblockheader"
-                && req["params"][0] == serde_json::json!(chain.canonical[&(changed - 1)])
-            {
-                let active = chain.canonical.clone();
-                for n in changed..=*active.keys().max().unwrap() {
-                    chain.block(n, 9, vec![]);
-                }
-                let reply = chain.answer(&req);
-                chain.canonical = active;
-                return reply;
+        let parent = json!(source.lock().unwrap().canonical[&(changed - 1)]);
+        let server = reply_to(source, "getblockheader", parent, move |chain, req| {
+            let active = chain.canonical.clone();
+            for n in changed..=*active.keys().max().unwrap() {
+                chain.block(n, 9, vec![]);
             }
-            chain.answer(&req)
+            let reply = chain.answer(req);
+            chain.canonical = active;
+            reply
         })?;
         assert_replay_pending(self.poll_at(&server.url("reader")).await, displaced);
         self.assert_stopped_at(checkpoint).await
@@ -896,8 +909,6 @@ async fn restart_waits_for_a_bitcoin_node_behind_the_checkpoint_or_proposal() ->
 
 #[tokio::test]
 async fn a_confirmed_proposal_can_prove_displacement_even_after_switchback() -> anyhow::Result<()> {
-    use serde_json::json;
-
     for in_child in [false, true] {
         let old = fixture_wallets();
         let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
@@ -959,14 +970,11 @@ async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() 
 
     let (fixture, source) = Fixture::late_proposal(5).await?;
     let saved = fixture.position().await?;
-    let common = serde_json::json!(source.lock().unwrap().canonical[&3]);
-    let server = BitcoinRpcServer::new(None, false, move |_, req| {
-        let mut chain = source.lock().unwrap();
-        if req["method"] == "getblockheader" && req["params"][0] == common {
-            chain.block(5, 1, vec![]);
-            chain.block(6, 1, vec![]);
-        }
-        chain.answer(&req)
+    let common = json!(source.lock().unwrap().canonical[&3]);
+    let server = reply_to(source, "getblockheader", common, |chain, req| {
+        chain.block(5, 1, vec![]);
+        chain.block(6, 1, vec![]);
+        chain.answer(req)
     })?;
     let client = bitcoin_chain::regtest_client(&server.url("admission"));
     let error = client.verified_tip(saved).await.unwrap_err();
@@ -981,17 +989,12 @@ async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> a
     let (fixture, source) = Fixture::late_proposal(4).await?;
     let saved = fixture.position().await?;
     // The dependency at 4 is active when checked. Its parent then reports a tip of 3.
-    let server = BitcoinRpcServer::new(None, false, move |_, req| {
-        let mut chain = source.lock().unwrap();
-        if req["method"] == "getblockheader"
-            && req["params"][0] == serde_json::json!(chain.canonical[&3])
-        {
-            let last = chain.canonical.remove(&4).unwrap();
-            let reply = chain.answer(&req);
-            chain.canonical.insert(4, last);
-            return reply;
-        }
-        chain.answer(&req)
+    let parent = json!(source.lock().unwrap().canonical[&3]);
+    let server = reply_to(source, "getblockheader", parent, |chain, req| {
+        let last = chain.canonical.remove(&4).unwrap();
+        let reply = chain.answer(req);
+        chain.canonical.insert(4, last);
+        reply
     })?;
     let client = bitcoin_chain::regtest_client(&server.url("admission"));
     let reason = "Bitcoin tip 3 is below 4";
@@ -1009,13 +1012,7 @@ async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> a
 async fn an_unknown_header_stops_history_only_if_the_saved_height_changed() -> anyhow::Result<()> {
     let (fixture, source) = Fixture::late_proposal(4).await?;
     let original = source.lock().unwrap().canonical[&4];
-    let rpc = source.clone();
-    let server = BitcoinRpcServer::new(None, false, move |_, req| {
-        if req["method"] == "getblockheader" && req["params"][0] == original.to_string() {
-            return serde_json::Value::Null;
-        }
-        rpc.lock().unwrap().answer(&req)
-    })?;
+    let server = reply_to(source.clone(), "getblockheader", json!(original), |_, _| Value::Null)?;
     let scanner = reader(&fixture.pool, &server.url("missing-header"));
     let retry = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
     assert!(matches!(retry.downcast_ref(), Some(BitcoinError::Rpc(_))), "{retry:#}");
@@ -1074,8 +1071,6 @@ async fn a_changed_ancestor_of_the_saved_block_stops_history() -> anyhow::Result
 
 #[tokio::test]
 async fn a_second_approval_cannot_hide_a_replacement_of_saved_work() -> anyhow::Result<()> {
-    use serde_json::json;
-
     let old = fixture_wallets();
     let next = taproot(5);
     // Block 3 contains a payment and approves a proposal from 2.
@@ -1136,15 +1131,11 @@ async fn only_a_switch_that_displaces_the_saved_proposal_stops_history() -> anyh
         }
         let original = source.lock().unwrap().canonical.clone();
         // Header 3 names the original 4. A switch at 4 alone displaces only unfinished work.
-        let branch = source.clone();
-        let server = BitcoinRpcServer::new(None, false, move |_, req| {
-            let mut chain = branch.lock().unwrap();
-            if req["method"] == "getblockhash" && req["params"][0] == tip {
-                for n in first..=tip {
-                    chain.block(n, 9, vec![]);
-                }
+        let server = reply_to(source.clone(), "getblockhash", json!(tip), move |chain, req| {
+            for n in first..=tip {
+                chain.block(n, 9, vec![]);
             }
-            chain.answer(&req)
+            chain.answer(req)
         })?;
         let result = fixture.poll_at(&server.url("reader")).await;
         if first == 3 {
@@ -1164,8 +1155,6 @@ async fn only_a_switch_that_displaces_the_saved_proposal_stops_history() -> anyh
 
 #[tokio::test]
 async fn competing_late_branches_cannot_justify_a_wallet_change() -> anyhow::Result<()> {
-    use serde_json::{json, Value};
-
     let (mut chain, genesis, old) = bootstrapped_chain();
     let next = taproot(6);
     let (valid, approve) = chain.bridge_update(&old.governance, &next, &old.verifiers);
