@@ -15,8 +15,8 @@ pub struct ViaVotesDal<'c, 'a> {
     pub(crate) storage: &'c mut Connection<'a, Verifier>,
 }
 
-// Acquire this inside a real transaction, before reading accepted local chain
-// facts. The reverter holds the exclusive counterpart through source deletion.
+// Lock inside the transaction before reading accepted chain data.
+// Recovery holds the exclusive lock until header cleanup commits.
 async fn lock_source(
     storage: &mut Connection<'_, Verifier>,
     inclusion: Option<(u32, BlockHash)>,
@@ -202,71 +202,6 @@ impl ViaVotesDal<'_, '_> {
             .instrument("get_l1_batch_number_affected_by_source_reorg")
             .fetch_one(self.storage)
             .await
-    }
-
-    /// First batch whose proof itself lies in the reverted suffix.
-    pub async fn get_l1_batch_number_affected_by_proof_reorg(
-        &mut self,
-        last_retained_l1_block: i64,
-    ) -> DalResult<Option<i64>> {
-        sqlx::query("SELECT MIN(l1_batch_number) AS batch FROM via_votable_transactions WHERE proof_l1_block_number > $1")
-            .bind(last_retained_l1_block)
-            .map(|row: sqlx::postgres::PgRow| row.get::<Option<i64>, _>("batch"))
-            .instrument("get_l1_batch_number_affected_by_proof_reorg")
-            .fetch_one(self.storage)
-            .await
-    }
-
-    /// Prunes only reverted votes, retaining proof verification and canonical votes.
-    /// Caller must hold the exclusive source gate in its reorg transaction.
-    /// Returns retained parent IDs for finalization against the remaining votes.
-    pub async fn revert_votes_after_l1_block(
-        &mut self,
-        last_retained_l1_block: i64,
-    ) -> DalResult<Vec<i64>> {
-        // Data-modifying CTEs share a snapshot: explicitly exclude the deleted
-        // suffix when reading votes to rebuild coverage. NULL coverage is sticky.
-        // Proof-based rejection and competing forks survive vote pruning.
-        sqlx::query(
-            "WITH deleted AS (
-                DELETE FROM via_votes WHERE source_l1_block_number > $1
-                RETURNING votable_transaction_id
-             ), affected AS (
-                SELECT DISTINCT votable_transaction_id AS id FROM deleted
-             ), sources AS (
-                SELECT v.id, v.proof_l1_block_number AS number, v.proof_l1_block_hash AS hash
-                FROM via_votable_transactions v JOIN affected a ON a.id=v.id
-                UNION ALL
-                SELECT vote.votable_transaction_id, vote.source_l1_block_number,
-                       vote.source_l1_block_hash
-                FROM via_votes vote JOIN affected a ON a.id=vote.votable_transaction_id
-                WHERE vote.source_l1_block_number <= $1 OR vote.source_l1_block_number IS NULL
-             ), coverage AS (
-                SELECT s.id, MAX(s.number) AS number,
-                       BOOL_AND(s.number IS NOT NULL AND s.number <= $1 AND EXISTS(
-                           SELECT 1 FROM via_l1_blocks b WHERE b.number=s.number AND b.hash=s.hash
-                       )) AS complete
-                FROM sources s GROUP BY s.id
-             )
-             UPDATE via_votable_transactions v SET
-                is_finalized=CASE WHEN v.is_finalized=FALSE AND (v.l1_batch_status=FALSE OR EXISTS(
-                    SELECT 1 FROM via_votable_transactions sibling
-                    WHERE sibling.l1_batch_number=v.l1_batch_number AND sibling.id<>v.id
-                )) THEN FALSE ELSE NULL END,
-                source_l1_block_number=CASE
-                    WHEN v.source_l1_block_number IS NOT NULL AND c.complete THEN c.number END,
-                source_l1_block_hash=CASE
-                    WHEN v.source_l1_block_number IS NOT NULL AND c.complete THEN (
-                        SELECT b.hash FROM via_l1_blocks b WHERE b.number=c.number
-                    ) END,
-                updated_at=NOW()
-             FROM coverage c WHERE v.id=c.id RETURNING v.id",
-        )
-        .bind(last_retained_l1_block)
-        .map(|row: sqlx::postgres::PgRow| row.get::<i64, _>("id"))
-        .instrument("revert_votes_after_l1_block")
-        .fetch_all(self.storage)
-        .await
     }
 
     /// Returns (not_ok_votes, ok_votes, total_votes) for the given `votable_transaction_id`.
@@ -569,7 +504,9 @@ impl ViaVotesDal<'_, '_> {
 
     pub async fn get_first_not_verified_l1_batch_in_canonical_inscription_chain(
         &mut self,
-    ) -> DalResult<Option<(i64, Vec<u8>)>> {
+    ) -> DalResult<Option<(i64, Vec<u8>, Option<i64>)>> {
+        // Keep the pending proof visible even if its local header is missing or disagrees.
+        // Skipping it could let a later proof advance across the gap.
         let row = sqlx::query!(
             r#"
             WITH
@@ -586,13 +523,15 @@ impl ViaVotesDal<'_, '_> {
                 LIMIT
                     1
             )
-            
             SELECT
                 v.l1_batch_number,
-                v.proof_reveal_tx_id
+                v.proof_reveal_tx_id,
+                included.number AS "proof_l1_block_number?"
             FROM
                 via_votable_transactions v
             LEFT JOIN last_verified lv ON v.prev_l1_batch_hash = lv.l1_batch_hash
+            LEFT JOIN via_l1_blocks included ON included.number = v.proof_l1_block_number
+                AND included.hash = v.proof_l1_block_hash
             WHERE
                 v.l1_batch_status IS NULL
                 AND (
@@ -612,13 +551,7 @@ impl ViaVotesDal<'_, '_> {
         .fetch_optional(self.storage)
         .await?;
 
-        let result = row.map(|r| {
-            let l1_batch_number = r.l1_batch_number;
-            let proof_reveal_tx_id = r.proof_reveal_tx_id;
-            (l1_batch_number, proof_reveal_tx_id)
-        });
-
-        Ok(result)
+        Ok(row.map(|r| (r.l1_batch_number, r.proof_reveal_tx_id, r.proof_l1_block_number)))
     }
 
     /// Delete all the votable_transactions that are invalid and behind the last finalized valid l1_batch
@@ -933,9 +866,14 @@ impl ViaVotesDal<'_, '_> {
             r#"
             SELECT EXISTS (
                 SELECT 1
-                FROM via_votable_transactions
-                WHERE l1_batch_number = $1
-                AND prev_l1_batch_hash = $2
+                FROM via_votable_transactions child
+                JOIN via_votable_transactions parent
+                  ON parent.l1_batch_hash = child.prev_l1_batch_hash
+                 AND parent.l1_batch_number = child.l1_batch_number - 1
+                WHERE child.l1_batch_number = $1
+                  AND child.prev_l1_batch_hash = $2
+                  AND parent.l1_batch_status IS NOT FALSE
+                  AND parent.is_finalized IS NOT FALSE
             )
             "#,
             l1_batch_number,

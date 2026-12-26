@@ -1,0 +1,948 @@
+use std::{sync::Arc, time::Duration};
+
+use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
+use via_btc_client::indexer::BitcoinInscriptionIndexer;
+use via_indexer_dal::{ConnectionPool, Indexer, IndexerDal};
+use via_indexer_storage_init::ViaIndexerStorageInitializer;
+use via_test_utils::{
+    bitcoin_chain::{self, fixture_wallets, keypair, p2wpkh, Chain},
+    bitcoin_rpc::BitcoinRpcServer,
+};
+use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
+use zksync_types::{
+    btc_block::{BitcoinBlock, ReplacedBlock},
+    via_wallet::{SystemWallets, SystemWalletsDetails},
+};
+
+use crate::L1Indexer;
+
+fn server(chain: Chain) -> anyhow::Result<BitcoinRpcServer> {
+    BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, request| {
+        chain.answer(&request)
+    })
+}
+
+pub(super) fn reader(pool: &ConnectionPool<Indexer>, url: &str) -> L1Indexer {
+    let client = bitcoin_chain::regtest_client(url);
+    let scanner = BitcoinInscriptionIndexer::new(client, Arc::new(fixture_wallets()));
+    L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, pool.clone())
+}
+
+struct Fixture {
+    genesis: ViaGenesisConfig,
+    server: BitcoinRpcServer,
+    pool: ConnectionPool<Indexer>,
+}
+
+impl Fixture {
+    /// Bootstraps the indexer at block 1 with the fixture wallets, then lets `build` add blocks.
+    async fn new(build: impl FnOnce(&mut Chain, &SystemWallets)) -> anyhow::Result<Self> {
+        let mut chain = Chain::default();
+        let wallets = fixture_wallets();
+        let genesis = chain.bootstrap(&wallets);
+        build(&mut chain, &wallets);
+        let server = server(chain)?;
+        let fixture = Self { genesis, server, pool: ConnectionPool::<Indexer>::test_pool().await };
+        fixture.initializer(false).indexer_wallets().await?;
+        Ok(fixture)
+    }
+
+    async fn switchable(
+        chain: Chain,
+        genesis: ViaGenesisConfig,
+    ) -> anyhow::Result<(Self, Arc<std::sync::Mutex<Chain>>)> {
+        let source = Arc::new(std::sync::Mutex::new(chain));
+        let active = source.clone();
+        let server = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, req| {
+            active.lock().unwrap().answer(&req)
+        })?;
+        let pool = ConnectionPool::<Indexer>::test_pool().await;
+        let fixture = Self { server, genesis, pool };
+        fixture.initializer(false).indexer_wallets().await?;
+        Ok((fixture, source))
+    }
+
+    async fn late_proposal(height: u32) -> anyhow::Result<(Self, Arc<std::sync::Mutex<Chain>>)> {
+        let old = fixture_wallets();
+        let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
+        let approved = chain.block(2, 0, vec![approval]);
+        for n in 3..height {
+            chain.block(n, 0, vec![]);
+        }
+        let late = chain.block(height, 0, vec![proposal, deposit(&old.bridge, 11)]);
+        let (fixture, source) = Self::switchable(chain, genesis).await?;
+        fixture.scan(&[2]).await?;
+        let mut storage = fixture.pool.connection().await?;
+        let saved =
+            storage.via_indexer_dal().read_checkpoint(L1Indexer::module_name()).await?.unwrap();
+        assert_eq!(saved.block.hash, approved);
+        assert_eq!(saved.through().hash, late);
+        Ok((fixture, source))
+    }
+
+    fn initializer(&self, restart_indexing: bool) -> ViaIndexerStorageInitializer {
+        ViaIndexerStorageInitializer::new(
+            self.pool.clone(),
+            bitcoin_chain::regtest_client(&self.server.url("init")),
+            self.genesis.clone(),
+            L1Indexer::module_name(),
+            restart_indexing,
+        )
+    }
+
+    async fn with_deposit() -> anyhow::Result<(Self, String)> {
+        let payment = bitcoin_chain::deposit(&fixture_wallets().bridge);
+        let id = payment.compute_txid().to_string();
+        let fixture = Self::new(|chain, _| {
+            chain.block(2, 0, vec![payment]);
+        })
+        .await?;
+        fixture.scan(&[2]).await?;
+        assert_eq!(fixture.deposits().await?, [id.as_str()]);
+        Ok((fixture, id))
+    }
+
+    async fn deposits(&self) -> anyhow::Result<Vec<String>> {
+        let mut storage = self.pool.connection().await?;
+        Ok(sqlx::query_scalar("SELECT encode(tx_id, 'hex') FROM deposits ORDER BY priority_id")
+            .fetch_all(storage.conn())
+            .await?)
+    }
+
+    /// Runs one iteration per entry of `checkpoints` and checks where each one stops.
+    async fn scan(&self, checkpoints: &[u64]) -> anyhow::Result<()> {
+        let mut reader = reader(&self.pool, &self.server.url("reader"));
+        for &checkpoint in checkpoints {
+            reader.loop_iteration(self.pool.connection().await?).await?;
+            assert_eq!(self.checkpoint().await?, checkpoint);
+        }
+        Ok(())
+    }
+
+    async fn check_changed_successor(
+        &self,
+        source: Arc<std::sync::Mutex<Chain>>,
+        changed: u32,
+        displaced: BitcoinBlock,
+        checkpoint: u64,
+    ) -> anyhow::Result<()> {
+        // Only one header reply names the replacement. Restart sees the original branch.
+        let server = BitcoinRpcServer::new(None, false, move |_, req| {
+            let mut chain = source.lock().unwrap();
+            if req["method"] == "getblockheader"
+                && req["params"][0] == serde_json::json!(chain.canonical[&(changed - 1)])
+            {
+                let active = chain.canonical.clone();
+                for n in changed..=*active.keys().max().unwrap() {
+                    chain.block(n, 9, vec![]);
+                }
+                let reply = chain.answer(&req);
+                chain.canonical = active;
+                return reply;
+            }
+            chain.answer(&req)
+        })?;
+        let mut scanner = reader(&self.pool, &server.url("reader"));
+        let error = scanner.loop_iteration(self.pool.connection().await?).await.unwrap_err();
+        assert_eq!(error.downcast::<ReplacedBlock>()?.0, displaced);
+        self.assert_stopped_at(checkpoint).await
+    }
+
+    async fn assert_stopped_at(&self, height: u64) -> anyhow::Result<()> {
+        let restart = self.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{restart:#}").contains("stopped after a replaced block"), "{restart:#}");
+        assert_eq!(self.checkpoint().await?, height);
+        assert!(self.deposits().await?.is_empty());
+        Ok(())
+    }
+
+    async fn wallets_after(&self, block: i64) -> anyhow::Result<SystemWallets> {
+        let raw =
+            self.pool.connection().await?.via_indexer_dal().get_system_wallets_raw(block).await?;
+        SystemWallets::try_from(raw.unwrap())
+    }
+
+    async fn checkpoint(&self) -> anyhow::Result<u64> {
+        let mut storage = self.pool.connection().await?;
+        let height: Option<i64> = sqlx::query_scalar(
+            "SELECT last_indexer_l1_block FROM indexer_metadata WHERE module = $1",
+        )
+        .bind(L1Indexer::module_name())
+        .fetch_optional(storage.conn())
+        .await?;
+        Ok(height.unwrap_or_default().try_into()?)
+    }
+}
+
+fn bridge_proposal(old: &SystemWallets) -> (Chain, ViaGenesisConfig, Transaction, Transaction) {
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(old);
+    let (proposal, approval) = chain.bridge_update(&old.governance, &taproot(4), &old.verifiers);
+    (chain, genesis, proposal, approval)
+}
+
+fn taproot(seed: u8) -> Address {
+    Address::p2tr(&Secp256k1::new(), keypair(seed).x_only_public_key().0, None, Network::Regtest)
+}
+
+/// A deposit to `bridge`, made unique by `nonce`.
+fn deposit(bridge: &Address, nonce: u32) -> Transaction {
+    let mut tx = bitcoin_chain::deposit(bridge);
+    tx.lock_time = LockTime::from_consensus(nonce);
+    tx
+}
+
+#[tokio::test]
+async fn rotation_applies_from_next_block_and_new_governance_authorizes_next_rotation(
+) -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    let (governance, bridge, verifiers) = (p2wpkh(2), taproot(3), vec![p2wpkh(4), p2wpkh(5)]);
+    let deposits: Vec<_> =
+        (1..=5).map(|nonce| deposit(&old.bridge, nonce)).chain([deposit(&bridge, 6)]).collect();
+    let fixture = Fixture::new(|chain, old| {
+        let rotate_governance = chain.governance_update(&old.governance, &governance);
+        let (proposal, rotate_bridge) = chain.bridge_update(&governance, &bridge, &verifiers);
+        let stale_governance = chain.governance_update(&old.governance, &p2wpkh(9));
+        chain.block(2, 0, vec![deposits[0].clone()]);
+        chain.block(3, 0, vec![deposits[1].clone(), rotate_governance, deposits[2].clone()]);
+        chain.block(4, 0, vec![rotate_bridge, stale_governance, deposits[3].clone(), proposal]);
+        chain.block(5, 0, deposits[4..].to_vec());
+    })
+    .await?;
+    fixture.scan(&[3, 4, 5]).await?;
+
+    assert_eq!(
+        fixture.wallets_after(3).await?,
+        SystemWallets { governance: governance.clone(), ..old.clone() }
+    );
+    assert_eq!(
+        fixture.wallets_after(5).await?,
+        SystemWallets { bridge, verifiers, governance, ..old }
+    );
+    let expected: Vec<_> =
+        [0, 1, 2, 3, 5].iter().map(|&i| deposits[i].compute_txid().to_string()).collect();
+    assert_eq!(fixture.deposits().await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_commit_keeps_wallets_and_checkpoint_then_retry_succeeds() -> anyhow::Result<()> {
+    let governance = p2wpkh(2);
+    let old = fixture_wallets();
+    let payment = deposit(&old.bridge, 1);
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&old);
+    let rotate = chain.governance_update(&old.governance, &governance);
+    chain.block(2, 0, vec![rotate, payment.clone()]);
+    let (fixture, active) = Fixture::switchable(chain, genesis).await?;
+    let mut reader = reader(&fixture.pool, &fixture.server.url("reader"));
+    let mut storage = fixture.pool.connection().await?;
+    // Fail at commit so the test observes rollback after every payment and wallet write.
+    // Adapted from the main node's deferred trigger test (history uses indexer_metadata).
+    // https://github.com/vianetwork/via-core/blob/3694bf7e2712a3ff1530f98d420cba1b262457f1/core/node/via_btc_watch/src/test/checkpoint.rs#L488-L507
+    sqlx::raw_sql("CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit rejected'; END $$; CREATE CONSTRAINT TRIGGER reject_commit AFTER UPDATE ON indexer_metadata DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit();")
+        .execute(storage.conn())
+        .await?;
+
+    let error = reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(error.to_string().contains("commit rejected"), "{error}");
+    assert_eq!(fixture.checkpoint().await?, 1);
+    assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
+    assert!(fixture.deposits().await?.is_empty());
+
+    let original = active.lock().unwrap().canonical.clone();
+    active.lock().unwrap().block(1, 1, vec![]);
+    for error in [
+        reader.loop_iteration(fixture.pool.connection().await?).await.unwrap_err(),
+        fixture.initializer(false).indexer_wallets().await.unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("commit rejected"), "{error:#}");
+        assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original[&1]);
+    }
+    active.lock().unwrap().canonical = original;
+
+    sqlx::raw_sql("DROP TRIGGER reject_commit ON indexer_metadata; DROP FUNCTION reject_commit();")
+        .execute(storage.conn())
+        .await?;
+    reader.loop_iteration(fixture.pool.connection().await?).await?;
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.wallets_after(2).await?.governance, governance);
+    assert_eq!(fixture.deposits().await?, [payment.compute_txid().to_string()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reused_bridge_proposal_rotates_again() -> anyhow::Result<()> {
+    let next = SystemWallets {
+        bridge: taproot(3),
+        verifiers: vec![p2wpkh(4), p2wpkh(5)],
+        ..fixture_wallets()
+    };
+    let fixture = Fixture::new(|chain, old| {
+        chain.reapprove_bridge(old, &next);
+    })
+    .await?;
+    fixture.scan(&[2, 3, 4]).await?;
+
+    assert_eq!(fixture.wallets_after(3).await?, fixture_wallets());
+    assert_eq!(fixture.wallets_after(4).await?, next);
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_governance_changes_write_nothing_and_leave_the_bridge_pair_independent(
+) -> anyhow::Result<()> {
+    let bridge = taproot(3);
+    let verifiers = vec![p2wpkh(4), p2wpkh(5)];
+    let fixture = Fixture::new(|chain, old| {
+        let away = chain.governance_update(&old.governance, &p2wpkh(2));
+        let back = chain.governance_update(&old.governance, &old.governance);
+        chain.block(2, 0, vec![away, back]);
+        let first = chain.governance_update(&old.governance, &p2wpkh(6));
+        let second = chain.governance_update(&old.governance, &p2wpkh(6));
+        let (proposal, approval) = chain.bridge_update(&old.governance, &bridge, &verifiers);
+        chain.block(3, 0, vec![first, proposal, second, approval]);
+    })
+    .await?;
+    fixture.scan(&[2, 3]).await?;
+
+    assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
+    let mut storage = fixture.pool.connection().await?;
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM via_wallets WHERE l1_block_number > 1")
+            .fetch_one(storage.conn())
+            .await?;
+    assert_eq!(rows, 2, "only the bridge and its verifier set may change");
+    assert_eq!(
+        fixture.wallets_after(3).await?,
+        SystemWallets { bridge, verifiers, ..fixture_wallets() }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_reset_keeps_history_when_bootstrap_has_no_verifiers() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&SystemWallets { verifiers: vec![], ..fixture_wallets() });
+    let reset = Fixture { genesis, server: server(chain)?, pool: fixture.pool.clone() };
+
+    let result = reset.initializer(true).indexer_wallets().await;
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.deposits().await?, [payment]);
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("No addresses for Verifier"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_preserves_each_kind_of_history_ahead_of_the_saved_block() -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    for kind in ["deposit", "withdrawal", "wallet"] {
+        let fixture = Fixture::new(|chain, wallets| {
+            let tx = match kind {
+                "deposit" => deposit(&wallets.bridge, 1),
+                "withdrawal" => crate::withdrawal_restart::payment(chain, &wallets.bridge, &[1, 2]),
+                _ => chain.governance_update(&wallets.governance, &p2wpkh(2)),
+            };
+            chain.block(2, 0, vec![tx]);
+        })
+        .await?;
+        let mut storage = fixture.pool.connection().await?;
+        let module = L1Indexer::module_name();
+        let first = storage.via_indexer_dal().read_checkpoint(module).await?.unwrap();
+        fixture.scan(&[2]).await?;
+        let wallets = fixture.initializer(false).indexer_wallets().await?;
+        assert_eq!(wallets != old, kind == "wallet");
+
+        // Even when Bitcoin has not changed, a partially restored database needs reconciliation.
+        storage.via_indexer_dal().advance_checkpoint(module, first, &Default::default()).await?;
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("above saved Bitcoin block 1"), "{kind}: {error:#}");
+        assert_eq!(storage.via_indexer_dal().read_checkpoint(module).await?, Some(first));
+        assert_eq!(fixture.wallets_after(2).await?, wallets);
+        assert_eq!(fixture.deposits().await?.len(), usize::from(kind == "deposit"));
+        let outputs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM withdrawals WHERE block_number = 2")
+                .fetch_one(storage.conn())
+                .await?;
+        assert_eq!(outputs, if kind == "withdrawal" { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> {
+    for (damage, expected) in [
+        ("UPDATE indexer_metadata SET last_indexer_l1_block = 0", (1, 4, 1, 2)),
+        ("TRUNCATE indexer_metadata", (0, 4, 1, 2)),
+        (
+            "TRUNCATE via_wallets, deposits, withdrawals;
+             UPDATE indexer_metadata SET last_indexer_l1_block = 0",
+            (1, 0, 0, 0),
+        ),
+        ("TRUNCATE indexer_metadata, deposits, withdrawals", (0, 4, 0, 0)),
+        ("TRUNCATE indexer_metadata, via_wallets, withdrawals", (0, 0, 1, 0)),
+        ("TRUNCATE indexer_metadata, via_wallets, deposits", (0, 0, 0, 2)),
+    ] {
+        let fixture = Fixture::new(|chain, old| {
+            let payment = crate::withdrawal_restart::payment(chain, &old.bridge, &[1, 1]);
+            chain.block(2, 0, vec![deposit(&old.bridge, 1), payment]);
+        })
+        .await?;
+        fixture.scan(&[2]).await?;
+        let mut storage = fixture.pool.connection().await?;
+        sqlx::raw_sql(damage).execute(storage.conn()).await?;
+
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("Missing or zero history checkpoint"), "{error:#}");
+        let rows: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM indexer_metadata), (SELECT count(*) FROM via_wallets),
+                    (SELECT count(*) FROM deposits), (SELECT count(*) FROM withdrawals)",
+        )
+        .fetch_one(storage.conn())
+        .await?;
+        assert_eq!(rows, expected, "{damage}");
+        assert_eq!(fixture.checkpoint().await?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writing_a_checkpoint_must_affect_one_row() -> anyhow::Result<()> {
+    let fixture = Fixture::new(|_, _| {}).await?;
+    let mut storage = fixture.pool.connection().await?;
+    let mut metadata = storage.via_indexer_dal();
+    let module = L1Indexer::module_name();
+    let saved = metadata.read_checkpoint(module).await?.unwrap();
+    assert!(metadata.init_checkpoint(module, saved).await.is_err());
+    assert_eq!(fixture.checkpoint().await?, 1);
+    metadata.delete_metadata().await?;
+    assert!(metadata.advance_checkpoint(module, saved, &Default::default()).await.is_err());
+    assert!(metadata.stop_history(module).await.is_err());
+    assert_eq!(fixture.checkpoint().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_checkpoints_cannot_wrap_to_a_known_wallet_height() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let mut storage = fixture.pool.connection().await?;
+    let mut reader = reader(&fixture.pool, &fixture.server.url("reader"));
+    for bad_height in [-1, i64::from(u32::MAX) + 2] {
+        sqlx::query("UPDATE indexer_metadata SET last_indexer_l1_block = $1")
+            .bind(bad_height)
+            .execute(storage.conn())
+            .await?;
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid history checkpoint"), "{error:#}");
+        assert!(reader.loop_iteration(fixture.pool.connection().await?).await.is_err());
+        assert_eq!(fixture.deposits().await?, [payment.as_str()]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn undated_rotation_prevents_resume_and_implicit_reset() -> anyhow::Result<()> {
+    let bridge = taproot(3);
+    let deposit = deposit(&fixture_wallets().bridge, 1);
+    let fixture = Fixture::new(|chain, old| {
+        let payment = crate::withdrawal_restart::payment(chain, &old.bridge, &[1, 1]);
+        let (proposal, approval) = chain.bridge_update(&old.governance, &bridge, &old.verifiers);
+        chain.block(2, 0, vec![deposit.clone(), payment]);
+        chain.block(3, 0, vec![proposal, approval]);
+    })
+    .await?;
+    fixture.scan(&[3]).await?;
+
+    // The old reader saved the rotation before its checkpoint. Both wallets migrated at height zero.
+    let mut storage = fixture.pool.connection().await?;
+    sqlx::query("UPDATE indexer_metadata SET last_indexer_l1_block = 2")
+        .execute(storage.conn())
+        .await?;
+    sqlx::query("UPDATE via_wallets SET l1_block_number = 0").execute(storage.conn()).await?;
+
+    for checkpoint in [2, 0] {
+        if checkpoint == 0 {
+            storage.via_indexer_dal().delete_metadata().await?;
+        }
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(error.to_string().contains("Undated wallet in via_wallets"), "{error:#}");
+        assert_eq!(fixture.checkpoint().await?, checkpoint);
+        assert_eq!(fixture.wallets_after(0).await?.bridge, bridge);
+        assert_eq!(fixture.deposits().await?, [deposit.compute_txid().to_string()]);
+        let outputs: Vec<i64> = sqlx::query_scalar("SELECT vout FROM withdrawals ORDER BY vout")
+            .fetch_all(storage.conn())
+            .await?;
+        assert_eq!(outputs, [0, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_explicit_reset_replaces_mixed_height_wallets() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let legacy = SystemWallets { governance: p2wpkh(2), bridge: taproot(3), ..fixture_wallets() };
+    let mut storage = fixture.pool.connection().await?;
+
+    // An older writer could hide a new bridge behind the current one by omitting the height.
+    let error =
+        sqlx::query("INSERT INTO via_wallets (role, address, tx_hash) VALUES ('Bridge', $1, $2)")
+            .bind(legacy.bridge.to_string())
+            .bind(&payment)
+            .execute(storage.conn())
+            .await
+            .unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().kind(), sqlx::error::ErrorKind::NotNullViolation);
+
+    storage
+        .via_indexer_dal()
+        .insert_wallets(&SystemWalletsDetails::try_from(legacy.clone())?, 0)
+        .await?;
+
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(error.to_string().contains("Undated wallet in via_wallets"), "{error:#}");
+    assert_eq!(fixture.wallets_after(0).await?, legacy);
+    assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.deposits().await?, [payment]);
+
+    assert_eq!(fixture.initializer(true).indexer_wallets().await?, fixture_wallets());
+    assert!(fixture
+        .pool
+        .connection()
+        .await?
+        .via_indexer_dal()
+        .get_system_wallets_raw(0)
+        .await?
+        .is_none());
+    assert_eq!(fixture.wallets_after(i64::MAX).await?, fixture_wallets());
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    assert_eq!(fixture.checkpoint().await?, 1);
+    assert!(fixture.deposits().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn height_only_upgrade_preserves_payments_and_refuses_a_guessed_hash() -> anyhow::Result<()> {
+    let (fixture, payment) = Fixture::with_deposit().await?;
+    let mut storage = fixture.pool.connection().await?;
+    // Only records that predate the constraint can have a null block hash.
+    sqlx::raw_sql(
+        "ALTER TABLE indexer_metadata DROP CONSTRAINT bitcoin_checkpoint_has_hash;
+         UPDATE indexer_metadata SET last_indexer_l1_hash = NULL",
+    )
+    .execute(storage.conn())
+    .await?;
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("no block hash"), "{error:#}");
+    assert_eq!(fixture.deposits().await?, [payment]);
+    let unset: bool =
+        sqlx::query_scalar("SELECT last_indexer_l1_hash IS NULL FROM indexer_metadata")
+            .fetch_one(storage.conn())
+            .await?;
+    assert!(unset);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_at_the_same_tip_stops_the_runner_and_survives_restart() -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&old);
+    let payment = deposit(&old.bridge, 12);
+    let first = chain.block(2, 0, vec![payment.clone()]);
+    let replacement = chain.block(2, 1, vec![]);
+    chain.canonical.insert(2, first);
+    let (fixture, active) = Fixture::switchable(chain, genesis).await?;
+    fixture.scan(&[2]).await?;
+    active.lock().unwrap().canonical.insert(2, replacement);
+    let running = reader(&fixture.pool, &fixture.server.url("running"));
+    let (_stop, receiver) = tokio::sync::watch::channel(false);
+    let error =
+        tokio::time::timeout(Duration::from_secs(5), running.run(receiver)).await?.unwrap_err();
+    assert!(error.to_string().contains(&first.to_string()), "{error:#}");
+
+    active.lock().unwrap().canonical.insert(2, first);
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("stopped after a replaced block"), "{error:#}");
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert_eq!(fixture.deposits().await?, [payment.compute_txid().to_string()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_waits_for_a_bitcoin_node_behind_the_checkpoint_or_proposal() -> anyhow::Result<()>
+{
+    let (fixture, source) = Fixture::late_proposal(3).await?;
+    let canonical = source.lock().unwrap().canonical.clone();
+    for tip in [1, 2] {
+        // Core can still know the header above its active tip and report -1 confirmations.
+        source.lock().unwrap().canonical.retain(|height, _| *height <= tip);
+        assert!(fixture.initializer(false).indexer_wallets().await.is_err());
+        assert_eq!(fixture.checkpoint().await?, 2);
+        assert!(fixture.deposits().await?.is_empty());
+        source.lock().unwrap().canonical = canonical.clone();
+        assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    }
+    fixture.scan(&[3]).await?;
+    assert_eq!(fixture.deposits().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_confirmed_proposal_can_prove_displacement_even_after_switchback() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    for in_child in [false, true] {
+        let old = fixture_wallets();
+        let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
+        let saved = BitcoinBlock { height: 2, hash: chain.block(2, 0, vec![]) };
+        let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+        fixture.scan(&[2]).await?;
+
+        let proposal_id = json!(proposal.compute_txid());
+        let (replacement, unread) = {
+            let mut chain = source.lock().unwrap();
+            let replacement = if in_child {
+                chain.block(2, 1, vec![]);
+                chain.block(3, 1, vec![proposal.clone()])
+            } else {
+                chain.block(2, 1, vec![proposal.clone()])
+            };
+            chain.canonical.insert(2, saved.hash);
+            let unread = chain.block(3, 2, vec![proposal.clone()]);
+            chain.block(3, 0, vec![approval, proposal]);
+            (replacement, unread)
+        };
+        // Only the transaction lookup saw the other branch. Its header is now inactive.
+        let server = BitcoinRpcServer::new(None, false, move |path, req| {
+            let mut reply = source.lock().unwrap().answer(&req);
+            if req["method"] == "getrawtransaction" && req["params"][0] == proposal_id {
+                reply["blockhash"] = json!(if path == "/unread" { unread } else { replacement });
+                if path != "/unknown" {
+                    reply["confirmations"] = json!(u32::from(path != "/stale"));
+                }
+            }
+            if path == "/corrupt"
+                && req["method"] == "getblockheader"
+                && req["params"][0] == json!(replacement)
+            {
+                reply["nonce"] = json!(0);
+            }
+            reply
+        })?;
+        for path in ["unknown", "stale", "corrupt", "unread", "confirmed"] {
+            let mut scanner = reader(&fixture.pool, &server.url(path));
+            let result = scanner.loop_iteration(fixture.pool.connection().await?).await;
+            let error = result.unwrap_err();
+            if path == "confirmed" {
+                assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved);
+                fixture.assert_stopped_at(2).await?;
+            } else {
+                assert!(!error.is::<ReplacedBlock>(), "{path}: {error:#}");
+                if path == "corrupt" {
+                    assert!(format!("{error:#}").contains("Invalid Bitcoin header"), "{error:#}");
+                }
+                assert_eq!(fixture.checkpoint().await?, 2);
+                assert_eq!(fixture.initializer(false).indexer_wallets().await?, old);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() -> anyhow::Result<()>
+{
+    use via_btc_client::traits::BitcoinOps;
+
+    let (fixture, source) = Fixture::late_proposal(5).await?;
+    let saved = fixture
+        .pool
+        .connection()
+        .await?
+        .via_indexer_dal()
+        .history_checkpoint(L1Indexer::module_name())
+        .await?
+        .unwrap();
+    let common = serde_json::json!(source.lock().unwrap().canonical[&3]);
+    let server = BitcoinRpcServer::new(None, false, move |_, req| {
+        let mut chain = source.lock().unwrap();
+        if req["method"] == "getblockheader" && req["params"][0] == common {
+            chain.block(5, 1, vec![]);
+            chain.block(6, 1, vec![]);
+        }
+        chain.answer(&req)
+    })?;
+    let client = bitcoin_chain::regtest_client(&server.url("admission"));
+    let error = client.verified_tip(saved).await.unwrap_err();
+    assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.through());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> anyhow::Result<()> {
+    use via_btc_client::traits::BitcoinOps;
+
+    let (fixture, source) = Fixture::late_proposal(4).await?;
+    let saved = fixture
+        .pool
+        .connection()
+        .await?
+        .via_indexer_dal()
+        .history_checkpoint(L1Indexer::module_name())
+        .await?
+        .unwrap();
+    // The dependency at 4 is active when checked. Its parent then reports a tip of 3.
+    let server = BitcoinRpcServer::new(None, false, move |_, req| {
+        let mut chain = source.lock().unwrap();
+        if req["method"] == "getblockheader"
+            && req["params"][0] == serde_json::json!(chain.canonical[&3])
+        {
+            let last = chain.canonical.remove(&4).unwrap();
+            let reply = chain.answer(&req);
+            chain.canonical.insert(4, last);
+            return reply;
+        }
+        chain.answer(&req)
+    })?;
+    let client = bitcoin_chain::regtest_client(&server.url("admission"));
+    let error = client.verified_tip(saved).await.unwrap_err();
+    assert!(!error.is::<ReplacedBlock>(), "{error:#}");
+    let mut scanner = reader(&fixture.pool, &server.url("reader"));
+    let error = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(!error.is::<ReplacedBlock>(), "{error:#}");
+    assert_eq!(fixture.checkpoint().await?, 2);
+    assert!(fixture.deposits().await?.is_empty());
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    fixture.scan(&[4]).await?;
+    assert_eq!(fixture.deposits().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unknown_header_stops_history_only_if_the_saved_height_changed() -> anyhow::Result<()> {
+    let (fixture, source) = Fixture::late_proposal(4).await?;
+    let original = source.lock().unwrap().canonical[&4];
+    let rpc = source.clone();
+    let server = BitcoinRpcServer::new(None, false, move |_, req| {
+        if req["method"] == "getblockheader" && req["params"][0] == original.to_string() {
+            return serde_json::Value::Null;
+        }
+        rpc.lock().unwrap().answer(&req)
+    })?;
+    let mut scanner = reader(&fixture.pool, &server.url("missing-header"));
+    let retry = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(!retry.is::<ReplacedBlock>(), "{retry:#}");
+    fixture.initializer(false).indexer_wallets().await?;
+    source.lock().unwrap().block(4, 10, vec![]);
+    let lost = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+    assert!(lost.is::<ReplacedBlock>(), "{lost:#}");
+    source.lock().unwrap().canonical.insert(4, original);
+    fixture.assert_stopped_at(2).await
+}
+
+#[tokio::test]
+async fn restart_checks_the_later_proposal_even_if_the_approval_survives() -> anyhow::Result<()> {
+    for displaced in [4, 3] {
+        let (fixture, source) = Fixture::late_proposal(4).await?;
+        let late = source.lock().unwrap().canonical[&4];
+        let original = source.lock().unwrap().canonical[&displaced];
+        // A branch switch can also make an intermediate parent stale during the walk.
+        source.lock().unwrap().block(displaced, 9, vec![]);
+        let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+        assert!(error.to_string().contains(&late.to_string()), "{error:#}");
+        source.lock().unwrap().canonical.insert(displaced, original);
+        fixture.assert_stopped_at(2).await?;
+        assert_eq!(fixture.wallets_after(4).await?, fixture_wallets());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_successor_stops_history_even_if_the_proposal_returns() -> anyhow::Result<()> {
+    for (height, changed) in [(3, 3), (4, 3), (4, 4)] {
+        let (fixture, source) = Fixture::late_proposal(height).await?;
+        let saved = source.lock().unwrap().checkpoint(height).block;
+        fixture.check_changed_successor(source, changed, saved, 2).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_ancestor_of_the_saved_block_stops_history() -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    let (mut chain, genesis, proposal, approval) = bridge_proposal(&old);
+    chain.block(2, 0, vec![proposal]);
+    chain.block(3, 0, vec![]);
+    chain.block(4, 0, vec![]);
+    let saved = chain.checkpoint(4).block;
+    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+    fixture.scan(&[4]).await?;
+    source.lock().unwrap().block(5, 0, vec![approval, deposit(&old.bridge, 11)]);
+
+    // A changed successor of the common proposal block contradicts the saved block's parent.
+    fixture.check_changed_successor(source, 3, saved, 4).await?;
+    assert_eq!(fixture.wallets_after(5).await?, old);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_approval_cannot_hide_a_replacement_of_saved_work() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let old = fixture_wallets();
+    let next = taproot(5);
+    // Block 3 contains a payment and approves a proposal from 2.
+    // Only the first approval can make 3 saved evidence before that payment is scanned.
+    for (saved, switch_after) in [(true, 3), (true, 2), (false, 3), (false, 2)] {
+        let (mut chain, genesis, late, approve_late) = bridge_proposal(&old);
+        let (ready, approve_ready) = chain.bridge_update(&old.governance, &next, &old.verifiers);
+        let first = if saved {
+            approve_late
+        } else {
+            chain.governance_update(&old.governance, &old.governance)
+        };
+        let payment = deposit(&old.bridge, 11);
+        let previous = chain.block(2, 0, vec![first, ready]);
+        let replacement = chain.block(3, 9, vec![]);
+        let original = chain.block(3, 0, vec![late, approve_ready, payment.clone()]);
+        let trigger = json!(chain.canonical[&switch_after]);
+        let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+        fixture.scan(&[2]).await?;
+
+        // Switch before the proposal header or after its body. The first switch lasts only one reply.
+        let branch = source.clone();
+        let server = BitcoinRpcServer::new(None, false, move |_, req| {
+            let mut chain = branch.lock().unwrap();
+            let reply = chain.answer(&req);
+            if req["method"] == "getblock" && req["params"][0] == trigger {
+                chain.canonical.insert(3, replacement);
+            } else if req["method"] == "getblockheader" && req["params"][0] == json!(previous) {
+                chain.canonical.insert(3, original);
+            }
+            reply
+        })?;
+        let mut scanner = reader(&fixture.pool, &server.url("reader"));
+        let error = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+        source.lock().unwrap().canonical.insert(3, original);
+        assert_eq!(error.is::<ReplacedBlock>(), saved, "{error:#}");
+        assert_eq!(fixture.wallets_after(3).await?, old);
+        if saved {
+            fixture.assert_stopped_at(2).await?;
+        } else {
+            assert_eq!(fixture.checkpoint().await?, 2);
+            assert!(fixture.deposits().await?.is_empty());
+            fixture.scan(&[3]).await?;
+            assert_eq!(fixture.deposits().await?, [payment.compute_txid().to_string()]);
+            assert_eq!(fixture.wallets_after(3).await?.bridge, next);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_switch_that_displaces_the_saved_proposal_stops_history() -> anyhow::Result<()> {
+    for (first, tip) in [(3, 3), (3, 4), (4, 4)] {
+        let (fixture, source) = Fixture::late_proposal(3).await?;
+        if tip == 4 {
+            source.lock().unwrap().block(4, 0, vec![]);
+        }
+        let original = source.lock().unwrap().canonical.clone();
+        // Header 3 names the original 4. A switch at 4 alone displaces only unfinished work.
+        let branch = source.clone();
+        let server = BitcoinRpcServer::new(None, false, move |_, req| {
+            let mut chain = branch.lock().unwrap();
+            if req["method"] == "getblockhash" && req["params"][0] == tip {
+                for n in first..=tip {
+                    chain.block(n, 9, vec![]);
+                }
+            }
+            chain.answer(&req)
+        })?;
+        let mut scanner = reader(&fixture.pool, &server.url("reader"));
+        let error = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+        if first == 3 {
+            assert_eq!(error.downcast::<ReplacedBlock>()?.0.hash, original[&3]);
+            source.lock().unwrap().canonical = original;
+            fixture.assert_stopped_at(2).await?;
+        } else {
+            assert!(!error.is::<ReplacedBlock>(), "{error:#}");
+            assert_eq!(fixture.checkpoint().await?, 2);
+            assert!(fixture.deposits().await?.is_empty());
+            fixture.scan(&[4]).await?;
+            assert_eq!(fixture.deposits().await?.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_late_branches_cannot_justify_a_wallet_change() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+
+    let old = fixture_wallets();
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&old);
+    let next = taproot(6);
+    let (valid, approve) = chain.bridge_update(&old.governance, &next, &old.verifiers);
+    let (first, early) = chain.bridge_update(&old.governance, &taproot(4), &old.verifiers);
+    let (last, later) = chain.bridge_update(&old.governance, &taproot(5), &old.verifiers);
+    // The highest dependency must survive even when a lower one is resolved last.
+    let approval = chain.block(2, 0, vec![valid, approve, later, early]);
+    let payment = deposit(&next, 1);
+    chain.block(3, 0, vec![first, payment.clone()]);
+    let middle = chain.block(4, 0, vec![]);
+    let required = chain.block(5, 0, vec![last.clone()]);
+
+    // Both branches contain the approval. Only one contains both later proposals.
+    let mut fork = Chain::default();
+    fork.canonical.insert(2, approval);
+    fork.block(3, 1, vec![]);
+    // The common parent is served by the original source. Only index this branch's suffix here.
+    fork.canonical.remove(&2);
+    let other_middle = fork.block(4, 1, vec![]);
+    let other_last = fork.block(5, 1, vec![last.clone()]);
+    let txid = last.compute_txid();
+    fork.transactions.insert(txid.to_string(), last);
+    let server = BitcoinRpcServer::new(None, false, move |path, req| {
+        let id = &req["params"][0];
+        if path == "/split"
+            && (id == &json!(txid)
+                || id == &json!(other_last)
+                || id == &json!(other_middle)
+                || id == &json!(5))
+        {
+            return fork.answer(&req);
+        }
+        let mut reply = chain.answer(&req);
+        if path == "/gap" && req["method"] == "getblockheader" && id == &json!(middle) {
+            reply["previousblockhash"] = Value::Null;
+        }
+        reply
+    })?;
+    let fixture = Fixture { server, genesis, pool: ConnectionPool::<Indexer>::test_pool().await };
+    fixture.initializer(false).indexer_wallets().await?;
+    for (path, reason) in [("split", "different branches"), ("gap", "Missing Bitcoin parent")] {
+        let mut scanner = reader(&fixture.pool, &fixture.server.url(path));
+        let error = scanner.loop_iteration(fixture.pool.connection().await?).await.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(fixture.checkpoint().await?, 1);
+        assert_eq!(fixture.wallets_after(2).await?, old);
+    }
+
+    fixture.scan(&[2]).await?;
+    let module = L1Indexer::module_name();
+    let mut storage = fixture.pool.connection().await?;
+    let saved = storage.via_indexer_dal().history_checkpoint(module).await?.unwrap();
+    assert_eq!(saved.through().hash, required);
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?.bridge, next);
+    fixture.scan(&[5]).await?;
+    let saved = storage.via_indexer_dal().history_checkpoint(module).await?.unwrap();
+    assert_eq!(saved.block.hash, required);
+    assert_eq!(saved.required, None);
+    assert_eq!(fixture.deposits().await?, [payment.compute_txid().to_string()]);
+    Ok(())
+}

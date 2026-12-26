@@ -1,27 +1,19 @@
 use via_btc_client::indexer::BitcoinInscriptionIndexer;
 use via_btc_watch::BtcWatch;
-use via_node_storage_init::wallets::ViaWalletsInitializer;
-use zksync_config::{configs::via_bridge::ViaBridgeConfig, ViaBtcWatchConfig};
+use zksync_config::ViaBtcWatchConfig;
 
 use crate::{
     implementations::resources::{
+        self,
         pools::{MasterPool, PoolResource},
-        via_btc_client::BtcClientResource,
-        via_btc_indexer::BtcIndexerResource,
-        via_system_wallet::ViaSystemWalletsResource,
     },
-    service::StopReceiver,
-    task::{Task, TaskId},
     wiring_layer::{WiringError, WiringLayer},
-    FromContext, IntoContext,
+    FromContext, IntoContext, StopReceiver, Task, TaskId,
 };
 
-/// Wiring layer for bitcoin watcher
-///
-/// Responsible for initializing and running of [`BtcWatch`] component, that polls the Bitcoin node for the relevant events.
+/// Main and external nodes share the Bitcoin watcher. Only the main node applies upgrades.
 #[derive(Debug)]
 pub struct BtcWatchLayer {
-    pub via_bridge_config: ViaBridgeConfig,
     pub via_btc_watch_config: ViaBtcWatchConfig,
     pub is_main_node: bool,
 }
@@ -30,14 +22,13 @@ pub struct BtcWatchLayer {
 #[context(crate = crate)]
 pub struct Input {
     pub master_pool: PoolResource<MasterPool>,
-    pub btc_client_resource: BtcClientResource,
+    pub btc_client_resource: resources::via_btc_client::BtcClientResource,
+    pub system_wallets_resource: resources::via_system_wallet::ViaSystemWalletsResource,
 }
 
 #[derive(Debug, IntoContext)]
 #[context(crate = crate)]
 pub struct Output {
-    pub system_wallets_resource: ViaSystemWalletsResource,
-    pub btc_indexer_resource: BtcIndexerResource,
     #[context(task)]
     pub btc_watch: BtcWatch,
 }
@@ -52,30 +43,18 @@ impl WiringLayer for BtcWatchLayer {
     }
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
-        let main_pool = input.master_pool.get().await?;
-        let client = input.btc_client_resource.default;
-
-        let system_wallets = ViaWalletsInitializer::load_system_wallets(main_pool.clone()).await?;
-        let system_wallets_resource = ViaSystemWalletsResource::from(system_wallets);
-
-        let indexer =
-            BitcoinInscriptionIndexer::new(client.clone(), system_wallets_resource.0.clone());
-        let btc_indexer_resource = BtcIndexerResource::from(indexer.clone());
-
+        let indexer = BitcoinInscriptionIndexer::new(
+            input.btc_client_resource.default,
+            input.system_wallets_resource.0,
+        );
         let btc_watch = BtcWatch::new(
             self.via_btc_watch_config,
             indexer,
-            client,
-            main_pool,
+            input.master_pool.get().await?,
             self.is_main_node,
         )
         .await?;
-
-        Ok(Output {
-            system_wallets_resource,
-            btc_indexer_resource,
-            btc_watch,
-        })
+        Ok(Output { btc_watch })
     }
 }
 

@@ -10,7 +10,7 @@ use via_verifier_types::{
 };
 use zksync_db_connection::{connection::Connection, instrument::InstrumentExt};
 
-use crate::{Verifier, WITHDRAWAL_INVALIDATION_LOCK_KEY};
+use crate::{Verifier, VerifierDal, WITHDRAWAL_INVALIDATION_LOCK_KEY};
 
 pub struct ViaWithdrawalDal<'c, 'a> {
     pub(crate) storage: &'c mut Connection<'a, Verifier>,
@@ -79,6 +79,35 @@ async fn lock_wallet(storage: &mut Connection<'_, Verifier>, wallet: &[u8]) -> a
     ensure!(
         row.try_get::<Vec<u8>, _>("wallet")? == wallet,
         "withdrawal wallet changed: explicit offline reconciliation required"
+    );
+    Ok(())
+}
+
+// Admission must see any recovery marker committed while waiting for the invalidation gate.
+// Recording an observation or preserving an already produced signature remains possible during a hold.
+async fn lock_for_admission(
+    storage: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+) -> anyhow::Result<()> {
+    lock_wallet(storage, wallet).await?;
+    ensure!(
+        storage.via_l1_block_dal().has_reorg_in_progress().await?.is_none(),
+        "Bitcoin recovery in progress. Withdrawal admission paused."
+    );
+    Ok(())
+}
+
+// The withdrawal pin preserves old obligations across a rotation.
+// It cannot authorize new work once the reader has committed a different bridge.
+async fn lock_for_signing(
+    storage: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+) -> anyhow::Result<()> {
+    lock_for_admission(storage, wallet).await?;
+    let wallets = storage.via_indexer_dal().watch_wallets().await?;
+    ensure!(
+        wallets.bridge.script_pubkey().as_bytes() == wallet,
+        "Withdrawal wallet differs from the active bridge. Preserve holds and reconcile."
     );
     Ok(())
 }
@@ -183,6 +212,28 @@ async fn attempt(
     )
 }
 
+async fn attempt_for_admission(
+    storage: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+    round_id: &[u8],
+    content: &[u8],
+) -> anyhow::Result<(PgRow, WithdrawalAttemptRecord)> {
+    lock_for_signing(storage, wallet).await?;
+    checked_attempt(storage, wallet, round_id, content).await
+}
+
+async fn checked_attempt(
+    storage: &mut Connection<'_, Verifier>,
+    wallet: &[u8],
+    round_id: &[u8],
+    content: &[u8],
+) -> anyhow::Result<(PgRow, WithdrawalAttemptRecord)> {
+    let row = attempt(storage, wallet, round_id).await?.context("unknown withdrawal attempt")?;
+    let record = attempt_record(&row)?;
+    ensure!(record.content == content, "withdrawal round content changed");
+    Ok((row, record))
+}
+
 fn attempt_record(row: &PgRow) -> anyhow::Result<WithdrawalAttemptRecord> {
     let state = match row.try_get::<&str, _>("state")? {
         "admitted" => WithdrawalAttemptState::Admitted,
@@ -279,7 +330,7 @@ impl ViaWithdrawalDal<'_, '_> {
             );
         }
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         let domain = serde_json::json!([batch.chain_id, batch.network, batch.protocol_version]);
         sqlx::query("INSERT INTO via_withdrawal_authority_domain(singleton,domain) VALUES(TRUE,$1) ON CONFLICT DO NOTHING")
             .bind(&domain).instrument("withdrawal_initialize_domain").execute(&mut tx).await?;
@@ -414,7 +465,7 @@ impl ViaWithdrawalDal<'_, '_> {
         limit: u32,
     ) -> anyhow::Result<Vec<WithdrawalRequest>> {
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         let rows = sqlx::query(
             "SELECT e.snapshot FROM via_withdrawal_expected e JOIN via_withdrawal_batches b USING(wallet,batch_number)
              WHERE e.wallet=$1 AND e.gross >= $2::bigint AND NOT b.invalidated AND NOT b.conflicted
@@ -440,7 +491,7 @@ impl ViaWithdrawalDal<'_, '_> {
         references: &[String],
     ) -> anyhow::Result<Vec<WithdrawalRequest>> {
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         let result = expected(&mut tx, wallet, references).await?;
         tx.commit().await?;
         Ok(result)
@@ -694,7 +745,7 @@ impl ViaWithdrawalDal<'_, '_> {
         }
         let txid = observation.transaction.compute_txid().to_byte_array();
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         let canonical = sqlx::query("SELECT EXISTS(SELECT 1 FROM via_l1_blocks WHERE number=$1 AND hash=$2) AND EXISTS(SELECT 1 FROM via_l1_blocks WHERE number=$3) AND EXISTS(SELECT 1 FROM via_withdrawal_inclusions WHERE wallet=$4 AND txid=$5 AND block_height=$1 AND block_hash_text=$2) AND (SELECT count(*) FROM via_withdrawal_inclusions i JOIN via_l1_blocks l ON l.number=i.block_height AND l.hash=i.block_hash_text WHERE i.wallet=$4 AND i.txid=$5)=1 AS valid")
             .bind(i64::from(inclusion.block_height)).bind(inclusion.block_hash.to_string()).bind(i64::from(accepted_tip_height)).bind(wallet).bind(txid.as_slice()).map(|row| row).instrument("withdrawal_canonical_inclusion").fetch_one(&mut tx).await?;
         if !canonical.try_get::<bool, _>("valid")? {
@@ -759,18 +810,7 @@ impl ViaWithdrawalDal<'_, '_> {
         Ok(true)
     }
 
-    pub async fn invalidate_withdrawals_from_l1_height(
-        &mut self,
-        height: u32,
-    ) -> anyhow::Result<()> {
-        self.invalidate(Some(height), None).await
-    }
-
     pub async fn invalidate_withdrawal_batches_from(&mut self, batch: u32) -> anyhow::Result<()> {
-        self.invalidate(None, Some(batch)).await
-    }
-
-    async fn invalidate(&mut self, height: Option<u32>, batch: Option<u32>) -> anyhow::Result<()> {
         let mut tx = self.storage.start_transaction().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(WITHDRAWAL_INVALIDATION_LOCK_KEY)
@@ -789,34 +829,18 @@ impl ViaWithdrawalDal<'_, '_> {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1::bytea,'hex'), 1464095560))")
                 .bind(wallet).instrument("withdrawal_invalidation_wallet_lock").execute(&mut tx).await?;
         }
-        // None leaves source authority intact for an inclusion-only reorg.
-        // An explicit batch zero is a real source boundary and revokes all batches.
-        if let Some(batch) = batch {
-            sqlx::query(
-                "UPDATE via_withdrawal_batches SET invalidated=TRUE WHERE batch_number >= $1",
-            )
+        // Batch zero revokes every source batch.
+        sqlx::query("UPDATE via_withdrawal_batches SET invalidated=TRUE WHERE batch_number >= $1")
             .bind(i64::from(batch))
             .instrument("withdrawal_invalidate_batches")
             .execute(&mut tx)
             .await?;
-            sqlx::query("INSERT INTO via_withdrawal_holds(wallet,reference,reason,source) SELECT e.wallet,e.reference,'uncertain',b.proof_txid FROM via_withdrawal_expected e JOIN via_withdrawal_batches b USING(wallet,batch_number) WHERE b.invalidated AND b.batch_number >= $1 ON CONFLICT DO NOTHING")
-                .bind(i64::from(batch)).instrument("withdrawal_invalidation_holds").execute(&mut tx).await?;
-            sqlx::query("UPDATE via_withdrawal_fulfillments f SET active=FALSE FROM via_withdrawal_expected e JOIN via_withdrawal_batches b USING(wallet,batch_number) WHERE f.wallet=e.wallet AND f.origin_txid=e.origin_txid AND f.origin_index=e.origin_index AND b.invalidated")
-                .instrument("withdrawal_revoke_source_fulfillment").execute(&mut tx).await?;
-            sqlx::query("UPDATE via_withdrawal_observations o SET fulfilled=FALSE WHERE EXISTS(SELECT 1 FROM via_withdrawal_fulfillments f WHERE f.wallet=o.wallet AND f.txid=o.txid AND NOT f.active)")
-                .instrument("withdrawal_reconcile_revoked_fulfillment").execute(&mut tx).await?;
-        }
-        if let Some(height) = height {
-            sqlx::query("UPDATE via_withdrawal_observations SET uncertain=TRUE,accepted_block=NULL,accepted_height=NULL,fulfilled=FALSE WHERE accepted_height >= $1")
-                .bind(i64::from(height)).instrument("withdrawal_invalidate_inclusions").execute(&mut tx).await?;
-            sqlx::query(
-                "UPDATE via_withdrawal_fulfillments SET active=FALSE WHERE block_height >= $1",
-            )
-            .bind(i64::from(height))
-            .instrument("withdrawal_revoke_inclusion_fulfillment")
-            .execute(&mut tx)
-            .await?;
-        }
+        sqlx::query("INSERT INTO via_withdrawal_holds(wallet,reference,reason,source) SELECT e.wallet,e.reference,'uncertain',b.proof_txid FROM via_withdrawal_expected e JOIN via_withdrawal_batches b USING(wallet,batch_number) WHERE b.invalidated AND b.batch_number >= $1 ON CONFLICT DO NOTHING")
+            .bind(i64::from(batch)).instrument("withdrawal_invalidation_holds").execute(&mut tx).await?;
+        sqlx::query("UPDATE via_withdrawal_fulfillments f SET active=FALSE FROM via_withdrawal_expected e JOIN via_withdrawal_batches b USING(wallet,batch_number) WHERE f.wallet=e.wallet AND f.origin_txid=e.origin_txid AND f.origin_index=e.origin_index AND b.invalidated")
+            .instrument("withdrawal_revoke_source_fulfillment").execute(&mut tx).await?;
+        sqlx::query("UPDATE via_withdrawal_observations o SET fulfilled=FALSE WHERE EXISTS(SELECT 1 FROM via_withdrawal_fulfillments f WHERE f.wallet=o.wallet AND f.txid=o.txid AND NOT f.active)")
+            .instrument("withdrawal_reconcile_revoked_fulfillment").execute(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -879,7 +903,7 @@ impl ViaWithdrawalDal<'_, '_> {
         let request_json = serde_json::to_value(requests)?;
         let input_json = serde_json::to_value(inputs)?;
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_signing(&mut tx, wallet).await?;
         if let Some(row) = attempt(&mut tx, wallet, round_id).await? {
             ensure!(
                 row.try_get::<Vec<u8>, _>("content")? == content
@@ -973,15 +997,7 @@ impl ViaWithdrawalDal<'_, '_> {
             "signing risk requires its own durable commit"
         );
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
-        let row = attempt(&mut tx, wallet, round_id)
-            .await?
-            .context("unknown withdrawal attempt")?;
-        let record = attempt_record(&row)?;
-        ensure!(
-            record.content == content,
-            "withdrawal round content changed"
-        );
+        let (row, record) = attempt_for_admission(&mut tx, wallet, round_id, content).await?;
         ensure!(
             record.state != WithdrawalAttemptState::Retired,
             "retired withdrawal attempt"
@@ -1033,14 +1049,7 @@ impl ViaWithdrawalDal<'_, '_> {
         ensure!(!bytes.is_empty(), "empty public withdrawal batch");
         let mut tx = self.storage.start_transaction().await?;
         lock_wallet(&mut tx, wallet).await?;
-        let row = attempt(&mut tx, wallet, round_id)
-            .await?
-            .context("unknown withdrawal attempt")?;
-        let record = attempt_record(&row)?;
-        ensure!(
-            record.content == content,
-            "withdrawal round content changed"
-        );
+        let (_, record) = checked_attempt(&mut tx, wallet, round_id, content).await?;
         let previous = if signatures {
             &record.public_signatures
         } else {
@@ -1088,15 +1097,7 @@ impl ViaWithdrawalDal<'_, '_> {
             "noncanonical finalized transaction bytes"
         );
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
-        let row = attempt(&mut tx, wallet, round_id)
-            .await?
-            .context("unknown withdrawal attempt")?;
-        let record = attempt_record(&row)?;
-        ensure!(
-            record.content == content,
-            "withdrawal round content changed"
-        );
+        let (row, record) = attempt_for_admission(&mut tx, wallet, round_id, content).await?;
         if let Some(previous) = record.finalized_transaction {
             ensure!(previous == transaction, "conflicting finalized transaction");
             tx.commit().await?;
@@ -1167,7 +1168,7 @@ impl ViaWithdrawalDal<'_, '_> {
 
     pub async fn verify_withdrawal_wallet(&mut self, wallet: &[u8]) -> anyhow::Result<()> {
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1183,7 +1184,7 @@ impl ViaWithdrawalDal<'_, '_> {
 
     pub async fn withdrawal_authority_chain_id(&mut self, wallet: &[u8]) -> anyhow::Result<u64> {
         let mut tx = self.storage.start_transaction().await?;
-        lock_wallet(&mut tx, wallet).await?;
+        lock_for_admission(&mut tx, wallet).await?;
         let row = sqlx::query("SELECT domain FROM via_withdrawal_authority_domain WHERE singleton")
             .instrument("withdrawal_authority_chain_id")
             .fetch_optional(&mut tx)

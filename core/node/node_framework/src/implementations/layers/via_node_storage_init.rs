@@ -1,10 +1,10 @@
-use via_node_storage_init::ViaMainNodeStorageInitializer;
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 
 use crate::{
     implementations::resources::{
         pools::{MasterPool, PoolResource},
         via_btc_client::BtcClientResource,
+        via_system_wallet::ViaSystemWalletsResource,
     },
     wiring_layer::{WiringError, WiringLayer},
     FromContext, IntoContext,
@@ -12,7 +12,7 @@ use crate::{
 
 #[derive(Debug)]
 pub struct ViaNodeStorageInitializerLayer {
-    pub via_genesis_config: ViaGenesisConfig,
+    pub via_genesis_config: Option<ViaGenesisConfig>,
     pub via_btc_watch_config: ViaBtcWatchConfig,
 }
 
@@ -25,7 +25,9 @@ pub struct Input {
 
 #[derive(Debug, IntoContext)]
 #[context(crate = crate)]
-pub struct Output {}
+pub struct Output {
+    pub system_wallets_resource: ViaSystemWalletsResource,
+}
 
 #[async_trait::async_trait]
 impl WiringLayer for ViaNodeStorageInitializerLayer {
@@ -37,17 +39,16 @@ impl WiringLayer for ViaNodeStorageInitializerLayer {
     }
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
-        let client = input.btc_client_resource.default;
-        let pool = input.master_pool.get().await?;
-
-        ViaMainNodeStorageInitializer::new(
-            pool,
-            client.clone(),
+        let wallets = via_node_storage_init::initialize_storage(
+            input.master_pool.get().await?,
+            input.btc_client_resource.default,
             self.via_genesis_config,
             self.via_btc_watch_config,
         )
         .await?;
 
-        Ok(Output {})
+        Ok(Output {
+            system_wallets_resource: ViaSystemWalletsResource::from(wallets),
+        })
     }
 }

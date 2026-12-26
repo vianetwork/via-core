@@ -1,5 +1,8 @@
 # Testing reorg on localhost
 
+Run each scenario on an independent, disposable local setup. Keep the database from a stopped reader for inspection. Use
+the [read-only recovery checks](reorg.md#read-only-checks) to compare saved positions and recovery markers.
+
 ## Test Part 1
 
 1. Start the sequencer `make via-multi`, this will start the sequencer and 2 Bitcoin node that we can use to simulate
@@ -89,7 +92,7 @@
 8. Stop the sequencer and update the ENVs then restart the sequencer
 
    ```sh
-   # Increase the time to commit the proof so we have time to revert
+   # Delay proof publication until the competing branches reconnect.
    VIA_BTC_SENDER_BLOCK_TIME_TO_PROOF=300
    ```
 
@@ -105,26 +108,11 @@
    "IP_BITCOIND=\$(getent hosts bitcoind | awk '{print \$1}') && bitcoin-cli \$RPC_ARGS setban \$IP_BITCOIND remove"
    ```
 
-10. Here you should see some warns on the sequencer, coordinator and verifier terminals. The sequencer needs to be
-    stopped to execute a revert. For the coordinator and verifier we don't need to do anything.
-
-11. Execute the sequencer block reverter using the CLI, the last valid should be batch 2.
-
-    ```sh
-    # Export the VIA ENVs
-    export $(grep -v '^#' etc/env/target/via.env | xargs)
-
-    # Run the revert
-    make rollback to_batch=2
-    ```
-
-12. Update the sequencer ENV
-
-    ```sh
-    VIA_BTC_SENDER_BLOCK_TIME_TO_PROOF=0
-    ```
-
-13. Restart the sequencer and wait the verifier network to verify the batches.
+10. Compare each saved block hash with the winning chain. If the reader consumed the replaced deposit or withdrawal,
+    expect a recovery marker and no further advance. Check that the affected batch, payments and holds are still
+    present.
+11. Restart the affected reader against the same database. Verify that the marker still blocks new work. Leave the
+    marker and the saved evidence intact. Rolling back to a batch number alone cannot establish the Bitcoin fork point.
 
 ## Test Part 2
 
@@ -210,8 +198,8 @@
    "IP_BITCOIND=\$(getent hosts bitcoind | awk '{print \$1}') && bitcoin-cli \$RPC_ARGS setban \$IP_BITCOIND remove"
    ```
 
-7. The verifier should reorg but not the sequencer and the verifier because those are connected to the node 1 which is
-   the chain with the most computation work.
-
-8. The blocks are verified and withdrawal executed.
-9. Done :)
+7. Check the verifier against the branch that won. If a saved proof, vote or withdrawal observation lost its supporting
+   block, verify that the marker persists and the verifier refuses new withdrawal work. If only unread headers changed,
+   check that the verifier resumes after checking the saved chain and excluding affected batches.
+8. Check the sequencer and coordinator separately. A reader whose saved work remains on the winning branch should retain
+   its checkpoint and continue on that branch.

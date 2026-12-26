@@ -1,10 +1,10 @@
-use via_verifier_storage_init::ViaVerifierStorageInitializer;
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 
 use crate::{
     implementations::resources::{
         pools::{PoolResource, VerifierPool},
         via_btc_client::BtcClientResource,
+        via_system_wallet::ViaSystemWalletsResource,
     },
     wiring_layer::{WiringError, WiringLayer},
     FromContext, IntoContext,
@@ -29,7 +29,9 @@ pub struct Input {
 
 #[derive(Debug, IntoContext)]
 #[context(crate = crate)]
-pub struct Output {}
+pub struct Output {
+    pub system_wallets_resource: ViaSystemWalletsResource,
+}
 
 #[async_trait::async_trait]
 impl WiringLayer for ViaVerifierInitLayer {
@@ -44,7 +46,7 @@ impl WiringLayer for ViaVerifierInitLayer {
         let pool = input.master_pool.get().await?;
         let client = input.btc_client_resource.verifier.unwrap();
 
-        ViaVerifierStorageInitializer::new(
+        let wallets = via_verifier_storage_init::initialize_storage(
             pool,
             client,
             self.via_genesis_config,
@@ -53,6 +55,8 @@ impl WiringLayer for ViaVerifierInitLayer {
         )
         .await?;
 
-        Ok(Output {})
+        Ok(Output {
+            system_wallets_resource: ViaSystemWalletsResource::from(wallets),
+        })
     }
 }

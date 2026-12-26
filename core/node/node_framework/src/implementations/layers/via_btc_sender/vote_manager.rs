@@ -14,28 +14,18 @@ use crate::{
     FromContext, IntoContext,
 };
 
-/// Wiring layer for btc_sender to manage `inscriptions_requests`
-///
-/// Responsible for initialization and running [`ViaBtcInscriptionTxManager`] component. The layer is responsible
-/// to process inscription requests and create btc transactions.
-///
-/// ## Requests resources
-///
-/// - `PoolResource<MasterPool>`
-///
-/// ## Adds tasks
-///
-/// - `ViaBtcInscriptionManager`
+/// Sends verifier votes using the verifier's Bitcoin watch depth.
 #[derive(Debug)]
 pub struct ViaInscriptionManagerLayer {
-    config: ViaBtcSenderConfig,
-    wallet: ViaWallet,
+    pub sender_config: ViaBtcSenderConfig,
+    pub wallet: ViaWallet,
+    pub watch_confirmations: u64,
 }
 
 #[derive(Debug, FromContext)]
 #[context(crate = crate)]
 pub struct Input {
-    pub master_pool: PoolResource<VerifierPool>,
+    pub verifier_pool: PoolResource<VerifierPool>,
     pub btc_client_resource: BtcClientResource,
 }
 
@@ -44,12 +34,6 @@ pub struct Input {
 pub struct Output {
     #[context(task)]
     pub via_btc_inscription_manager: ViaBtcInscriptionManager,
-}
-
-impl ViaInscriptionManagerLayer {
-    pub fn new(config: ViaBtcSenderConfig, wallet: ViaWallet) -> Self {
-        Self { config, wallet }
-    }
 }
 
 #[async_trait::async_trait]
@@ -62,25 +46,26 @@ impl WiringLayer for ViaInscriptionManagerLayer {
     }
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
-        // Get resources.
-        let master_pool = input.master_pool.get().await.unwrap();
-        let client = input.btc_client_resource.btc_sender.unwrap();
-
+        let client = input
+            .btc_client_resource
+            .btc_sender
+            .context("Missing verifier vote sender")?;
         let inscriber = Inscriber::new(client, &self.wallet.private_key, None)
             .await
-            .with_context(|| "Error init inscriber")?;
-
-        let via_btc_inscription_manager =
-            ViaBtcInscriptionManager::new(inscriber, master_pool, self.config)
-                .await
-                .unwrap();
+            .context("Initializing verifier vote inscriber")?;
 
         Ok(Output {
-            via_btc_inscription_manager,
+            via_btc_inscription_manager: ViaBtcInscriptionManager::new(
+                inscriber,
+                input.verifier_pool.get().await?,
+                self.sender_config,
+                self.watch_confirmations,
+            ),
         })
     }
 }
 
+// jscpd:ignore-start This verifier task has its own concrete type and keeps the existing task ID in its service.
 #[async_trait::async_trait]
 impl Task for ViaBtcInscriptionManager {
     fn id(&self) -> TaskId {
@@ -91,3 +76,4 @@ impl Task for ViaBtcInscriptionManager {
         (*self).run(stop_receiver.0).await
     }
 }
+// jscpd:ignore-end

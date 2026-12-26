@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, stopped AS \"stopped!\" FROM indexer_metadata WHERE module = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_indexer_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_indexer_l1_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "required_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "required_l1_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "stopped!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0c38ea1655caeeab9997cfa3f9d666979f497019df443b20efb130900434081f"
+}

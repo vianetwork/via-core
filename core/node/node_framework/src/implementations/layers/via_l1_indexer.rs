@@ -1,13 +1,13 @@
+use anyhow::Context;
 use via_btc_client::indexer::BitcoinInscriptionIndexer;
 use via_indexer::L1Indexer;
-use zksync_config::ViaBtcWatchConfig;
+use via_indexer_storage_init::ViaIndexerStorageInitializer;
+use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 
 use crate::{
     implementations::resources::{
         pools::{IndexerPool, PoolResource},
         via_btc_client::BtcClientResource,
-        via_btc_indexer::BtcIndexerResource,
-        via_system_wallet::ViaSystemWalletsResource,
     },
     service::StopReceiver,
     task::{Task, TaskId},
@@ -17,29 +17,22 @@ use crate::{
 
 #[derive(Debug)]
 pub struct L1IndexerLayer {
-    btc_watch_config: ViaBtcWatchConfig,
+    pub btc_watch_config: ViaBtcWatchConfig,
+    pub genesis: ViaGenesisConfig,
 }
 
 #[derive(Debug, FromContext)]
 #[context(crate = crate)]
 pub struct Input {
-    pub master_pool: PoolResource<IndexerPool>,
+    pub indexer_pool: PoolResource<IndexerPool>,
     pub btc_client_resource: BtcClientResource,
-    pub system_wallets_resource: ViaSystemWalletsResource,
 }
 
 #[derive(Debug, IntoContext)]
 #[context(crate = crate)]
 pub struct Output {
-    pub btc_indexer_resource: BtcIndexerResource,
     #[context(task)]
     pub l1_indexer: L1Indexer,
-}
-
-impl L1IndexerLayer {
-    pub fn new(btc_watch_config: ViaBtcWatchConfig) -> Self {
-        Self { btc_watch_config }
-    }
 }
 
 #[async_trait::async_trait]
@@ -52,17 +45,22 @@ impl WiringLayer for L1IndexerLayer {
     }
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
-        let main_pool = input.master_pool.get().await?;
-        let client = input.btc_client_resource.bridge.unwrap();
-        let system_wallets = input.system_wallets_resource.0;
-        let indexer = BitcoinInscriptionIndexer::new(client.clone(), system_wallets);
-        let btc_indexer_resource = BtcIndexerResource::from(indexer.clone());
-
-        let l1_indexer = L1Indexer::new(self.btc_watch_config, indexer, client, main_pool).await?;
-
+        let pool = input.indexer_pool.get().await?;
+        let client = input
+            .btc_client_resource
+            .bridge
+            .context("Missing Bitcoin client for the history reader")?;
+        let initializer = ViaIndexerStorageInitializer::new(
+            pool.clone(),
+            input.btc_client_resource.default,
+            self.genesis,
+            L1Indexer::module_name(),
+            self.btc_watch_config.restart_indexing,
+        );
+        let wallets = initializer.indexer_wallets().await?;
+        let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
         Ok(Output {
-            btc_indexer_resource,
-            l1_indexer,
+            l1_indexer: L1Indexer::new(self.btc_watch_config, scanner, pool),
         })
     }
 }

@@ -32,4 +32,5 @@ chrono.workspace = true
 hex = "0.4"
 
 [dev-dependencies]
+sqlx.workspace = true
 zksync_node_test_utils.workspace = true

@@ -46,6 +46,9 @@ This section describes how to run the external node locally
 Right now, external node requires all the configuration parameters that are required for the main node. It also has one
 unique parameter: `API_WEB3_JSON_RPC_MAIN_NODE_URL` -- the address of the main node to fetch the state from.
 
+Its Bitcoin Core node needs `txindex=1`: governance checks fetch historical transactions, and without it the scan stalls
+at the first governance check whose parent transaction is unavailable.
+
 The easiest way to see everything that is used is to compile the `ext-node` config and see the contents of the resulting
 `.env` file.
 

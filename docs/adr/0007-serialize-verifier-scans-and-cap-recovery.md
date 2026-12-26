@@ -5,6 +5,10 @@ date: 2026-10-14
 
 # Reorg recovery never skips Bitcoin blocks the verifier has not read
 
+[ADR 0023](0023-check-bridge-proposals-at-the-approval-block.md) supersedes the automatic rewind in decision 1. If a
+replacement affects saved work, the reader keeps its scan position and stops. Single-writer ownership and the proof-gap
+pause still apply.
+
 ## In short
 
 A Via verifier reads Bitcoin block by block and saves how far it has read. When

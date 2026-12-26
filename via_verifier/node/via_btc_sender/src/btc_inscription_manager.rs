@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bincode::serialize;
 use tokio::sync::watch;
-use via_btc_client::{inscriber::Inscriber, traits::Serializable, types::InscriptionMessage};
+use via_btc_client::inscriber::Inscriber;
 use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
 use zksync_config::ViaBtcSenderConfig;
 use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
@@ -12,33 +12,40 @@ use crate::metrics::METRICS;
 pub struct ViaBtcInscriptionManager {
     inscriber: Inscriber,
     config: ViaBtcSenderConfig,
+    watch_confirmations: u64,
     pool: ConnectionPool<Verifier>,
 }
 
 impl ViaBtcInscriptionManager {
-    pub async fn new(
-        inscriber: Inscriber, pool: ConnectionPool<Verifier>, config: ViaBtcSenderConfig,
-    ) -> anyhow::Result<Self> {
-        Ok(Self { inscriber, config, pool })
+    pub fn new(
+        inscriber: Inscriber,
+        pool: ConnectionPool<Verifier>,
+        config: ViaBtcSenderConfig,
+        watch_confirmations: u64,
+    ) -> Self {
+        Self { inscriber, config, pool, watch_confirmations }
     }
 
+    // jscpd:ignore-start Verifier shutdown must interrupt its own timer, independent of the sequencer.
     pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(self.config.poll_interval());
-        let pool = self.pool.clone();
 
         while !*stop_receiver.borrow_and_update() {
             tokio::select! {
                 _ = timer.tick() => { /* continue iterations */ }
                 _ = stop_receiver.changed() => break,
             }
+            let mut storage = self.pool.connection_tagged("via_btc_sender").await?;
+            // jscpd:ignore-end
 
-            let mut storage = pool.connection_tagged("via_btc_sender").await?;
-
-            match self.loop_iteration(&mut storage).await {
-                Ok(()) => {}
-                Err(err) => {
-                    tracing::error!("Failed to process btc_sender_inscription_manager: {err}");
-                }
+            if let Err(err) = self.loop_iteration(&mut storage).await {
+                tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
+                drop(storage);
+                via_verifier_dal::via_indexer_dal::ViaIndexerDal::retry_displacement(
+                    &self.pool, err, timer.period(), stop_receiver.changed(),
+                )
+                .await
+                .context("Verifier Bitcoin sender stopped before confirming the recovery marker")?;
             }
         }
 
@@ -46,7 +53,10 @@ impl ViaBtcInscriptionManager {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Verifier>) -> Result<(), anyhow::Error> {
+    pub(crate) async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+    ) -> Result<(), anyhow::Error> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
@@ -155,18 +165,34 @@ impl ViaBtcInscriptionManager {
     }
 
     pub(crate) async fn send_inscription_tx(
-        &mut self, storage: &mut Connection<'_, Verifier>, tx: &ViaBtcInscriptionRequest,
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        tx: &ViaBtcInscriptionRequest,
     ) -> anyhow::Result<()> {
-        let sent_at_block = self.inscriber.get_client().await.fetch_block_height().await? as i64;
+        let mut indexer = storage.via_indexer_dal();
+        let (saved, wallets) = indexer.inscription_source().await?;
+        wallets.is_valid_verifier_address(self.inscriber.inscriber_address()?)?;
 
-        let input = InscriptionMessage::from_bytes(&tx.inscription_message.clone().unwrap_or_default());
-
+        let watch_confirmations = self.watch_confirmations;
         let latency = METRICS.broadcast_time.start();
-        let inscribe_info = match self.inscriber.inscribe(input).await {
-            Ok(info) => info,
-            Err(e) => {
+        let result = self
+            .inscriber
+            .inscribe_at_checkpoint(tx, |client| async move {
+                indexer
+                    .admit_inscription(
+                        saved,
+                        &wallets,
+                        watch_confirmations,
+                        client.verified_tip(saved),
+                    )
+                    .await
+            })
+            .await;
+        let (inscribe_info, sent_at_block) = match result {
+            Ok(inscription) => inscription,
+            Err(error) => {
                 METRICS.l1_transient_errors.inc();
-                return Err(anyhow::anyhow!(e));
+                return Err(error);
             }
         };
         latency.observe();

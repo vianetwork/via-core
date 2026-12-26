@@ -155,10 +155,13 @@ pub(crate) fn mock_protocol_upgrade_transaction() -> ProtocolUpgradeTx {
     }
 }
 
-pub(crate) fn mock_execution_result(transaction: L2Tx) -> TransactionExecutionResult {
+pub(crate) fn mock_execution_result(
+    transaction: impl Into<zksync_types::Transaction>,
+) -> TransactionExecutionResult {
+    let transaction = transaction.into();
     TransactionExecutionResult {
         hash: transaction.hash(),
-        transaction: transaction.into(),
+        transaction,
         execution_info: VmExecutionMetrics::default(),
         execution_status: TxExecutionStatus::Success,
         refunded_gas: 0,
@@ -346,7 +349,7 @@ async fn remove_stuck_txs() {
             &[mock_execution_result(executed_tx.clone())],
             U256::from(1),
             ProtocolVersionId::latest(),
-            false,
+            crate::transactions_dal::TransactionSource::Mempool,
         )
         .await
         .unwrap();

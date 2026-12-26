@@ -101,10 +101,11 @@ impl ViaNodeBuilder {
         self.node.add_layer(ViaBtcVoteInscriptionLayer::new(
             self.configs.via_btc_sender_config.clone(),
         ));
-        self.node.add_layer(ViaInscriptionManagerLayer::new(
-            self.configs.via_btc_sender_config.clone(),
+        self.node.add_layer(ViaInscriptionManagerLayer {
+            sender_config: self.configs.via_btc_sender_config.clone(),
             wallet,
-        ));
+            watch_confirmations: self.configs.via_btc_watch_config.block_confirmations,
+        });
         Ok(self)
     }
 
@@ -221,8 +222,8 @@ impl ViaNodeBuilder {
             .add_circuit_breaker_checker_layer()?
             .add_prometheus_exporter_layer()?
             .add_pools_layer()?
-            .add_block_reverter_layer()?
             .add_btc_client_layer()?
+            .add_block_reverter_layer()?
             .add_reorg_detector_layer()?
             .add_storage_initialization_layer()?
             .add_btc_sender_layer()?

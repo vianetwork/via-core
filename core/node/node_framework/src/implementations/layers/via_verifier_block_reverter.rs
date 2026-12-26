@@ -18,6 +18,7 @@ pub struct VerifierBlockReverterLayer {
 #[context(crate = crate)]
 pub struct Input {
     pub master_pool: PoolResource<VerifierPool>,
+    pub btc_client: crate::implementations::resources::via_btc_client::BtcClientResource,
 }
 
 #[derive(Debug, IntoContext)]
@@ -44,7 +45,8 @@ impl WiringLayer for VerifierBlockReverterLayer {
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
         let main_pool = input.master_pool.get().await?;
-        let block_reverter = ViaVerifierBlockReverter::new(main_pool, self.config);
+        let block_reverter =
+            ViaVerifierBlockReverter::new(main_pool, self.config, input.btc_client.default);
 
         Ok(Output { block_reverter })
     }

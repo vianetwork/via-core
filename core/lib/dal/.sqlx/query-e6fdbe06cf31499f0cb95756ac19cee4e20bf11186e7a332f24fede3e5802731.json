@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                batch.l1_batch_number\n            FROM\n                via_l1_batch_inscription_request batch\n            JOIN\n                via_btc_inscriptions_request proof\n                ON batch.commit_proof_inscription_id = proof.id\n            JOIN\n                via_btc_inscriptions_request_history history\n                ON history.id = proof.confirmed_inscriptions_request_history_id\n            WHERE\n                history.reveal_tx_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "l1_batch_number",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e6fdbe06cf31499f0cb95756ac19cee4e20bf11186e7a332f24fede3e5802731"
+}

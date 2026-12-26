@@ -1,16 +1,13 @@
-use std::collections::HashMap;
-
 use anyhow::{Context, Result};
 use bincode::serialize;
 use bitcoin::hashes::Hash;
 use tokio::sync::watch;
-use via_btc_client::{inscriber::Inscriber, traits::Serializable, types::InscriptionMessage};
+use via_btc_client::inscriber::Inscriber;
 use zksync_config::ViaBtcSenderConfig;
 use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use zksync_shared_metrics::BlockL1Stage;
 use zksync_types::{
     btc_inscription_operations::ViaBtcInscriptionRequestType, via_btc_sender::ViaBtcInscriptionRequest,
-    via_wallet::SystemWallets,
 };
 
 use crate::metrics::METRICS;
@@ -19,34 +16,41 @@ use crate::metrics::METRICS;
 pub struct ViaBtcInscriptionManager {
     inscriber: Inscriber,
     config: ViaBtcSenderConfig,
+    watch_confirmations: u64,
     pool: ConnectionPool<Core>,
 }
 
 impl ViaBtcInscriptionManager {
-    pub async fn new(
-        inscriber: Inscriber, pool: ConnectionPool<Core>, config: ViaBtcSenderConfig,
-    ) -> anyhow::Result<Self> {
-        Ok(Self { inscriber, config, pool })
+    pub fn new(
+        inscriber: Inscriber,
+        pool: ConnectionPool<Core>,
+        config: ViaBtcSenderConfig,
+        watch_confirmations: u64,
+    ) -> Self {
+        Self { inscriber, config, pool, watch_confirmations }
     }
 
+    // jscpd:ignore-start The main sender owns its polling and shutdown independently of the verifier and aggregator.
     pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(self.config.poll_interval());
-        let pool = self.pool.clone();
 
         while !*stop_receiver.borrow_and_update() {
             tokio::select! {
                 _ = timer.tick() => { /* continue iterations */ }
                 _ = stop_receiver.changed() => break,
             }
+            let mut storage = self.pool.connection_tagged("via_btc_sender").await?;
+            // jscpd:ignore-end
 
-            let mut storage = pool.connection_tagged("via_btc_sender").await?;
-
-            match self.loop_iteration(&mut storage).await {
-                Ok(()) => {}
-                Err(err) => {
-                    METRICS.manager_errors.inc();
-                    tracing::error!("Failed to process btc_sender_inscription_manager: {err}");
-                }
+            if let Err(err) = self.loop_iteration(&mut storage).await {
+                METRICS.manager_errors.inc();
+                tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
+                drop(storage);
+                zksync_dal::via_indexer_dal::ViaIndexerDal::retry_displacement(
+                    &self.pool, err, timer.period(), stop_receiver.changed(),
+                )
+                .await
+                .context("Main Bitcoin sender stopped before confirming the recovery marker")?;
             }
         }
 
@@ -54,35 +58,42 @@ impl ViaBtcInscriptionManager {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> Result<(), anyhow::Error> {
+    async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+    ) -> Result<(), anyhow::Error> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
 
         self.update_inscription_status(storage).await?;
+        let balance = self.inscriber.get_balance().await?;
+        METRICS.btc_sender_account_balance[&self.config.wallet_address.clone()]
+            .set(balance as usize);
         self.send_new_inscription_txs(storage).await?;
         Ok(())
     }
 
-    async fn update_inscription_status(&mut self, storage: &mut Connection<'_, Core>) -> anyhow::Result<()> {
+    async fn update_inscription_status(
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+    ) -> anyhow::Result<()> {
         self.inscriber.sync_context_with_blockchain().await?;
 
         let inflight_inscriptions_ids = storage.btc_sender_dal().list_inflight_inscription_ids().await?;
 
         METRICS.inflight_inscriptions.set(inflight_inscriptions_ids.len());
+        METRICS.track_block_numbers(storage).await;
+        if inflight_inscriptions_ids.is_empty() {
+            return Ok(());
+        }
 
         let mut report_blocked_l1_batch_inscription: Option<u32> = None;
 
-        let last_processed_l1_block = storage.via_indexer_dal().get_last_processed_l1_block("via_btc_watch").await?;
-
-        let Some(wallets_map) = storage.via_wallet_dal().get_system_wallets_raw(last_processed_l1_block as i64).await?
-        else {
-            anyhow::bail!("System wallets not found");
-        };
-
-        self.validate_inscriber_address(wallets_map)?;
-        METRICS.track_block_numbers(storage).await;
-
+        let (saved, wallets) = storage.via_indexer_dal().inscription_source().await?;
+        wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
+        let tip = self.inscriber.get_client().await.verified_tip(saved).await;
+        let current_block = storage.via_indexer_dal().retain_displacement(tip).await?;
         for inscription_id in inflight_inscriptions_ids {
             if let Some(last_inscription_history) =
                 storage.btc_sender_dal().get_last_inscription_request_history(inscription_id).await?
@@ -114,8 +125,6 @@ impl ViaBtcInscriptionManager {
 
                     METRICS.track_inscription_confirmation(last_inscription_history.created_at);
                 } else {
-                    let current_block = self.inscriber.get_client().await.fetch_block_height().await?;
-
                     if last_inscription_history.sent_at_block + self.config.stuck_inscription_block_number() as i64
                         > current_block as i64
                     {
@@ -144,9 +153,6 @@ impl ViaBtcInscriptionManager {
                 }
             }
         }
-
-        let balance = self.inscriber.get_balance().await?;
-        METRICS.btc_sender_account_balance[&self.config.wallet_address.clone()].set(balance as usize);
 
         Ok(())
     }
@@ -178,61 +184,54 @@ impl ViaBtcInscriptionManager {
     }
 
     pub(crate) async fn send_inscription_tx(
-        &mut self, storage: &mut Connection<'_, Core>, tx: &ViaBtcInscriptionRequest,
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+        tx: &ViaBtcInscriptionRequest,
     ) -> anyhow::Result<()> {
-        let sent_at_block = self.inscriber.get_client().await.fetch_block_height().await? as i64;
+        let mut indexer = storage.via_indexer_dal();
+        let (saved, wallets) = indexer.inscription_source().await?;
+        wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
 
-        let input = InscriptionMessage::from_bytes(&tx.inscription_message.clone().unwrap_or_default());
-
+        let watch_confirmations = self.watch_confirmations;
         let latency = METRICS.broadcast_time.start();
-        let inscribe_info = match self.inscriber.inscribe(input).await {
-            Ok(info) => info,
-            Err(e) => {
+        let (inscribe_info, sent_at_block) = self
+            .inscriber
+            .inscribe_at_checkpoint(tx, |client| async move {
+                indexer
+                    .admit_inscription(
+                        saved,
+                        &wallets,
+                        watch_confirmations,
+                        client.verified_tip(saved),
+                    )
+                    .await
+            })
+            .await
+            .inspect_err(|_| {
                 METRICS.l1_transient_errors.inc();
-                return Err(anyhow::anyhow!(e));
-            }
-        };
-
+            })?;
         latency.observe();
 
-        let signed_commit_tx =
-            serialize(&inscribe_info.final_commit_tx.tx).with_context(|| "Error serializing the commit tx")?;
+        let commit = inscribe_info.final_commit_tx;
+        let reveal = inscribe_info.final_reveal_tx;
+        let actual_fees = inscribe_info.reveal_tx_output_info._reveal_fee
+            + inscribe_info.commit_tx_output_info.commit_tx_fee;
 
-        let signed_reveal_tx =
-            serialize(&inscribe_info.final_reveal_tx.tx).with_context(|| "Error serializing the reveal tx")?;
-
-        let actual_fees =
-            inscribe_info.reveal_tx_output_info._reveal_fee + inscribe_info.commit_tx_output_info.commit_tx_fee;
-
-        tracing::info!("New inscription created {}", inscribe_info.final_reveal_tx.txid,);
+        tracing::info!("New inscription created {}", reveal.txid);
 
         storage
             .btc_sender_dal()
             .insert_inscription_request_history(
-                &inscribe_info.final_commit_tx.txid.as_raw_hash().to_byte_array(),
-                &inscribe_info.final_reveal_tx.txid.as_raw_hash().to_byte_array(),
+                commit.txid.as_raw_hash().as_byte_array(),
+                reveal.txid.as_raw_hash().as_byte_array(),
                 tx.id,
-                &signed_commit_tx,
-                &signed_reveal_tx,
+                &serialize(&commit.tx).context("Error serializing the commit tx")?,
+                &serialize(&reveal.tx).context("Error serializing the reveal tx")?,
                 actual_fees.to_sat() as i64,
                 sent_at_block,
             )
             .await?;
         METRICS.pending_inscription_requests.dec_by(1);
-        Ok(())
-    }
-
-    fn validate_inscriber_address(&self, wallets_map: HashMap<String, String>) -> anyhow::Result<()> {
-        let wallets = SystemWallets::try_from(wallets_map)?;
-
-        let inscriber_address = self.inscriber.inscriber_address()?;
-        if wallets.sequencer != inscriber_address {
-            anyhow::bail!(
-                "BTC sender inscriber wallets is not valid, expected {} found {}",
-                wallets.sequencer,
-                inscriber_address
-            )
-        }
         Ok(())
     }
 }

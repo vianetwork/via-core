@@ -1,183 +1,136 @@
 mod message_processors;
 mod metrics;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod withdrawal_restart;
 
-use std::sync::Arc;
+use std::time::Duration;
 
-use message_processors::WithdrawalProcessor;
+use anyhow::Context;
 use metrics::METRICS;
 use tokio::sync::watch;
 // re-export via_btc_client types
 pub use via_btc_client::types::BitcoinNetwork;
 use via_btc_client::{
-    client::BitcoinClient,
+    client::CheckpointStatus,
     indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
 };
-use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
+use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, Connection, ConnectionPool, Indexer, IndexerDal};
 use zksync_config::ViaBtcWatchConfig;
-
-use self::message_processors::MessageProcessor;
-use crate::message_processors::{L1ToL2MessageProcessor, SystemWalletProcessor};
+use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock};
 
 /// Total L1 blocks to process at a time.
 pub const L1_BLOCKS_CHUNK: u32 = 100;
 
 #[derive(Debug)]
 pub struct L1Indexer {
-    config: ViaBtcWatchConfig,
+    poll_interval: Duration,
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Indexer>,
-    system_wallet_processor: Box<dyn MessageProcessor>,
-    message_processors: Vec<Box<dyn MessageProcessor>>,
 }
 
 impl L1Indexer {
-    pub async fn new(
+    pub fn new(
         config: ViaBtcWatchConfig,
         indexer: BitcoinInscriptionIndexer,
-        client: Arc<BitcoinClient>,
         pool: ConnectionPool<Indexer>,
-    ) -> anyhow::Result<Self> {
-        let mut storage = pool.connection_tagged(L1Indexer::module_name()).await?;
-        L1Indexer::initialize_indexer(
-            &mut storage,
-            config.start_l1_block_number,
-            config.restart_indexing,
-        )
-        .await?;
-
-        drop(storage);
-
-        let system_wallet_processor = Box::new(SystemWalletProcessor::new(client.clone()));
-
-        let message_processors: Vec<Box<dyn MessageProcessor>> = vec![
-            Box::new(L1ToL2MessageProcessor::new(client.clone())),
-            Box::new(WithdrawalProcessor::new(client)),
-        ];
-
-        Ok(Self {
-            config,
-            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::BestEffort),
+    ) -> Self {
+        Self {
+            poll_interval: config.poll_interval(),
+            indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Required),
             pool,
-            system_wallet_processor,
-            message_processors,
-        })
-    }
-
-    async fn initialize_indexer(
-        storage: &mut Connection<'_, Indexer>,
-        start_l1_block_number: u32,
-        restart_indexing: bool,
-    ) -> anyhow::Result<()> {
-        let last_processed_bitcoin_block = storage
-            .via_indexer_dal()
-            .get_last_processed_l1_block(L1Indexer::module_name())
-            .await? as u32;
-
-        if restart_indexing || last_processed_bitcoin_block == 0 {
-            let mut transaction = storage.start_transaction().await?;
-
-            transaction
-                .via_transactions_dal()
-                .delete_transactions(start_l1_block_number as i64)
-                .await?;
-            transaction.via_indexer_dal().delete_metadata().await?;
-            transaction
-                .via_indexer_dal()
-                .init_indexer_metadata(L1Indexer::module_name(), start_l1_block_number - 1)
-                .await?;
-
-            transaction.commit().await?;
         }
-
-        Ok(())
     }
 
     pub async fn run(mut self, mut stop_receiver: watch::Receiver<bool>) -> anyhow::Result<()> {
-        let mut timer = tokio::time::interval(self.config.poll_interval());
-        let pool = self.pool.clone();
+        let mut timer = tokio::time::interval(self.poll_interval);
 
         while !*stop_receiver.borrow_and_update() {
             tokio::select! {
-                _ = timer.tick() => { /* continue iterations */ }
+                biased;
                 _ = stop_receiver.changed() => break,
+                _ = timer.tick() => {}
             }
 
-            let mut storage = pool.connection_tagged(L1Indexer::module_name()).await?;
-            match self.loop_iteration(&mut storage).await {
-                Ok(()) => { /* everything went fine */ }
-                Err(err) => {
-                    tracing::error!("Failed to process new blocks: {err}");
+            let storage = self.pool.connection_tagged(Self::module_name()).await?;
+            if let Err(err) = self.loop_iteration(storage).await {
+                if err.is::<ReplacedBlock>() {
+                    return Err(err);
                 }
+                tracing::error!("Failed to process new blocks: {err:#}");
             }
         }
 
-        tracing::info!("Stop signal received, via_btc_watch is shutting down");
+        tracing::info!("Stop signal received, L1 indexer is shutting down");
         Ok(())
     }
 
-    async fn loop_iteration(
-        &mut self,
-        storage: &mut Connection<'_, Indexer>,
-    ) -> anyhow::Result<()> {
-        let last_processed_bitcoin_block = storage
+    // Returning the connection flushes a failed transaction's rollback and releases the history lock.
+    async fn loop_iteration(&mut self, mut storage: Connection<'_, Indexer>) -> anyhow::Result<()> {
+        let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
+        let module = Self::module_name();
+        let saved = transaction
             .via_indexer_dal()
-            .get_last_processed_l1_block(L1Indexer::module_name())
-            .await? as u32;
-
-        let current_l1_block_number = self.indexer.fetch_block_height().await? as u32;
-        if current_l1_block_number <= last_processed_bitcoin_block {
+            .read_checkpoint(module)
+            .await?
+            .context("Missing history checkpoint during scan")?;
+        let start = match self.indexer.client().check_checkpoint(saved).await? {
+            CheckpointStatus::Active(start) => start,
+            CheckpointStatus::Replaced(block) => {
+                Self::stop(transaction, block).await?;
+                return Err(block.replaced());
+            }
+        };
+        let height = saved.block.height;
+        METRICS.current_block_number.set(start.tip as usize);
+        METRICS.last_indexed_block_number.set(height as usize);
+        let end = start.end_height(0, L1_BLOCKS_CHUNK);
+        if end <= height {
+            transaction.commit().await?;
             return Ok(());
         }
-
-        let mut to_block = last_processed_bitcoin_block + L1_BLOCKS_CHUNK;
-        if to_block > current_l1_block_number {
-            to_block = current_l1_block_number;
+        let wallets = transaction.via_indexer_dal().wallets_at(height).await?;
+        self.indexer.update_system_wallets(wallets);
+        let staged: anyhow::Result<_> = async {
+            let scan = self.indexer.scan(start, end).await?;
+            let mut effects = transaction.start_transaction().await?;
+            message_processors::store_payments(&mut effects, &scan).await?;
+            effects
+                .via_indexer_dal()
+                .advance_checkpoint(module, scan.checkpoint, &scan.wallets)
+                .await?;
+            self.indexer.client().confirm_progress(Some(saved), scan.checkpoint, 0).await?;
+            effects.commit().await?;
+            Ok(scan.checkpoint.block.height)
         }
-
-        let mut messages = self
-            .indexer
-            .process_blocks(last_processed_bitcoin_block + 1, to_block)
-            .await?;
-
-        // Re-process blocks if system wallets were updated, since the new wallet state
-        // may change how subsequent messages are interpreted.
-        if self
-            .system_wallet_processor
-            .process_messages(storage, messages.clone(), &mut self.indexer)
-            .await?
+        .await;
+        if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
         {
-            messages = self
-                .indexer
-                .process_blocks(last_processed_bitcoin_block + 1, to_block)
-                .await?;
+            Self::stop(transaction, *block).await?;
+        } else {
+            transaction.commit().await?;
         }
-
-        for processor in self.message_processors.iter_mut() {
-            processor
-                .process_messages(storage, messages.clone(), &mut self.indexer)
-                .await?;
-        }
-
-        storage
-            .via_indexer_dal()
-            .update_last_processed_l1_block(L1Indexer::module_name(), to_block)
-            .await?;
-
-        METRICS
-            .current_block_number
-            .set(current_l1_block_number as usize);
-        METRICS.last_indexed_block_number.set(to_block as usize);
-
-        tracing::info!(
-            "Blocks from {} to {} processed",
-            last_processed_bitcoin_block,
-            to_block
-        );
-
+        let last = staged?;
+        METRICS.last_indexed_block_number.set(last as usize);
+        tracing::info!("Indexed Bitcoin blocks {} to {last}", height + 1);
         Ok(())
     }
 
-    fn module_name() -> &'static str {
+    // Failed stop writes must end indexing before Bitcoin switches back.
+    async fn stop(
+        mut transaction: Connection<'_, Indexer>,
+        block: BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        transaction
+            .via_indexer_dal()
+            .stop_history(Self::module_name())
+            .await
+            .context(ReplacedBlock(block))?;
+        transaction.commit().await.context(ReplacedBlock(block))
+    }
+
+    pub fn module_name() -> &'static str {
         "l1_indexer"
     }
 }

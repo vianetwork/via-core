@@ -16,16 +16,16 @@ use via_consensus::consensus::BATCH_FINALIZATION_THRESHOLD;
 use via_da_client::{pubdata::Pubdata, types::L2_BOOTLOADER_CONTRACT_ADDR};
 use via_da_dispatcher_lib::blob::find_wrapped_proof;
 use via_verification::{decode_prove_batch_data, verify_proof, ProveBatchData};
-use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
+use via_verifier_dal::{
+    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    Connection, ConnectionPool, Verifier, VerifierDal,
+};
 use via_verifier_state::sync::ViaState;
 use via_verifier_types::protocol_version::check_if_supported_sequencer_version;
 use zksync_config::{ViaBtcWatchConfig, ViaVerifierConfig};
 use zksync_da_client::{types::InclusionData, DataAvailabilityClient};
 use zksync_object_store::{ObjectStore, ObjectStoreError};
-use zksync_types::{
-    protocol_version::ProtocolSemanticVersion, via_wallet::SystemWallets, ProtocolVersionId, H160,
-    H256,
-};
+use zksync_types::{protocol_version::ProtocolSemanticVersion, ProtocolVersionId, H160, H256};
 
 mod metrics;
 #[cfg(test)]
@@ -61,7 +61,7 @@ impl ViaVerifier {
         via_btc_watch_config: ViaBtcWatchConfig,
         blob_store: Arc<dyn ObjectStore>,
     ) -> anyhow::Result<Self> {
-        let state = ViaState::new(pool.clone(), btc_client.clone(), via_btc_watch_config);
+        let state = ViaState::new(btc_client, via_btc_watch_config);
 
         Ok(Self {
             config: config.clone(),
@@ -90,13 +90,7 @@ impl ViaVerifier {
                 _ = stop_receiver.changed() => break,
                 storage = pool.connection_tagged("via_zk_verifier") => storage?,
             };
-            // Cancellation before commit rolls back verdict transaction.
-            // Commit already in flight may finish, and next start reads its durable result.
-            let result = tokio::select! {
-                biased;
-                _ = stop_receiver.changed() => break,
-                result = self.loop_iteration(&mut storage) => result,
-            };
+            let result = self.iterate(&mut storage, stop_receiver.changed()).await;
             match result {
                 Ok(()) => {}
                 Err(err) => {
@@ -105,7 +99,9 @@ impl ViaVerifier {
                         .downcast_ref::<NoVerdict>()
                         .map_or(NoVerdictReason::Unclassified, |nv| nv.reason);
                     METRICS.non_verdicts[&reason].inc();
-                    tracing::error!("Failed to process via_zk_verifier: {err:#}")
+                    tracing::error!("Failed to process via_zk_verifier: {err:#}");
+                    drop(storage);
+                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -118,120 +114,110 @@ impl ViaVerifier {
         &mut self,
         storage: &mut Connection<'_, Verifier>,
     ) -> anyhow::Result<()> {
-        report_watermarks(storage).await?;
+        self.iterate(storage, std::future::pending::<()>()).await
+    }
 
-        if self.state.is_reorg_in_progress().await? {
+    async fn iterate(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        stop: impl std::future::Future,
+    ) -> anyhow::Result<()> {
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = report_watermarks(storage) => result?,
+        };
+
+        let Some(checkpoint) = self.state.synchronized_checkpoint_until(storage, &mut stop).await?
+        else {
             return Ok(());
-        }
-
-        if self.state.is_sync_in_progress().await? {
-            return Ok(());
-        }
-
-        self.validate_verifier_address().await?;
-
-        if let Some((l1_batch_number, mut raw_tx_id)) = storage
-            .via_votes_dal()
-            .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
-            .await?
-        {
+        };
+        let pending = async {
+            let wallets = storage.via_indexer_dal().wallets_at(checkpoint.block.height).await?;
+            wallets.is_valid_verifier_address(self.config.wallet_address()?)?;
+            let batch = storage
+                .via_votes_dal()
+                .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
+                .await?;
+            Ok::<_, anyhow::Error>((wallets, batch))
+        };
+        let (wallets, batch) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = pending => result?,
+        };
+        if let Some((l1_batch_number, mut raw_tx_id, proof_height)) = batch {
             let latency = METRICS.verification_time.start();
-            let db_raw_tx_id = H256::from_slice(&raw_tx_id);
+            let db_raw_tx_id = H256(raw_tx_id.as_slice().try_into().with_context(|| {
+                format!("Invalid proof transaction ID length for L1 batch {l1_batch_number}")
+            })?);
             tracing::info!("New non executed l1_batch {l1_batch_number}, ready to be processed");
 
-            raw_tx_id.reverse();
-            let proof_txid = bytes_to_txid(&raw_tx_id).with_context(|| "Failed to parse tx_id")?;
-            tracing::info!("trying to get proof_txid: {}", proof_txid);
-            let proof_msgs = self.indexer.parse_transaction(&proof_txid).await?;
-            let proof_da = match proof_msgs.as_slice() {
-                [FullInscriptionMessage::ProofDAReference(a)] => a,
-                other => return Err(unexpected_msgs(l1_batch_number, "ProofDAReference", other)),
-            };
-
-            let (proof_blob, batch_tx_id) = self
-                .process_proof_da_reference(proof_da)
-                .await
-                .map_err(|err| {
-                    no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err)
-                })?;
-
-            let batch_msgs = self.indexer.parse_transaction(&batch_tx_id).await?;
-            let batch_da = match batch_msgs.as_slice() {
-                [FullInscriptionMessage::L1BatchDAReference(a)] => a,
-                other => {
-                    return Err(unexpected_msgs(
-                        l1_batch_number,
-                        "L1BatchDAReference",
-                        other,
-                    ))
-                }
-            };
-
-            tracing::info!(
-                "Fetch l1 batch pubdata for blob id  {}",
-                batch_da.input.blob_id
-            );
-
-            let (batch_blob, _) =
-                self.process_batch_da_reference(batch_da)
-                    .await
-                    .map_err(|err| {
-                        no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err)
+            let work = async {
+                // A restart refreshes the cached set, even when the proof predates a rotation.
+                // The wallets at the end of the preceding block authorized this proof.
+                let opening_height = proof_height
+                    .and_then(|height| u32::try_from(height).ok())
+                    .filter(|&height| height <= checkpoint.block.height)
+                    .and_then(|height| height.checked_sub(1))
+                    .with_context(|| {
+                        format!("Missing, mismatched or uncovered proof inclusion for L1 batch {l1_batch_number}")
                     })?;
-            let mut pubdata =
-                Pubdata::decode_pubdata(batch_blob.data.clone().to_vec()).map_err(|err| {
-                    no_verdict(NoVerdictReason::MalformedPackage, l1_batch_number, err)
-                })?;
+                let opening = storage.via_indexer_dal().wallets_at(opening_height).await?;
+                anyhow::ensure!(
+                    opening.verifiers == wallets.verifiers
+                        && self.indexer.get_state().verifiers == wallets.verifiers,
+                    "Bitcoin verifier set changed. Reconcile pending proofs before voting."
+                );
+                let proof = self.check_proof(storage, l1_batch_number, &mut raw_tx_id).await?;
+                let owner = BTC_WATCH_OWNER.begin(storage).await?;
+                Ok::<_, anyhow::Error>((proof, owner))
+            };
+            let ((approval, pubdata, upgrade_tx_hash_opt), mut owner) = tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(()),
+                result = work => result?,
+            };
 
-            let upgrade_tx_hash_opt = self.verify_upgrade_tx_hash(storage, &pubdata).await?;
-
-            let mut protocol_version = storage
-                .via_protocol_versions_dal()
-                .latest_protocol_semantic_version()
-                .await
-                .context("Failed to load the latest protocol semantic version")?
-                .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
-
-            if upgrade_tx_hash_opt.is_some() {
-                // Discard the first log since it related to protocol upgrade.
-                pubdata.user_logs.remove(0);
-
-                protocol_version = storage
-                    .via_protocol_versions_dal()
-                    .latest_semantic_version()
-                    .await
-                    .context("Failed to load the latest protocol semantic version")?
-                    .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
-
-                // Check if the new protocol version is supported by the verifier node.
-                check_if_supported_sequencer_version(protocol_version)?;
-            }
-
-            let allowed_versions = storage
-                .via_protocol_versions_dal()
-                .semantic_versions_of_minor(protocol_version.minor)
+            let write = async {
+                if owner.via_indexer_dal().ready_watch_checkpoint().await? != Some(checkpoint)
+                    || !self.state.is_caught_up(checkpoint).await?
+                {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                // A verdict can wait on deposit or vote locks after the proof check.
+                // Keep the watch owner while undoing stale writes and recording a replacement.
+                let mut staged = owner.start_transaction().await?;
+                let approved = record_approval(
+                    &mut staged,
+                    l1_batch_number,
+                    db_raw_tx_id,
+                    approval,
+                    &pubdata,
+                    upgrade_tx_hash_opt,
+                    wallets.verifiers.len(),
+                )
                 .await?;
-            let approval = verify_batch_proof(
-                &*self.blob_store,
-                self.config.proof_verification_dev_mode,
-                &batch_da.input,
-                &allowed_versions,
-                protocol_version.minor,
-                &proof_blob.data,
-            )
-            .await?;
-            tracing::info!("Proof check for l1 batch {l1_batch_number}: {approval:?}");
-
-            let committed = record_approval(
-                storage,
-                l1_batch_number,
-                db_raw_tx_id,
-                approval,
-                &pubdata,
-                upgrade_tx_hash_opt,
-                self.indexer.get_number_of_verifiers(),
-            )
-            .await?;
+                if !approved || !self.state.is_caught_up(checkpoint).await? {
+                    return Ok(false);
+                }
+                staged.commit().await?;
+                Ok(true)
+            };
+            let result = tokio::select! {
+                biased;
+                result = write => result,
+                _ = &mut stop => return Ok(()),
+            };
+            if let Some(zksync_types::btc_block::ReplacedBlock(block)) =
+                result.as_ref().err().and_then(|error| error.downcast_ref())
+            {
+                ViaIndexerDal::commit_displacement(owner, *block).await?;
+                return result.map(|_| ());
+            }
+            let committed = result?;
+            owner.commit().await?;
             if committed {
                 if approval == Approval::DevAccepted {
                     METRICS.dev_accepted_batches.inc();
@@ -242,6 +228,82 @@ impl ViaVerifier {
         }
 
         Ok(())
+    }
+
+    async fn check_proof(
+        &mut self,
+        storage: &mut Connection<'_, Verifier>,
+        l1_batch_number: i64,
+        raw_tx_id: &mut [u8],
+    ) -> anyhow::Result<(Approval, Pubdata, Option<H256>)> {
+        raw_tx_id.reverse();
+        let proof_txid = bytes_to_txid(raw_tx_id).with_context(|| "Failed to parse tx_id")?;
+        tracing::info!("trying to get proof_txid: {}", proof_txid);
+        let proof_msgs = self.indexer.parse_transaction(&proof_txid).await?;
+        let proof_da = match proof_msgs.as_slice() {
+            [FullInscriptionMessage::ProofDAReference(a)] => a,
+            other => return Err(unexpected_msgs(l1_batch_number, "ProofDAReference", other)),
+        };
+
+        let (proof_blob, batch_tx_id) = self
+            .process_proof_da_reference(proof_da)
+            .await
+            .map_err(|err| no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err))?;
+
+        let batch_msgs = self.indexer.parse_transaction(&batch_tx_id).await?;
+        let batch_da = match batch_msgs.as_slice() {
+            [FullInscriptionMessage::L1BatchDAReference(a)] => a,
+            other => return Err(unexpected_msgs(l1_batch_number, "L1BatchDAReference", other)),
+        };
+
+        tracing::info!("Fetch l1 batch pubdata for blob id  {}", batch_da.input.blob_id);
+
+        let (batch_blob, _) = self
+            .process_batch_da_reference(batch_da)
+            .await
+            .map_err(|err| no_verdict(NoVerdictReason::PackageUnavailable, l1_batch_number, err))?;
+        let mut pubdata = Pubdata::decode_pubdata(batch_blob.data.clone().to_vec())
+            .map_err(|err| no_verdict(NoVerdictReason::MalformedPackage, l1_batch_number, err))?;
+
+        let upgrade_tx_hash_opt = self.verify_upgrade_tx_hash(storage, &pubdata).await?;
+
+        let mut protocol_version = storage
+            .via_protocol_versions_dal()
+            .latest_protocol_semantic_version()
+            .await
+            .context("Failed to load the latest protocol semantic version")?
+            .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
+
+        if upgrade_tx_hash_opt.is_some() {
+            // Exclude first log from deposit counts because it records protocol upgrade.
+            pubdata.user_logs.remove(0);
+
+            protocol_version = storage
+                .via_protocol_versions_dal()
+                .latest_semantic_version()
+                .await
+                .context("Failed to load the latest protocol semantic version")?
+                .ok_or_else(|| anyhow::anyhow!("Protocol version is missing"))?;
+
+            // Check verifier support before recording this protocol upgrade as executed.
+            check_if_supported_sequencer_version(protocol_version)?;
+        }
+
+        let allowed_versions = storage
+            .via_protocol_versions_dal()
+            .semantic_versions_of_minor(protocol_version.minor)
+            .await?;
+        let approval = verify_batch_proof(
+            &*self.blob_store,
+            self.config.proof_verification_dev_mode,
+            &batch_da.input,
+            &allowed_versions,
+            protocol_version.minor,
+            &proof_blob.data,
+        )
+        .await?;
+        tracing::info!("Proof check for l1 batch {l1_batch_number}: {approval:?}");
+        Ok((approval, pubdata, upgrade_tx_hash_opt))
     }
 
     /// Check whether the first user_log corresponds to an upgrade transaction.
@@ -299,26 +361,6 @@ impl ViaVerifier {
 
         Ok((blob, hash))
     }
-    /// Check if the wallet is in the verifier set.
-    async fn validate_verifier_address(&self) -> anyhow::Result<()> {
-        let mut storage = self.pool.connection().await?;
-
-        let last_processed_l1_block = storage
-            .via_indexer_dal()
-            .get_last_processed_l1_block("via_btc_watch")
-            .await?;
-
-        let Some(wallets_map) = storage
-            .via_wallet_dal()
-            .get_system_wallets_raw(last_processed_l1_block as i64)
-            .await?
-        else {
-            anyhow::bail!("System wallets not found")
-        };
-
-        let wallets = SystemWallets::try_from(wallets_map)?;
-        wallets.is_valid_verifier_address(self.config.wallet_address()?)
-    }
 }
 
 /// Approves one batch from its proof package, or returns a `NoVerdict` error.
@@ -369,8 +411,8 @@ async fn verify_batch_proof(
                 anyhow::anyhow!("no registered patch for protocol version {minor}"),
             ));
         }
-        // Proofs are stored per exact patch, and each minor has one verification key, hence all patches are tried, newest first.
-        // zkSync's eth sender also tries versions in turn, filtered by L1-authorized key. Wrong-key proof fails without record:
+        // Try each stored patch newest first because patches of one minor version share a verification key.
+        // ZKsync Era's sender likewise tries allowed versions until it finds a stored proof.
         // https://github.com/matter-labs/zksync-era/blob/ff5f519b11cff863edcfa0f75af10fea113806b0/core/node/eth_sender/src/aggregator.rs#L1030-L1050
         let found = match &mut prove_batch_data {
             ProveBatchData::V27(data) => find_wrapped_proof(blob_store, batch, allowed_versions)
@@ -496,9 +538,8 @@ async fn record_approval(
 }
 
 /// Returns the deposit statuses the batch settles, in priority order.
-/// A mismatch with the first unprocessed deposits may be this node's indexing, so it records nothing.
-/// Bitcoin Core treats missing inputs as block invalidity only after asserting its view is the verified parent state.
-/// This node's deposit index is not such a state:
+/// A missing or mismatched deposit can reflect an incomplete local index, so the verifier gives no verdict.
+/// Via lacks the parent-state guarantee Bitcoin Core checks before processing inputs.
 /// https://github.com/bitcoin/bitcoin/blob/e8e7e91a1144c378dff4da2e2a562eb0f3f2e1d6/src/validation.cpp#L2330-L2332
 async fn verify_op_priority_id(
     storage: &mut Connection<'_, Verifier>,
@@ -558,9 +599,8 @@ impl std::fmt::Display for NoVerdict {
     }
 }
 
-/// Writes nothing, so the next poll selects the same first unverified batch and progress stops there.
-/// Citrea separates its advancing scan cursor from pending proof processing.
-/// Via retries through the existing first-unverified selection without a separate queue:
+/// A missing verdict blocks later batches. The next poll retries it without a separate queue.
+/// Citrea retries proofs from an explicit list of pending proofs.
 /// https://github.com/chainwayxyz/citrea/blob/f11527f94344d5dc4576ccb9589d5713fb8f7238/crates/fullnode/src/da_block_handler.rs#L941-L1000
 fn no_verdict(reason: NoVerdictReason, l1_batch_number: i64, err: anyhow::Error) -> anyhow::Error {
     err.context(NoVerdict { reason, l1_batch_number })

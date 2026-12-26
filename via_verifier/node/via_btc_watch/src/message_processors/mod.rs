@@ -1,18 +1,14 @@
-pub(crate) use governance_upgrade::GovernanceUpgradesEventProcessor;
-pub(crate) use l1_to_l2::L1ToL2MessageProcessor;
-pub(crate) use system_wallet::SystemWalletProcessor;
-pub(crate) use verifier::VerifierMessageProcessor;
-use via_btc_client::{
-    indexer::BitcoinInscriptionIndexer,
-    types::{BitcoinTxid, FullInscriptionMessage, IndexerError},
-};
-use via_verifier_dal::{Connection, DalError, Verifier};
-pub(crate) use withdrawal::WithdrawalProcessor;
+use via_btc_client::types::IndexerError;
+use via_verifier_dal::DalError;
 use zksync_types::H256;
+
+pub(super) use governance_upgrade::process_upgrades;
+pub(super) use l1_to_l2::store_deposits;
+pub(super) use verifier::process_verifier_messages;
+pub(super) use withdrawal::observe_withdrawals;
 
 mod governance_upgrade;
 mod l1_to_l2;
-mod system_wallet;
 mod verifier;
 mod withdrawal;
 
@@ -34,8 +30,6 @@ pub(super) enum MessageProcessorError {
     ProofContinuityGap(Box<ProofContinuityGap>),
     #[error("internal processing error: {0:?}")]
     Internal(#[from] anyhow::Error),
-    #[error("database error: {0}")]
-    DatabaseError(String),
 }
 
 impl From<IndexerError> for MessageProcessorError {
@@ -46,20 +40,6 @@ impl From<IndexerError> for MessageProcessorError {
 
 impl From<DalError> for MessageProcessorError {
     fn from(err: DalError) -> Self {
-        MessageProcessorError::DatabaseError(err.to_string())
+        MessageProcessorError::Internal(err.generalize())
     }
-}
-
-#[async_trait::async_trait]
-pub(super) trait MessageProcessor: 'static + std::fmt::Debug + Send + Sync {
-    async fn process_messages(
-        &mut self, storage: &mut Connection<'_, Verifier>, msgs: Vec<FullInscriptionMessage>,
-        indexer: &mut BitcoinInscriptionIndexer,
-    ) -> Result<Option<u32>, MessageProcessorError>;
-}
-
-pub(crate) fn convert_txid_to_h256(txid: BitcoinTxid) -> H256 {
-    let mut tx_id_bytes = txid.as_raw_hash()[..].to_vec();
-    tx_id_bytes.reverse();
-    H256::from_slice(&tx_id_bytes)
 }

@@ -6,7 +6,7 @@ use backon::{ConstantBuilder, Retryable};
 use test_casing::test_casing;
 use tokio::{sync::watch, task::JoinHandle};
 use zksync_contracts::BaseSystemContractsHashes;
-use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
+use zksync_dal::{transactions_dal::TransactionSource, Connection, ConnectionPool, Core, CoreDal};
 use zksync_node_genesis::{insert_genesis_batch, GenesisParams};
 use zksync_node_test_utils::{
     create_l1_batch_metadata, create_l2_transaction, prepare_recovery_snapshot,
@@ -20,7 +20,9 @@ use zksync_state_keeper::{
 use zksync_types::{
     api,
     block::{L2BlockHasher, UnsealedL1BatchHeader},
+    btc_block::ScanCheckpoint,
     fee_model::{BatchFeeInput, PubdataIndependentBatchFeeModelInput},
+    l1::{via_l1::ViaL1Deposit, L1Tx},
     snapshots::SnapshotRecoveryStatus,
     Address, L1BatchNumber, L2BlockNumber, L2ChainId, ProtocolVersionId, Transaction, H256,
 };
@@ -103,6 +105,23 @@ impl StateKeeperHandles {
         actions: ActionQueue,
         tx_hashes: &[&[H256]],
     ) -> Self {
+        Self::with_source(
+            pool,
+            main_node_client,
+            actions,
+            tx_hashes,
+            TransactionSource::External,
+        )
+        .await
+    }
+
+    async fn with_source(
+        pool: ConnectionPool<Core>,
+        main_node_client: MockMainNodeClient,
+        actions: ActionQueue,
+        tx_hashes: &[&[H256]],
+        source: TransactionSource,
+    ) -> Self {
         assert!(!tx_hashes.is_empty());
         assert!(tx_hashes.iter().all(|tx_hashes| !tx_hashes.is_empty()));
 
@@ -112,9 +131,10 @@ impl StateKeeperHandles {
                 .await
                 .unwrap();
         let tree_writes_persistence = TreeWritesPersistence::new(pool.clone());
-        let output_handler = OutputHandler::new(Box::new(persistence.with_tx_insertion()))
-            .with_handler(Box::new(tree_writes_persistence))
-            .with_handler(Box::new(sync_state.clone()));
+        let output_handler =
+            OutputHandler::new(Box::new(persistence.with_transaction_source(source)))
+                .with_handler(Box::new(tree_writes_persistence))
+                .with_handler(Box::new(sync_state.clone()));
 
         tokio::spawn(l2_block_sealer.run());
         let io = ExternalIO::new(
@@ -186,6 +206,158 @@ fn extract_tx_hashes<'a>(actions: impl IntoIterator<Item = &'a SyncAction>) -> V
             }
         })
         .collect()
+}
+
+fn deposit(index: usize) -> L1Tx {
+    ViaL1Deposit {
+        l2_receiver_address: Address::repeat_byte(3),
+        amount: 65_000,
+        calldata: vec![],
+        l1_block_number: 4,
+        tx_index: index,
+        output_vout: 0,
+    }
+    .into()
+}
+
+async fn observe(store: &mut Connection<'_, Core>, tx: &L1Tx, id: u64) -> anyhow::Result<()> {
+    store
+        .via_transactions_dal()
+        .insert_transaction_l1(tx, tx.eth_block(), H256::from_low_u64_be(id))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn via_queue_waits_for_the_last_deposit_before_opening_a_batch() -> anyhow::Result<()> {
+    let pool = ConnectionPool::<Core>::constrained_test_pool(1).await;
+    let mut store = pool.connection().await?;
+    let checkpoint = ScanCheckpoint::at(4, "11".repeat(32).parse()?);
+    store
+        .via_indexer_dal()
+        .init_checkpoint("via_btc_watch", checkpoint)
+        .await?;
+    observe(&mut store, &deposit(1), 1).await?;
+    let (sender, mut queue) = ActionQueue::new();
+    let sender = sender.with_bitcoin_reader(pool.clone());
+    // A block without deposits needs no reader connection.
+    let payment = FetchedTransaction::new(create_l2_transaction(10, 100).into()).into();
+    let ordinary = vec![open_l1_batch(1, 1, 1), payment, SyncAction::SealL2Block];
+    tokio::time::timeout(TEST_TIMEOUT, sender.push_actions(ordinary)).await??;
+    for _ in 0..3 {
+        assert!(queue.pop_action().is_some());
+    }
+    let actions = vec![
+        open_l1_batch(1, 1, 1),
+        FetchedTransaction::new(deposit(1).into()).into(),
+        FetchedTransaction::new(deposit(2).into()).into(),
+        SyncAction::SealL2Block,
+    ];
+    let push = sender.push_actions(actions.clone());
+    tokio::pin!(push);
+    // Queue the admission read before taking the only connection back for the second observation.
+    assert!(futures::poll!(&mut push).is_pending());
+    drop(store);
+    let mut store = tokio::select! {
+        biased;
+        result = &mut push => panic!("released block before the second observation: {result:?}"),
+        store = pool.connection() => store?,
+    };
+    assert!(queue.peek_action().is_none());
+    observe(&mut store, &deposit(2), 2).await?;
+    drop(store);
+    tokio::time::timeout(TEST_TIMEOUT, &mut push).await??;
+    assert!(matches!(
+        queue.pop_action(),
+        Some(SyncAction::OpenBatch { .. })
+    ));
+    for hash in extract_tx_hashes(&actions) {
+        assert!(matches!(queue.pop_action(), Some(SyncAction::Tx(tx)) if tx.hash() == hash));
+    }
+    assert!(matches!(queue.pop_action(), Some(SyncAction::SealL2Block)));
+
+    let store = pool.connection().await?;
+    let pending = sender.push_actions(actions);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    drop(queue);
+    assert!(tokio::time::timeout(TEST_TIMEOUT, pending).await?.is_err());
+    drop(store);
+    Ok(())
+}
+
+#[tokio::test]
+async fn via_sync_only_reports_committed_deposits_after_recovery_and_restart() -> anyhow::Result<()>
+{
+    let pool = ConnectionPool::<Core>::test_pool().await;
+    let mut store = pool.connection().await?;
+    ensure_genesis(&mut store).await;
+    let checkpoint = ScanCheckpoint::at(4, "11".repeat(32).parse()?);
+    store
+        .via_indexer_dal()
+        .init_checkpoint("via_btc_watch", checkpoint)
+        .await?;
+    let mut tx = deposit(1);
+    observe(&mut store, &tx, 7).await?;
+    tx.common_data.eth_block = 0;
+    let actions = vec![
+        open_l1_batch(1, 1, 1),
+        FetchedTransaction::new(create_l2_transaction(10, 100).into()).into(),
+        FetchedTransaction::new(tx.into()).into(),
+        SyncAction::SealL2Block,
+    ];
+    let hashes = extract_tx_hashes(&actions);
+    for stop_after_queue in [true, false] {
+        let (sender, queue) = ActionQueue::new();
+        let sender = sender.with_bitcoin_reader(pool.clone());
+        sender.push_actions(actions.clone()).await?;
+        if stop_after_queue {
+            store.via_l1_block_dal().insert_reorg_metadata(5, 0).await?;
+        }
+        let keeper = StateKeeperHandles::with_source(
+            pool.clone(),
+            MockMainNodeClient::default(),
+            queue,
+            &[&hashes],
+            TransactionSource::ViaExternal,
+        )
+        .await;
+        if stop_after_queue {
+            let err = tokio::time::timeout(TEST_TIMEOUT, keeper.task)
+                .await??
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("Bitcoin reader"), "{err:#}");
+            assert_eq!(keeper.sync_state.get_local_block(), L2BlockNumber(0));
+        } else {
+            keeper.wait_for_local_block(L2BlockNumber(1)).await;
+        }
+        let sealed = u32::from(!stop_after_queue);
+        assert_eq!(
+            store.blocks_dal().get_sealed_l2_block_number().await?,
+            Some(L2BlockNumber(sealed))
+        );
+        let payment = store
+            .transactions_dal()
+            .get_storage_tx_by_hash(hashes[0])
+            .await?;
+        assert_eq!(payment.is_some(), !stop_after_queue);
+        let row = store
+            .transactions_dal()
+            .get_storage_tx_by_hash(hashes[1])
+            .await?
+            .unwrap();
+        assert_eq!(row.miniblock_number, (!stop_after_queue).then_some(1));
+        assert_eq!(row.l1_block_number, Some(4));
+        assert_eq!(
+            row.signature.as_deref(),
+            Some(H256::from_low_u64_be(7).as_bytes())
+        );
+        if stop_after_queue {
+            // Simulate recovery of headers above the watch, then reopen the unfinished batch.
+            store.via_l1_block_dal().delete_l1_reorg(4).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns a mock snapshot recovery status equivalent to "recovering" from the genesis block.
@@ -277,6 +449,8 @@ async fn external_io_basics(snapshot_recovery: bool) {
 #[test_casing(2, [false, true])]
 #[tokio::test]
 async fn external_io_works_without_local_protocol_version(snapshot_recovery: bool) {
+    // Both fixtures install the latest version, which can also be the next version.
+    let remote_version = ProtocolVersionId::Version27;
     let pool = ConnectionPool::<Core>::test_pool().await;
     let mut storage = pool.connection().await.unwrap();
     let snapshot = if snapshot_recovery {
@@ -292,7 +466,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
         snapshot.l2_block_number.0 + 1,
     );
     if let SyncAction::OpenBatch { params, .. } = &mut open_l1_batch {
-        params.protocol_version = ProtocolVersionId::next();
+        params.protocol_version = remote_version;
     } else {
         unreachable!();
     };
@@ -304,7 +478,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
     let (actions_sender, action_queue) = ActionQueue::new();
     let mut client = MockMainNodeClient::default();
     let next_protocol_version = api::ProtocolVersion {
-        minor_version: Some(ProtocolVersionId::next() as u16),
+        minor_version: Some(remote_version as u16),
         timestamp: snapshot.l2_block_timestamp + 1,
         bootloader_code_hash: Some(H256::repeat_byte(1)),
         default_account_code_hash: Some(H256::repeat_byte(1)),
@@ -329,7 +503,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
     // Check that the L2 block and the protocol version for it are persisted.
     let persisted_protocol_version = storage
         .protocol_versions_dal()
-        .get_protocol_version_with_latest_patch(ProtocolVersionId::next())
+        .get_protocol_version_with_latest_patch(remote_version)
         .await
         .unwrap()
         .expect("next protocol version not persisted");
@@ -364,7 +538,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
         .unwrap()
         .expect("New L2 block is not persisted");
     assert_eq!(l2_block.timestamp, snapshot.l2_block_timestamp + 1);
-    assert_eq!(l2_block.protocol_version, Some(ProtocolVersionId::next()));
+    assert_eq!(l2_block.protocol_version, Some(remote_version));
 }
 
 pub(super) async fn run_state_keeper_with_multiple_l2_blocks(
