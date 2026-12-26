@@ -74,7 +74,8 @@ impl ActiveCheckpoint {
                 break;
             }
             let height = u32::try_from(number)?;
-            let hash = self.branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
+            let hash =
+                self.branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
             BitcoinBlock { height, hash }.check_detector(Some(recorded))?;
         }
         Ok(())

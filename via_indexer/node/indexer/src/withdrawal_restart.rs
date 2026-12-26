@@ -277,10 +277,7 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     }
 
     // Restoring only the scan position cannot prove which branch supplied the ten outputs.
-    observer
-        .via_indexer_dal()
-        .advance_checkpoint(MODULE, start, &Default::default())
-        .await?;
+    observer.via_indexer_dal().advance_checkpoint(MODULE, start, &Default::default()).await?;
     restart(&pool, &genesis, &rpc.url("healthy")).await?;
     let stopped: bool = sqlx::query_scalar("SELECT stopped FROM indexer_metadata")
         .fetch_one(observer.conn())
