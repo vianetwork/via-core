@@ -1,4 +1,5 @@
 mod headers;
+mod sender;
 
 use std::{future::Future, time::Duration};
 
@@ -212,9 +213,11 @@ macro_rules! bitcoin_checkpoint_queries {
             wallets: &zksync_types::via_wallet::SystemWallets,
             watch_confirmations: u64,
             verified_tip: impl std::future::Future<Output = anyhow::Result<u64>>,
-        ) -> anyhow::Result<u64> {
+        ) -> anyhow::Result<($crate::connection::Connection<'_, $db>, i64)> {
             use zksync_types::btc_block::ReplacedBlock;
 
+            // Releasing a savepoint would let an outer rollback erase a published pair.
+            anyhow::ensure!(!self.storage.in_transaction(), "Sending requires the outermost transaction");
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
             let mut dal = tx.via_indexer_dal();
             let current = dal.ready_watch_checkpoint().await? == Some(saved)
@@ -222,19 +225,22 @@ macro_rules! bitcoin_checkpoint_queries {
             anyhow::ensure!(current, "Bitcoin recovery state, checkpoint or wallet changed before broadcast");
             // Poll only after acquiring reader ownership.
             // Bitcoin may change while waiting.
-            let result = verified_tip.await;
-            if let Some(ReplacedBlock(block)) = result.as_ref().err().and_then(|err| err.downcast_ref()) {
-                Self::commit_displacement(tx, *block).await?;
-                return result;
-            }
-            let tip = result?;
+            let tip = match verified_tip.await {
+                Ok(tip) => tip,
+                Err(error) => {
+                    if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
+                        Self::commit_displacement(tx, block).await?;
+                    }
+                    return Err(error);
+                }
+            };
             anyhow::ensure!(
                 saved.is_caught_up(tip, watch_confirmations),
                 "Bitcoin reader at {} is not caught up to tip {tip} with {watch_confirmations} confirmations",
                 saved.block.height
             );
-            tx.commit().await?;
-            Ok(tip)
+            // The caller records the exact signed pair under this lock before publication.
+            Ok((tx, i64::try_from(tip)?))
         }
 
         // A deeper fork can displace the checkpoint while a marker for unread headers is pending.

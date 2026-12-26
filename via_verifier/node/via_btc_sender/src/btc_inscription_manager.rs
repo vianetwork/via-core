@@ -1,18 +1,12 @@
 use anyhow::Context;
-use bincode::serialize;
 use tokio::sync::watch;
-use via_btc_client::inscriber::InscriberInfo;
+use via_btc_client::inscriber::SignedInscription;
 use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
-use zksync_types::via_btc_sender::ViaBtcInscriptionRequest;
+use zksync_types::via_btc_sender::{ViaBtcInscriptionRequest, ViaBtcInscriptionRequestHistory};
 
 use crate::metrics::{start_observer, METRICS};
 
-via_btc_client::inscription_manager!(
-    Verifier,
-    via_btc_sender_dal,
-    get_inflight_inscriptions,
-    is_valid_verifier_address
-);
+via_btc_client::inscription_manager!(Verifier, via_btc_sender_dal, is_valid_verifier_address);
 
 impl ViaBtcInscriptionManager {
     // jscpd:ignore-start Verifier shutdown must interrupt its own timer, independent of the sequencer.
@@ -42,76 +36,28 @@ impl ViaBtcInscriptionManager {
         Ok(())
     }
 
-    async fn update_inscription_status(
-        &mut self,
-        storage: &mut Connection<'_, Verifier>,
-    ) -> anyhow::Result<()> {
-        self.inscriber.sync_context_with_blockchain().await?;
-
-        let inflight_inscriptions = storage.via_btc_sender_dal().get_inflight_inscriptions().await?;
-
-        for inscription in inflight_inscriptions {
-            if let Some(last_inscription_history) =
-                storage.via_btc_sender_dal().get_last_inscription_request_history(inscription.id).await?
-            {
-                let is_confirmed = self
-                    .inscriber
-                    .get_client()
-                    .await
-                    .check_tx_confirmation(&last_inscription_history.reveal_tx_id, self.config.block_confirmations)
-                    .await?;
-
-                if is_confirmed {
-                    storage
-                        .via_btc_sender_dal()
-                        .confirm_inscription(inscription.id, last_inscription_history.id)
-                        .await?;
-                    tracing::info!(
-                        "Inscription confirmed {reveal_tx}",
-                        reveal_tx = last_inscription_history.reveal_tx_id,
-                    );
-
-                    METRICS.track_inscription_confirmation(last_inscription_history.created_at);
-                }
-            }
-        }
-
-        Ok(())
+    fn stored_id(id: &bitcoin::Txid) -> String {
+        id.to_string()
     }
 
-    async fn record_inscription(
+    async fn prepare(
+        &self,
         storage: &mut Connection<'_, Verifier>,
-        tx: &ViaBtcInscriptionRequest,
-        inscribe_info: InscriberInfo,
-        sent_at_block: i64,
+        request: &ViaBtcInscriptionRequest,
+    ) -> anyhow::Result<SignedInscription> {
+        let held = storage.via_btc_sender_dal().withheld_commits().await?;
+        self.inscriber.prepare_request(request, held).await
+    }
+
+    async fn confirm(
+        &self,
+        storage: &mut Connection<'_, Verifier>,
+        request: &ViaBtcInscriptionRequest,
+        pair: &ViaBtcInscriptionRequestHistory,
     ) -> anyhow::Result<()> {
-        let signed_commit_tx =
-            serialize(&inscribe_info.final_commit_tx.tx).with_context(|| "Error serializing the commit tx")?;
-
-        let signed_reveal_tx =
-            serialize(&inscribe_info.final_reveal_tx.tx).with_context(|| "Error serializing the reveal tx")?;
-
-        let actual_fees =
-            inscribe_info.reveal_tx_output_info._reveal_fee + inscribe_info.commit_tx_output_info.commit_tx_fee;
-
-        tracing::info!(
-            "New inscription created {commit_tx} {reveal_tx}",
-            commit_tx = inscribe_info.final_commit_tx.txid,
-            reveal_tx = inscribe_info.final_reveal_tx.txid,
-        );
-
-        storage
-            .via_btc_sender_dal()
-            .insert_inscription_request_history(
-                inscribe_info.final_commit_tx.txid.to_string(),
-                inscribe_info.final_reveal_tx.txid.to_string(),
-                tx.id,
-                signed_commit_tx,
-                signed_reveal_tx,
-                actual_fees.to_sat() as i64,
-                sent_at_block,
-            )
-            .await?;
+        if storage.via_btc_sender_dal().confirm_inscription(request.id, pair.id).await? {
+            METRICS.track_inscription_confirmation(pair.created_at);
+        }
         Ok(())
     }
 }

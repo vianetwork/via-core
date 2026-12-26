@@ -83,7 +83,7 @@ impl ViaBlocksDal<'_, '_> {
     zksync_db_connection::bitcoin_inscription_queries!(
         "v.l1_batch_number",
         "
-                LEFT JOIN via_l1_batch_vote_inscription_request vreq ON vreq.vote_l1_batch_inscription_id = r.id
-                LEFT JOIN via_votable_transactions v ON v.id = vreq.votable_transaction_id"
+                JOIN via_l1_batch_vote_inscription_request vreq ON vreq.vote_l1_batch_inscription_id = r.id
+                JOIN via_votable_transactions v ON v.id = vreq.votable_transaction_id"
     );
 }

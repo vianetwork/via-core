@@ -79,6 +79,18 @@ Check outstanding proof inscriptions before retiring a sequencer. A main sender 
 address stops updating confirmations, even for inscriptions it already sent. The reader can keep advancing past votes
 for those proofs.
 
+## An inscription is overdue
+
+The [batch and vote senders](../adr/0029-save-inscriptions-before-broadcast.md) save one signed commit and reveal before
+dispatch. Check both Bitcoin transaction IDs, the sender wallet, the reader position and any recovery marker. The saved
+height records admission. The node may have crashed before sending either transaction. If a pair cannot confirm, later
+work can wait indefinitely. Preserve the history even when neither transaction is visible to the local Bitcoin node. An
+earlier submission may still confirm.
+
+The verifier withholds a vote when its proof is replaced. Its signed bytes and funding inputs stay reserved. A new vote
+needs other funds. Before upgrading, reconcile any sends the previous version may have broadcast without recording, and
+investigate multiple attempts for a single unconfirmed request. Never delete an attempt to force a new signature.
+
 ## Read-only checks
 
 On each main, external or verifier database, inspect the scan position and any recovery marker. The reader records a

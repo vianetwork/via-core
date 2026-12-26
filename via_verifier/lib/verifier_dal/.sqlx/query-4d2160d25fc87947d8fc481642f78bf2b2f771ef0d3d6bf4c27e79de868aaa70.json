@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                WITH confirmed AS (\n                    UPDATE via_btc_inscriptions_request r\n                    SET updated_at = NOW(), confirmed_inscriptions_request_history_id = $2\n                    WHERE r.id = $1 AND r.confirmed_inscriptions_request_history_id IS NULL\n                      AND EXISTS (SELECT 1 FROM via_btc_inscriptions_request_history h\n                                  WHERE h.inscription_request_id = r.id AND h.id = $2)\n                    RETURNING r.id\n                )\n                UPDATE via_btc_inscriptions_request_history h\n                SET updated_at = NOW(), confirmed_at = NOW()\n                FROM confirmed WHERE h.id = $2 AND h.inscription_request_id = confirmed.id\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d2160d25fc87947d8fc481642f78bf2b2f771ef0d3d6bf4c27e79de868aaa70"
+}

@@ -201,10 +201,17 @@ and revalidates the scan position and wallets under the reader lock after prepar
 eligible block, `tip - block_confirmations`. A rotation can still be waiting for confirmations. A rotation or recovery
 marker cannot recall a message already handed to the network.
 
+When a proof is missing, the reader can still record payments and hold the funds. While the
+[temporary payment position](../docs/via_guides/reorg.md#verifier-progress-and-proof-gap-pause) exists, the verifier
+withholds votes, signatures, submissions and final payment decisions. Preserve both positions across restarts. A
+[saved vote](../docs/adr/0029-save-inscriptions-before-broadcast.md) can be retried only for a proof that still owns
+that vote. Its funding stays reserved if a replacement removes the link.
+
 The database binds one active withdrawal wallet and one chain, network and protocol. Before reconciling withdrawals, the
-reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch or a
-change of domain stops the entire scan group even with signing disabled. Preserve the binding records. A rotation
-requires separately reviewed reconciliation of old obligations and holds.
+reader checks the current bridge wallet against that binding and any configured fulfillment wallet. A mismatch stops
+payment scanning even with signing disabled. Proof replay can finish through the last observed payment block, but it
+cannot change the withdrawal binding. Preserve the binding records. A rotation requires separately reviewed
+reconciliation of old obligations and holds.
 
 #### Bitcoin evidence and fulfillment
 

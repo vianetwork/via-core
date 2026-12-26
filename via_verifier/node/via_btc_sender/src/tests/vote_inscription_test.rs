@@ -1,10 +1,16 @@
-use bitcoin::{hashes::Hash, BlockHash};
+use std::sync::Arc;
+
+use bitcoin::{hashes::Hash, Amount, BlockHash, OutPoint, TxOut, Txid};
 use via_btc_client::{
-    inscriber::test_utils::{get_mock_inscriber_and_conditions, MockBitcoinOpsConfig},
+    inscriber::test_utils::{
+        get_mock_inscriber_and_conditions, MockBitcoinOpsConfig, MockBroadcasts,
+    },
     traits::Serializable,
     types::InscriptionMessage,
 };
-use via_verifier_dal::{Connection, ConnectionPool, Verifier, VerifierDal};
+use via_verifier_dal::{
+    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
+};
 use zksync_config::ViaBtcSenderConfig;
 use zksync_types::{
     btc_block::ScanCheckpoint,
@@ -53,7 +59,7 @@ async fn only_a_verified_vote_is_queued() -> anyhow::Result<()> {
     assert_eq!(H256::from_slice(&reference), tx_id);
     let inscription = creator.construct_voting_inscription_message(vote, reference)?;
     creator.loop_iteration(&mut storage).await?;
-    let requests = storage.via_btc_sender_dal().list_new_inscription_request(10).await?;
+    let requests = storage.via_btc_sender_dal().pending_requests(10).await?;
     assert_eq!(requests.len(), 1);
     let bytes = requests[0].inscription_message.as_deref().unwrap();
     assert_eq!(InscriptionMessage::from_bytes(bytes), inscription);
@@ -75,6 +81,232 @@ async fn seed_reader(
     dal.init_checkpoint("via_btc_watch", saved).await?;
     dal.insert_wallets(&SystemWalletsDetails::try_from(wallets.clone())?, 1).await?;
     Ok((saved, wallets))
+}
+
+struct VoteWallet {
+    pool: ConnectionPool<Verifier>,
+    network: Arc<MockBroadcasts>,
+    source: MockBitcoinOpsConfig,
+}
+
+impl VoteWallet {
+    async fn new(
+        lost_replies: Vec<usize>,
+    ) -> anyhow::Result<(Self, Connection<'static, Verifier>, ViaVoteInscription)> {
+        let pool = ConnectionPool::<Verifier>::test_pool().await;
+        let mut db = pool.connection().await?;
+        let (creator, _, _) = verified_vote(&pool, &mut db).await?;
+        let network = Arc::new(MockBroadcasts { lost_replies, ..Default::default() });
+        let source = MockBitcoinOpsConfig {
+            block_height: 2,
+            broadcasts: Some(network.clone()),
+            reveal_missing: true,
+            ..Default::default()
+        };
+        seed_reader(&mut db, network.signer.address.clone()).await?;
+        Ok((Self { pool, network, source }, db, creator))
+    }
+
+    async fn with_sent_vote() -> anyhow::Result<(Self, Connection<'static, Verifier>)> {
+        let (wallet, mut db, mut creator) = Self::new(vec![]).await?;
+        creator.loop_iteration(&mut db).await?;
+        wallet.restart().loop_iteration(&mut db).await?;
+        Ok((wallet, db))
+    }
+
+    fn restart(&self) -> ViaBtcInscriptionManager {
+        ViaBtcInscriptionManager::new(
+            get_mock_inscriber_and_conditions(self.source.clone()),
+            self.pool.clone(),
+            ViaBtcSenderConfig::for_tests(),
+            1,
+            None,
+        )
+    }
+}
+
+#[tokio::test]
+async fn payment_progress_alone_blocks_new_and_saved_votes_even_if_the_tip_shrinks(
+) -> anyhow::Result<()> {
+    let (wallet, mut db, mut creator) = VoteWallet::new(vec![]).await?;
+    let proof = db.via_indexer_dal().watch_checkpoint().await?;
+    let payment = ScanCheckpoint::at(3, BlockHash::from_byte_array([3; 32]));
+    assert!(proof.is_caught_up(wallet.source.block_height, 1));
+    let mut split = BTC_WATCH_OWNER.begin(&mut db).await?;
+    split.via_indexer_dal().advance_payments(payment, &Default::default()).await?;
+    creator.loop_iteration(&mut split).await?;
+    assert!(split.via_btc_sender_dal().next_inscription().await?.is_none());
+    split.rollback().await?;
+
+    creator.loop_iteration(&mut db).await?;
+    let mut sender = wallet.restart();
+    sender.loop_iteration(&mut db).await?;
+    let pending = db.via_btc_sender_dal().next_inscription().await?.unwrap();
+    assert!(pending.1.is_some());
+    let mut split = BTC_WATCH_OWNER.begin(&mut db).await?;
+    split.via_indexer_dal().advance_payments(payment, &Default::default()).await?;
+    split.commit().await?;
+    let blocked = sender.loop_iteration(&mut db).await.unwrap_err();
+    assert!(blocked.to_string().contains("recovery"), "{blocked:#}");
+    assert!(db.via_btc_sender_dal().next_inscription().await? == Some(pending));
+    assert_eq!(wallet.network.sent.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vote_dispatch_follows_commit_and_retries_only_the_saved_bytes() -> anyhow::Result<()> {
+    let (mut wallet, mut db, mut creator) = VoteWallet::new(vec![2]).await?;
+    creator.loop_iteration(&mut db).await?;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE vote_attempts;
+         CREATE FUNCTION refuse_first_save() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('vote_attempts') = 1 THEN RAISE EXCEPTION 'save refused'; END IF;
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER refuse_first_save AFTER INSERT ON via_btc_inscriptions_request_history
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_first_save()",
+    )
+    .execute(db.conn())
+    .await?;
+    let error = wallet.restart().loop_iteration(&mut db).await.unwrap_err();
+    assert!(format!("{error:#}").contains("save refused"), "{error:#}");
+    assert!(wallet.network.sent.lock().unwrap().is_empty());
+    assert!(db.via_btc_sender_dal().next_inscription().await?.unwrap().1.is_none());
+
+    let lost = wallet.restart().loop_iteration(&mut db).await.unwrap_err();
+    assert!(format!("{lost:#}").contains("unacknowledged"), "{lost:#}");
+    let (request, history) = db.via_btc_sender_dal().next_inscription().await?.unwrap();
+    let saved = history.unwrap();
+    wallet.source.fee_rate = 73;
+    wallet.restart().loop_iteration(&mut db).await?;
+    let active = db.via_btc_sender_dal().next_inscription().await?;
+    assert!(active == Some((request, Some(saved))));
+    let sent = wallet.network.sent.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[..2], sent[2..]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn releasing_a_savepoint_cannot_authorize_publication() -> anyhow::Result<()> {
+    let (wallet, mut db, mut creator) = VoteWallet::new(vec![]).await?;
+    creator.loop_iteration(&mut db).await?;
+    let mut outer = db.start_transaction().await?;
+    let result = wallet.restart().loop_iteration(&mut outer).await;
+    outer.rollback().await?;
+    assert!(db.via_btc_sender_dal().next_inscription().await?.unwrap().1.is_none());
+    assert!(wallet.network.sent.lock().unwrap().is_empty());
+    assert!(result.unwrap_err().to_string().contains("outermost transaction"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unrelated_transaction_cannot_confirm_a_saved_vote() -> anyhow::Result<()> {
+    let (mut wallet, mut db) = VoteWallet::with_sent_vote().await?;
+    wallet.source.reveal_missing = false;
+    wallet.source.set_tx_confirmation(true);
+    sqlx::query("UPDATE via_btc_inscriptions_request_history SET reveal_tx_id = $1")
+        .bind("01".repeat(32))
+        .execute(db.conn())
+        .await?;
+    let result = wallet.restart().loop_iteration(&mut db).await;
+    assert!(db.via_btc_sender_dal().next_inscription().await?.is_some());
+    assert!(result.unwrap_err().to_string().contains("reveal ID differs"));
+    assert_eq!(wallet.network.sent.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vote_retry_rechecks_the_message_and_current_wallet() -> anyhow::Result<()> {
+    let (mut wallet, mut db) = VoteWallet::with_sent_vote().await?;
+    let (_, saved) = db.via_btc_sender_dal().next_inscription().await?.unwrap();
+    let saved = saved.unwrap();
+    let mut reveal: bitcoin::Transaction = bincode::deserialize(&saved.signed_reveal_tx)?;
+    reveal.input[1].witness.clear();
+    assert_eq!(reveal.compute_txid(), saved.reveal_tx_id);
+    let mut altered = db.start_transaction().await?;
+    sqlx::query(
+        "UPDATE via_btc_inscriptions_request_history SET signed_reveal_tx = $1 WHERE id = $2",
+    )
+    .bind(bincode::serialize(&reveal)?)
+    .bind(saved.id)
+    .execute(altered.conn())
+    .await?;
+    let error = wallet.restart().loop_iteration(&mut altered).await.unwrap_err();
+    assert!(error.to_string().contains("Saved inscription differs"), "{error:#}");
+    altered.rollback().await?;
+
+    let mut rotated = db.via_indexer_dal().watch_wallets().await?;
+    rotated.verifiers = vec![MockBroadcasts::default().signer.address];
+    let next = ScanCheckpoint::at(2, BlockHash::from_byte_array([2; 32]));
+    let mut tx = BTC_WATCH_OWNER.begin(&mut db).await?;
+    tx.via_indexer_dal().advance_checkpoint("via_btc_watch", next, &rotated.try_into()?).await?;
+    tx.commit().await?;
+    wallet.source.set_block_height(3);
+    let retired = wallet.restart().loop_iteration(&mut db).await.unwrap_err();
+    assert!(retired.to_string().contains("Verifier address not found"), "{retired:#}");
+    assert!(
+        db.via_btc_sender_dal().saved_inscription(saved.inscription_request_id).await?
+            == Some(saved)
+    );
+    assert_eq!(wallet.network.sent.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_vote_keeps_its_inputs_but_allows_a_new_vote_with_free_funds(
+) -> anyhow::Result<()> {
+    let (mut wallet, mut db) = VoteWallet::with_sent_vote().await?;
+    let (request, saved) = db.via_btc_sender_dal().next_inscription().await?.unwrap();
+    let saved = saved.unwrap();
+    let mut tx = BTC_WATCH_OWNER.begin(&mut db).await?;
+    tx.via_indexer_dal().lock_withdrawal_invalidation().await?;
+    tx.via_votes_dal().delete_votable_transactions(0).await?;
+    tx.commit().await?;
+    assert!(db.via_btc_sender_dal().next_inscription().await?.is_none());
+    assert_eq!(db.via_block_dal().pending_inscriptions(3).await?, (0, Some(0), 0));
+    let obsolete =
+        wallet.restart().send_inscription_tx(&mut db, &request, Some(&saved)).await.unwrap_err();
+    assert!(format!("{obsolete:#}").contains("changed before broadcast"), "{obsolete:#}");
+
+    let (mut next, _, _) = verified_vote(&wallet.pool, &mut db).await?;
+    next.loop_iteration(&mut db).await?;
+    let output = TxOut {
+        value: Amount::ONE_BTC,
+        script_pubkey: wallet.network.signer.address.script_pubkey(),
+    };
+    let funding = wallet.network.sent.lock().unwrap()[0].input[0].previous_output;
+    let change = OutPoint::new(saved.commit_tx_id, 0);
+    wallet.source.set_utxos(vec![(funding, output.clone()), (change, output.clone())]);
+    // Unrelated bytes would appear to release both the funding and the change.
+    let mut other = wallet.network.sent.lock().unwrap()[0].clone();
+    other.input[0].previous_output.vout += 1;
+    let mut damaged = db.start_transaction().await?;
+    sqlx::query(
+        "UPDATE via_btc_inscriptions_request_history SET signed_commit_tx = $1 WHERE id = $2",
+    )
+    .bind(bincode::serialize(&other)?)
+    .bind(saved.id)
+    .execute(damaged.conn())
+    .await?;
+    let result = wallet.restart().loop_iteration(&mut damaged).await;
+    damaged.rollback().await?;
+    assert_eq!(wallet.network.sent.lock().unwrap().len(), 2);
+    assert!(result.unwrap_err().to_string().contains("commit ID differs"));
+
+    assert!(wallet.restart().loop_iteration(&mut db).await.is_err());
+    assert_eq!(wallet.network.sent.lock().unwrap().len(), 2);
+    let free = OutPoint::new(Txid::from_byte_array([3; 32]), 1);
+    wallet.source.utxos.push((free, output));
+    wallet.restart().loop_iteration(&mut db).await?;
+    assert!(db.via_btc_sender_dal().saved_inscription(request.id).await? == Some(saved));
+    let sent = wallet.network.sent.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    assert_ne!(sent[0].compute_txid(), sent[2].compute_txid());
+    assert_eq!(sent[2].input.len(), 1);
+    assert_eq!(sent[2].input[0].previous_output, free);
+    Ok(())
 }
 
 #[tokio::test]
@@ -133,16 +365,20 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     let mut storage = pool.connection().await?;
     let (mut creator, _, _) = verified_vote(&pool, &mut storage).await?;
     creator.loop_iteration(&mut storage).await?;
-    let requests = storage.via_btc_sender_dal().list_new_inscription_request(1).await?;
+    let requests = storage.via_btc_sender_dal().pending_requests(1).await?;
     let pending = &requests[0];
     let config = ViaBtcSenderConfig::for_tests();
-    let mut source = MockBitcoinOpsConfig { block_height: 3, ..Default::default() };
+    let network = Arc::new(MockBroadcasts::default());
+    let mut source = MockBitcoinOpsConfig {
+        block_height: 3,
+        broadcasts: Some(network.clone()),
+        ..Default::default()
+    };
     let inscriber = get_mock_inscriber_and_conditions(source.clone());
     let address = inscriber.inscriber_address()?;
     let mut manager =
         ViaBtcInscriptionManager::new(inscriber, pool.clone(), config.clone(), 1, None);
-    let broadcasts = crate::metrics::METRICS.l1_transient_errors.get();
-    let missing = manager.send_inscription_tx(&mut storage, pending).await.unwrap_err();
+    let missing = manager.send_inscription_tx(&mut storage, pending, None).await.unwrap_err();
     assert!(format!("{missing:#}").contains("no checkpoint"), "{missing:#}");
 
     seed_reader(&mut storage, address).await?;
@@ -152,7 +388,7 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     owner.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(storage.conn()).await?;
     let (sent, committed) =
-        tokio::join!(manager.send_inscription_tx(&mut storage, pending), async {
+        tokio::join!(manager.send_inscription_tx(&mut storage, pending, None), async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !sqlx::query_scalar::<_, bool>(
                     "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
@@ -172,23 +408,15 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     committed?;
     let stale = sent.unwrap_err();
     assert!(stale.to_string().contains("changed before broadcast"), "{stale:#}");
-    let blocked = manager.send_inscription_tx(&mut storage, pending).await.unwrap_err();
+    let blocked = manager.send_inscription_tx(&mut storage, pending, None).await.unwrap_err();
     assert!(blocked.to_string().contains("recovery"), "{blocked:#}");
-    assert!(storage
-        .via_btc_sender_dal()
-        .get_last_inscription_request_history(pending.id)
-        .await?
-        .is_none());
+    assert!(storage.via_btc_sender_dal().saved_inscription(pending.id).await?.is_none());
 
     storage.via_l1_block_dal().delete_l1_reorg(1).await?;
-    let stale = manager.send_inscription_tx(&mut storage, pending).await.unwrap_err();
+    let stale = manager.send_inscription_tx(&mut storage, pending, None).await.unwrap_err();
     assert!(format!("{stale:#}").contains("not caught up"), "{stale:#}");
-    assert_eq!(crate::metrics::METRICS.l1_transient_errors.get(), broadcasts);
-    assert!(storage
-        .via_btc_sender_dal()
-        .get_last_inscription_request_history(pending.id)
-        .await?
-        .is_none());
+    assert!(network.sent.lock().unwrap().is_empty());
+    assert!(storage.via_btc_sender_dal().saved_inscription(pending.id).await?.is_none());
     let checkpoint = ScanCheckpoint::at(2, BlockHash::from_byte_array([2; 32]));
     storage
         .via_indexer_dal()
@@ -197,9 +425,9 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     manager.loop_iteration(&mut storage).await?;
     manager.loop_iteration(&mut storage).await?;
     let mut sender = storage.via_btc_sender_dal();
-    let waiting = sender.get_last_inscription_request_history(pending.id).await?.unwrap();
+    let waiting = sender.saved_inscription(pending.id).await?.unwrap();
     assert!(waiting.confirmed_at.is_none());
-    assert_eq!(sender.get_inflight_inscriptions().await?.len(), 1);
+    assert_eq!(sender.next_inscription().await?.unwrap().0.id, pending.id);
     let height = waiting.sent_at_block;
     assert_eq!(storage.via_block_dal().pending_inscriptions(height - 1).await?, (1, Some(0), 0));
     assert_eq!(storage.via_block_dal().pending_inscriptions(height).await?, (1, Some(1), 0));
@@ -210,8 +438,8 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
             "05".repeat(32),
             "06".repeat(32),
             pending.id,
-            vec![],
-            vec![],
+            &[],
+            &[],
             1,
             height + 1,
         )
@@ -226,8 +454,8 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     manager.loop_iteration(&mut storage).await?;
     manager.loop_iteration(&mut storage).await?;
     let mut sender = storage.via_btc_sender_dal();
-    assert!(sender.get_inflight_inscriptions().await?.is_empty());
-    let confirmed = sender.get_last_inscription_request_history(pending.id).await?.unwrap();
+    assert!(sender.next_inscription().await?.is_none());
+    let confirmed = sender.saved_inscription(pending.id).await?.unwrap();
     assert_eq!(confirmed.id, waiting.id);
     assert!(confirmed.confirmed_at.is_some());
     assert_eq!(storage.via_block_dal().pending_inscriptions(11).await?, (0, Some(0), 0));

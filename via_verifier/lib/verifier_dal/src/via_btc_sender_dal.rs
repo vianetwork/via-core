@@ -1,13 +1,10 @@
-use anyhow::Context;
-use zksync_db_connection::connection::Connection;
+use std::str::FromStr;
+
+use bitcoin::Txid;
+use zksync_db_connection::{connection::Connection, instrument::InstrumentExt};
 use zksync_types::via_btc_sender::{ViaBtcInscriptionRequest, ViaBtcInscriptionRequestHistory};
 
-use crate::{
-    models::storage_btc_inscription_request::{
-        ViaStorageBtcInscriptionRequest, ViaStorageBtcInscriptionRequestHistory,
-    },
-    Verifier,
-};
+use crate::Verifier;
 
 #[derive(Debug)]
 pub struct ViaBtcSenderDal<'a, 'c> {
@@ -42,186 +39,29 @@ impl ViaBtcSenderDal<'_, '_> {
         Ok(inscription_request)
     }
 
-    pub async fn get_inflight_inscriptions(
-        &mut self,
-    ) -> sqlx::Result<Vec<ViaBtcInscriptionRequest>> {
-        let txs = sqlx::query_as!(
-            ViaStorageBtcInscriptionRequest,
+    // A replacement removes the vote link but cannot revoke a signed transaction.
+    zksync_db_connection::bitcoin_sender_queries!(
+        "JOIN via_l1_batch_vote_inscription_request v ON v.vote_l1_batch_inscription_id = r.id",
+        String,
+        Txid::from_str
+    );
+
+    pub async fn withheld_commits(&mut self) -> anyhow::Result<Vec<(Txid, Vec<u8>)>> {
+        let commits = sqlx::query!(
             r#"
-            SELECT
-                via_btc_inscriptions_request.*
-            FROM
-                via_btc_inscriptions_request
-            JOIN via_btc_inscriptions_request_history
-                ON
-                    via_btc_inscriptions_request.id
-                    = via_btc_inscriptions_request_history.inscription_request_id
-                    AND via_btc_inscriptions_request_history.sent_at_block IS NOT NULL
-                    AND via_btc_inscriptions_request.confirmed_inscriptions_request_history_id IS NULL
-                    AND via_btc_inscriptions_request_history.id = (
-                        SELECT
-                            id
-                        FROM
-                            via_btc_inscriptions_request_history
-                        WHERE
-                            inscription_request_id = via_btc_inscriptions_request.id
-                            AND via_btc_inscriptions_request_history.sent_at_block IS NOT NULL
-                        ORDER BY
-                            created_at DESC
-                        LIMIT
-                            1
-                    )
-            ORDER BY
-                id
+            SELECT h.commit_tx_id, h.signed_commit_tx
+            FROM via_btc_inscriptions_request r
+            JOIN via_btc_inscriptions_request_history h ON h.inscription_request_id = r.id
+            LEFT JOIN via_l1_batch_vote_inscription_request v ON v.vote_l1_batch_inscription_id = r.id
+            WHERE v.votable_transaction_id IS NULL AND r.confirmed_inscriptions_request_history_id IS NULL
             "#
         )
-        .fetch_all(self.storage.conn())
+        .instrument("withheld_commits")
+        .fetch_all(self.storage)
         .await?;
-        Ok(txs.into_iter().map(|tx| tx.into()).collect())
-    }
-
-    pub async fn list_new_inscription_request(
-        &mut self,
-        limit: i64,
-    ) -> sqlx::Result<Vec<ViaBtcInscriptionRequest>> {
-        let txs = sqlx::query_as!(
-            ViaStorageBtcInscriptionRequest,
-            r#"
-            SELECT
-                via_btc_inscriptions_request.*
-            FROM
-                via_btc_inscriptions_request
-            LEFT JOIN
-                via_btc_inscriptions_request_history
-                ON
-                    via_btc_inscriptions_request.id
-                    = via_btc_inscriptions_request_history.inscription_request_id
-            WHERE
-                via_btc_inscriptions_request_history.inscription_request_id IS NULL
-            ORDER BY
-                via_btc_inscriptions_request.id
-            LIMIT
-                $1
-            "#,
-            limit,
-        )
-        .fetch_all(self.storage.conn())
-        .await?;
-        Ok(txs.into_iter().map(|tx| tx.into()).collect())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_inscription_request_history(
-        &mut self,
-        commit_tx_id: String,
-        reveal_tx_id: String,
-        inscription_request_id: i64,
-        signed_commit_tx: Vec<u8>,
-        signed_reveal_tx: Vec<u8>,
-        actual_fees: i64,
-        sent_at_block: i64,
-    ) -> sqlx::Result<Option<u32>> {
-        Ok(sqlx::query!(
-            r#"
-            INSERT INTO
-            via_btc_inscriptions_request_history (
-                commit_tx_id,
-                reveal_tx_id,
-                inscription_request_id,
-                signed_commit_tx,
-                signed_reveal_tx,
-                actual_fees,
-                sent_at_block,
-                created_at,
-                updated_at
-            )
-            VALUES
-            ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
-            RETURNING
-            id
-            "#,
-            commit_tx_id,
-            reveal_tx_id,
-            inscription_request_id,
-            signed_commit_tx,
-            signed_reveal_tx,
-            actual_fees,
-            sent_at_block as i32
-        )
-        .fetch_optional(self.storage.conn())
-        .await?
-        .map(|row| row.id as u32))
-    }
-
-    pub async fn get_last_inscription_request_history(
-        &mut self,
-        inscription_request_id: i64,
-    ) -> sqlx::Result<Option<ViaBtcInscriptionRequestHistory>> {
-        let inscription_request_history = sqlx::query_as!(
-            ViaStorageBtcInscriptionRequestHistory,
-            r#"
-            SELECT
-                *
-            FROM
-                via_btc_inscriptions_request_history
-            WHERE
-                inscription_request_id = $1
-            ORDER BY
-                id DESC
-            LIMIT
-                1
-            "#,
-            inscription_request_id
-        )
-        .fetch_optional(self.storage.conn())
-        .await?;
-
-        Ok(inscription_request_history.map(ViaBtcInscriptionRequestHistory::from))
-    }
-
-    pub async fn confirm_inscription(
-        &mut self,
-        inscriptions_request_id: i64,
-        inscriptions_request_history_id: i64,
-    ) -> anyhow::Result<()> {
-        let mut transaction = self
-            .storage
-            .start_transaction()
-            .await
-            .with_context(|| "start_transaction")?;
-
-        sqlx::query!(
-            r#"
-            UPDATE via_btc_inscriptions_request_history
-            SET
-                updated_at = NOW(),
-                confirmed_at = NOW()
-            WHERE
-                id = $1
-            "#,
-            inscriptions_request_history_id
-        )
-        .execute(transaction.conn())
-        .await?;
-
-        sqlx::query!(
-            r#"
-            UPDATE via_btc_inscriptions_request
-            SET
-                updated_at = NOW(),
-                confirmed_inscriptions_request_history_id = $2
-            WHERE
-                id = $1
-            "#,
-            inscriptions_request_id,
-            inscriptions_request_history_id
-        )
-        .execute(transaction.conn())
-        .await?;
-
-        transaction
-            .commit()
-            .await
-            .with_context(|| "Error commit and confirm transaction")
+        commits
+            .into_iter()
+            .map(|row| Ok((row.commit_tx_id.parse()?, row.signed_commit_tx)))
+            .collect()
     }
 }

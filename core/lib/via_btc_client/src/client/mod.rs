@@ -143,9 +143,18 @@ impl BitcoinOps for BitcoinClient {
         debug!("Checking transaction confirmation");
         let tx_info = self.rpc.get_raw_transaction_info(txid).await?;
 
-        match tx_info.confirmations {
-            Some(confirmations) => Ok(confirmations >= conf_num),
-            None => Ok(false),
+        if tx_info.txid != *txid || tx_info.in_active_chain == Some(false) {
+            return Err(BitcoinError::InvalidTransaction(format!(
+                "No active Bitcoin transaction for {txid}"
+            )));
+        }
+        match (tx_info.blockhash, tx_info.confirmations) {
+            (None, None) => Ok(false),
+            (Some(_), Some(depth)) if depth > 0 => Ok(depth >= conf_num),
+            // A transaction in an inactive block can have zero confirmations.
+            _ => Err(BitcoinError::InvalidTransaction(format!(
+                "Unconfirmed Bitcoin block for {txid}"
+            ))),
         }
     }
 
@@ -562,33 +571,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_tx_confirmation() {
-        let mut mock_rpc = MockBitcoinRpc::new();
-        mock_rpc.expect_get_raw_transaction_info().return_once(|_| {
-            Ok(GetRawTransactionResult {
-                in_active_chain: None,
-                hex: vec![],
-                txid: Txid::all_zeros(),
-                hash: Wtxid::all_zeros(),
-                size: 0,
-                vsize: 0,
-                version: 0,
-                locktime: 0,
-                vin: vec![],
-                vout: vec![],
-                blockhash: None,
-                confirmations: Some(3),
-
-                time: None,
-                blocktime: None,
-            })
-        });
-
-        let client = get_client_with_mock(mock_rpc);
-
+    async fn only_an_active_inclusion_can_confirm_even_at_zero_configured_depth() {
         let txid = Txid::all_zeros();
-        let confirmed = client.check_tx_confirmation(&txid, 2).await.unwrap();
-        assert!(confirmed);
+        let block = Some(BlockHash::all_zeros());
+        for (hash, confirmations, active, required, expected) in [
+            (None, None, None, 0, Some(false)),
+            (block, Some(0), None, 0, None),
+            (block, Some(1), Some(false), 0, None),
+            (None, Some(3), None, 0, None),
+            (block, Some(1), None, 0, Some(true)),
+            (block, Some(1), None, 2, Some(false)),
+            (block, Some(2), Some(true), 2, Some(true)),
+        ] {
+            let mut rpc = MockBitcoinRpc::new();
+            rpc.expect_get_raw_transaction_info().return_once(move |_| {
+                Ok(GetRawTransactionResult {
+                    in_active_chain: active,
+                    hex: vec![],
+                    txid,
+                    hash: Wtxid::all_zeros(),
+                    size: 0,
+                    vsize: 0,
+                    version: 0,
+                    locktime: 0,
+                    vin: vec![],
+                    vout: vec![],
+                    blockhash: hash,
+                    confirmations,
+                    time: None,
+                    blocktime: None,
+                })
+            });
+            let client = get_client_with_mock(rpc);
+            assert_eq!(client.check_tx_confirmation(&txid, required).await.ok(), expected);
+        }
     }
 
     #[tokio::test]

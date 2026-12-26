@@ -1,7 +1,7 @@
 use bitcoin::Txid;
 use chrono::NaiveDateTime;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ViaBtcInscriptionRequest {
     pub id: i64,
     pub request_type: String,
@@ -27,14 +27,14 @@ impl std::fmt::Debug for ViaBtcInscriptionRequest {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ViaBtcInscriptionRequestHistory {
     pub id: i64,
     pub commit_tx_id: Txid,
     pub reveal_tx_id: Txid,
     pub inscription_request_id: i64,
-    pub signed_commit_tx: Option<Vec<u8>>,
-    pub signed_reveal_tx: Option<Vec<u8>>,
+    pub signed_commit_tx: Vec<u8>,
+    pub signed_reveal_tx: Vec<u8>,
     pub actual_fees: i64,
     pub sent_at_block: i64,
     pub confirmed_at: Option<NaiveDateTime>,

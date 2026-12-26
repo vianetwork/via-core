@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bitcoin::{
@@ -29,6 +29,16 @@ pub struct MockBitcoinOpsConfig {
     pub tx_confirmation: bool,
     pub transaction: Option<Transaction>,
     pub fee_history: Vec<u64>,
+    pub broadcasts: Option<Arc<MockBroadcasts>>,
+    pub reveal_missing: bool,
+}
+
+/// Keep the mock wallet and Bitcoin's receipts across sender restarts.
+#[derive(Debug, Default)]
+pub struct MockBroadcasts {
+    pub signer: MockBitcoinSigner,
+    pub sent: Mutex<Vec<Transaction>>,
+    pub lost_replies: Vec<usize>,
 }
 
 impl MockBitcoinOpsConfig {
@@ -68,9 +78,19 @@ impl BitcoinOps for MockBitcoinOps {
 
     async fn broadcast_signed_transaction(
         &self,
-        _signed_transaction: &str,
+        signed_transaction: &str,
     ) -> BitcoinClientResult<Txid> {
-        BitcoinClientResult::Ok(Txid::from_slice(&[0u8; 32]).unwrap())
+        let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(signed_transaction)
+            .map_err(|e| types::BitcoinError::InvalidTransaction(e.to_string()))?;
+        let txid = tx.compute_txid();
+        if let Some(broadcasts) = &self.config.broadcasts {
+            let mut sent = broadcasts.sent.lock().unwrap();
+            sent.push(tx);
+            if broadcasts.lost_replies.contains(&sent.len()) {
+                return Err(types::BitcoinError::Rpc("Bitcoin reply lost".into()));
+            }
+        }
+        Ok(txid)
     }
 
     async fn fetch_utxos(&self, _address: &Address) -> BitcoinClientResult<Vec<(OutPoint, TxOut)>> {
@@ -95,7 +115,10 @@ impl BitcoinOps for MockBitcoinOps {
         _txid: &Txid,
         _conf_num: u32,
     ) -> BitcoinClientResult<bool> {
-        BitcoinClientResult::Ok(self.config.tx_confirmation)
+        if self.config.reveal_missing {
+            return Err(types::BitcoinError::Rpc("Unknown transaction".into()));
+        }
+        Ok(self.config.tx_confirmation)
     }
 
     async fn verified_tip(
@@ -259,8 +282,8 @@ impl BitcoinSigner for MockBitcoinSigner {
 }
 
 pub fn get_mock_inscriber_and_conditions(config: MockBitcoinOpsConfig) -> Inscriber {
+    let signer = config.broadcasts.as_ref().map(|state| state.signer.clone()).unwrap_or_default();
     let client = MockBitcoinOps::new(config);
-    let signer = MockBitcoinSigner::new();
     let context = InscriberContext::default();
 
     Inscriber {

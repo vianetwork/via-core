@@ -11,14 +11,31 @@ use std::{
 use bitcoin::Address;
 use vise::{Collector, Metrics};
 
-use super::Inscriber;
 use crate::traits::BitcoinOps;
 
 #[derive(Debug)]
 struct Request {
     iteration: u64,
     expires: Instant,
-    change: u128,
+    change: Option<(bitcoin::Txid, bitcoin::TxOut)>,
+}
+
+impl Request {
+    async fn balance(&self, client: &dyn BitcoinOps, address: &Address) -> anyhow::Result<u128> {
+        let balance = client.get_balance(address).await?;
+        if let Some((id, output)) = &self.change {
+            // A saved reveal may never have reached Bitcoin.
+            // Once it is mined, its output is already included in the wallet balance.
+            if output.script_pubkey == address.script_pubkey()
+                && matches!(client.check_tx_confirmation(id, 1).await, Ok(false))
+            {
+                return balance
+                    .checked_add(u128::from(output.value.to_sat()))
+                    .ok_or_else(|| anyhow::anyhow!("Inscription balance overflow"));
+            }
+        }
+        Ok(balance)
+    }
 }
 
 /// One private worker owns the observation clients. A blocked read can outlive
@@ -69,13 +86,10 @@ impl SenderObserver {
             let pool = tokio::sync::OnceCell::new();
             for request in receiver {
                 let result = runtime.block_on(async {
-                    let balance = client.get_balance(&address).await?;
+                    let balance = request.balance(client.as_ref(), &address).await?;
                     let cutoff =
                         i64::try_from(client.fetch_block_height().await?)? - i64::from(delay);
                     let pool = pool.get_or_try_init(&connect).await?;
-                    let balance = balance
-                        .checked_add(request.change)
-                        .ok_or_else(|| anyhow::anyhow!("Invalid observed balance"))?;
                     measure(pool.clone(), usize::try_from(balance)?, cutoff).await
                 });
                 match result {
@@ -91,18 +105,14 @@ impl SenderObserver {
         self.iteration.fetch_add(1, Ordering::Release);
     }
 
-    pub fn refresh(&self, inscriber: &Inscriber, budget: Duration) {
-        // Sender reveals have no recipient. Their fee-payer output is the only change.
-        let change = inscriber
-            .context
-            .fifo_queue
-            .iter()
-            .map(|req| u128::from(req.fee_payer_ctx.fee_payer_utxo_value.to_sat()))
-            .sum();
+    pub fn refresh(&self, reveal: Option<&bitcoin::Transaction>, budget: Duration) {
         let request = Request {
             iteration: self.iteration.load(Ordering::Acquire),
             expires: Instant::now() + budget,
-            change,
+            change: reveal.and_then(|tx| {
+                let [output] = tx.output.as_slice() else { return None };
+                Some((tx.compute_txid(), output.clone()))
+            }),
         };
         // The rendezvous channel has no backlog, even when the previous call never returns.
         let _ = self.requests.try_send(request);
@@ -118,10 +128,10 @@ macro_rules! inscription_gauges {
         #[metrics(prefix = $prefix)]
         struct SenderGauges {
             $(
-                /// Requests awaiting their first submission, including work saved before a restart.
+                /// Requests awaiting a signed Bitcoin pair.
                 $pending: vise::Gauge<usize>,
             )?
-            /// Submitted requests awaiting confirmation.
+            /// Saved signed pairs awaiting confirmation, including unacknowledged sends.
             inflight_inscriptions: vise::Gauge<usize>,
             /// Earliest batch still overdue, or zero when none is overdue.
             report_blocked_l1_batch_inscription: vise::Gauge<usize>,
@@ -178,6 +188,7 @@ macro_rules! inscription_gauges {
                 let latency = METRICS.metrics_latency.start();
                 let mut connection = pool.connection_tagged("via_inscription_observer").await?;
                 let mut tx = connection.transaction_builder()?.set_readonly().build().await?;
+                anyhow::ensure!(tx.via_l1_block_dal().has_reorg_in_progress().await?.is_none(), "Bitcoin recovery in progress");
                 let (count, first, _queued) = tx.$blocks().pending_inscriptions(cutoff).await?;
                 let values = Self::default();
                 $(values.$pending.set(usize::try_from(_queued)?);)?
@@ -210,6 +221,38 @@ mod tests {
     #[derive(Debug, Clone, Metrics)]
     struct Sample {
         observed: Gauge<usize>,
+    }
+
+    #[tokio::test]
+    async fn only_visible_unmined_change_adds_to_the_wallet_balance() {
+        use bitcoin::{hashes::Hash, Amount, TxOut, Txid};
+
+        use crate::inscriber::test_utils::{MockBitcoinOps as Client, MockBitcoinOpsConfig};
+
+        let address =
+            get_mock_inscriber_and_conditions(Default::default()).inscriber_address().unwrap();
+        let mut request = Request {
+            iteration: 0,
+            expires: Instant::now(),
+            change: Some((
+                Txid::all_zeros(),
+                TxOut { value: Amount::from_sat(8), script_pubkey: address.script_pubkey() },
+            )),
+        };
+        for (tx_confirmation, reveal_missing, expected) in
+            [(false, false, 13), (true, false, 5), (false, true, 5)]
+        {
+            let client = Client::new(MockBitcoinOpsConfig {
+                balance: 5,
+                tx_confirmation,
+                reveal_missing,
+                ..Default::default()
+            });
+            assert_eq!(request.balance(&client, &address).await.unwrap(), expected);
+        }
+        request.change.as_mut().unwrap().1.script_pubkey = Default::default();
+        let client = Client::new(MockBitcoinOpsConfig { balance: 5, ..Default::default() });
+        assert_eq!(request.balance(&client, &address).await.unwrap(), 5);
     }
 
     #[test]
@@ -263,7 +306,7 @@ mod tests {
                 .try_send(Request {
                     iteration: observer.iteration.load(Ordering::Acquire),
                     expires: Instant::now() + budget,
-                    change: 0,
+                    change: None,
                 })
                 .is_err()
             {
@@ -278,7 +321,7 @@ mod tests {
             observer.invalidate();
             assert!(observer
                 .requests
-                .try_send(Request { iteration: 0, expires: Instant::now() + LIMIT, change: 1 })
+                .try_send(Request { iteration: 0, expires: Instant::now() + LIMIT, change: None })
                 .is_err());
         }
         assert_eq!(observed(), None);
