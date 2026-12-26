@@ -241,6 +241,73 @@ async fn a_displaced_bootstrap_dependency_has_no_earlier_wallets_to_replay_from(
 }
 
 #[tokio::test]
+async fn a_bootstrap_replacement_during_restart_survives_a_switch_back() -> anyhow::Result<()> {
+    let (mut fixture, source, _) = Fixture::two_deposits().await?;
+    let original = fixture.deposits().await?;
+    let mut branch = Chain::default();
+    let genesis = branch.bootstrap(&fixture_wallets());
+    let bootstrap = branch.transactions[&genesis.bootstrap_txids[0]].clone();
+    branch.block(1, 1, vec![bootstrap]);
+    branch.block(2, 1, vec![]);
+    branch.block(3, 1, vec![]);
+    // The saved tip is still active on the first read, then the same bootstrap is mined on a different branch.
+    let alternate = BitcoinRpcServer::new(None, false, move |_, request| {
+        let current = source.lock().unwrap();
+        if request["method"] == "getblockheader"
+            && request["params"][0] == serde_json::json!(current.canonical[&3])
+        {
+            return current.answer(&request);
+        }
+        branch.answer(&request)
+    })?;
+    let old = std::mem::replace(&mut fixture.server, alternate);
+    fixture.reject_commit().await?;
+    let failed = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    let reason = format!("{failed:#}");
+    for expected in ["stop unconfirmed", "Saved Bitcoin position differs", "commit rejected"] {
+        assert!(reason.contains(expected), "{reason}");
+    }
+    assert!(!fixture.stopped().await?);
+    fixture.allow_commit().await?;
+    let mismatch = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{mismatch:#}").contains("Saved Bitcoin position differs"));
+    fixture.server = old;
+    assert!(fixture.stopped().await?);
+    fixture.assert_held(&original).await
+}
+
+async fn two_bootstraps(same_block: bool) -> anyhow::Result<(Fixture, String)> {
+    let mut chain = Chain::default();
+    let genesis = chain.bootstrap(&fixture_wallets());
+    let first = chain.transactions[&genesis.bootstrap_txids[0]].clone();
+    let mut other = first.clone();
+    other.lock_time = LockTime::from_consensus(17);
+    let other_id = other.compute_txid().to_string();
+    assert_ne!(genesis.bootstrap_txids[0], other_id);
+    chain.transactions.insert(other_id.clone(), other.clone());
+    if same_block {
+        chain.block(1, 0, vec![first, other]);
+    } else {
+        chain.block(2, 0, vec![other]);
+    }
+    let (fixture, _) = Fixture::switchable(chain, genesis).await?;
+    Ok((fixture, other_id))
+}
+
+#[tokio::test]
+async fn configuring_another_mined_bootstrap_does_not_stop_the_saved_branch() -> anyhow::Result<()>
+{
+    let (mut fixture, other_id) = two_bootstraps(false).await?;
+    let old = std::mem::replace(&mut fixture.genesis.bootstrap_txids[0], other_id);
+    let error = fixture.initializer(false).indexer_wallets().await.unwrap_err();
+    assert!(format!("{error:#}").contains("bootstrap transaction"), "{error:#}");
+    assert!(!fixture.stopped().await?);
+    fixture.genesis.bootstrap_txids[0] = old;
+    assert_eq!(fixture.initializer(false).indexer_wallets().await?, fixture_wallets());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Result<()> {
     let mut chain = Chain::default();
     let wallets = fixture_wallets();
@@ -274,16 +341,7 @@ async fn a_bootstrap_with_a_redeem_script_can_restart_and_repair() -> anyhow::Re
 #[tokio::test]
 async fn matching_wallets_and_height_do_not_identify_the_bootstrap_transaction(
 ) -> anyhow::Result<()> {
-    let mut chain = Chain::default();
-    let genesis = chain.bootstrap(&fixture_wallets());
-    let first = chain.transactions[&genesis.bootstrap_txids[0]].clone();
-    let mut other = first.clone();
-    other.lock_time = LockTime::from_consensus(17);
-    let other_id = other.compute_txid().to_string();
-    assert_ne!(genesis.bootstrap_txids[0], other_id);
-    chain.transactions.insert(other_id.clone(), other.clone());
-    chain.block(1, 0, vec![first, other]);
-    let (mut fixture, _) = Fixture::switchable(chain, genesis).await?;
+    let (mut fixture, other_id) = two_bootstraps(true).await?;
     sqlx::query("DELETE FROM history_blocks")
         .execute(fixture.pool.connection().await?.conn())
         .await?;

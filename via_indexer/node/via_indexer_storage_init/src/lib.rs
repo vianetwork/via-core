@@ -54,32 +54,8 @@ impl ViaIndexerStorageInitializer {
                 self.bootstrap_history(&mut transaction, None).await?
             }
             Some(History::Ready(saved)) => {
-                // Commit a confirmed replacement before any fallible wallet or bootstrap reads.
-                match self.bootstrap.client.check_checkpoint(saved).await {
-                    Ok(CheckpointStatus::Replaced(block)) => {
-                        tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-                        ViaIndexerDal::commit_displacement(transaction, self.module, block).await?;
-                    }
-                    status => {
-                        let target = match dal.rebuild_target(Some(saved)).await {
-                            Err(error) if error.is::<IncompleteHistory>() => {
-                                let id = dal.pause_history(self.module, None).await?;
-                                dal.dispute(id, &error.to_string()).await?;
-                                transaction.commit().await?;
-                                return Err(error);
-                            }
-                            result => result?,
-                        };
-                        if target.is_none() {
-                            status?;
-                            self.check_bootstrap(&mut dal, None).await?;
-                            let wallets = dal.wallets_at(saved.block.height).await?;
-                            transaction.commit().await?;
-                            return Ok(wallets);
-                        }
-                        dal.pause_history(self.module, target).await?;
-                        transaction.commit().await?;
-                    }
+                if let Some(wallets) = self.open_saved(transaction, saved).await? {
+                    return Ok(wallets);
                 }
                 transaction = HISTORY_OWNER.begin(&mut storage).await?;
                 let Some(History::Repair(repair)) =
@@ -90,6 +66,54 @@ impl ViaIndexerStorageInitializer {
                 self.resume(&mut transaction, repair).await?
             }
             Some(History::Repair(repair)) => self.resume(&mut transaction, repair).await?,
+        };
+        transaction.commit().await?;
+        Ok(wallets)
+    }
+
+    /// Return wallets for ordinary scanning or commit a stop before opening the repair.
+    async fn open_saved(
+        &self,
+        mut transaction: Connection<'_, Indexer>,
+        saved: ScanCheckpoint,
+    ) -> anyhow::Result<Option<SystemWallets>> {
+        let status = self.bootstrap.client.check_checkpoint(saved).await;
+        // A confirmed replacement must survive even if the wallets cannot be read.
+        if let Ok(CheckpointStatus::Replaced(block)) = status {
+            tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
+            ViaIndexerDal::commit_displacement(transaction, self.module, block).await?;
+            return Ok(None);
+        }
+
+        let mut dal = transaction.via_indexer_dal();
+        let audit = async {
+            let target = dal.rebuild_target(Some(saved)).await?;
+            if target.is_none() {
+                status?;
+                // The bootstrap can move after the saved tip was checked.
+                self.check_bootstrap(&mut dal, None).await?;
+            }
+            anyhow::Ok(target)
+        };
+        let wallets = match audit.await {
+            Ok(None) => Some(dal.wallets_at(saved.block.height).await?),
+            Ok(target) => {
+                dal.pause_history(self.module, target).await?;
+                None
+            }
+            Err(error) if error.is::<IncompleteHistory>() => {
+                let stop = async {
+                    let mut dal = transaction.via_indexer_dal();
+                    let id = dal.pause_history(self.module, None).await?;
+                    dal.dispute(id, &error.to_string()).await?;
+                    transaction.commit().await?;
+                    anyhow::Ok(())
+                };
+                stop.await
+                    .with_context(|| format!("Bitcoin history stop unconfirmed after {error:#}"))?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         };
         transaction.commit().await?;
         Ok(wallets)
@@ -108,8 +132,9 @@ impl ViaIndexerStorageInitializer {
                 "History rebuild bootstrap height changed"
             );
         }
-        dal.check_position(start).await?;
+        // A different configured transaction alone is not evidence that the stored branch changed.
         dal.check_bootstrap(&state.bootstrap_tx_id.to_string()).await?;
+        dal.check_position(start).await?;
         ensure!(
             dal.wallets_at(state.starting_block_number).await? == state.wallets,
             "History bootstrap wallets changed"

@@ -17,7 +17,9 @@ the same role in one block cancel each other, even when they name the same addre
 Use a Bitcoin node that serves historical transactions and full blocks. With Bitcoin Core, enable `txindex=1` and let
 the transaction index finish syncing. On restart, the indexer looks up the configured bootstrap transaction by its
 Bitcoin ID. It checks the block, wallets, and normalized transaction ID against the saved history. Input scripts can
-make these two IDs differ. If Bitcoin cannot supply the transaction, restore access before restarting.
+make these two IDs differ. If Bitcoin cannot supply the transaction, restore access before restarting. A different
+configured transaction prevents startup. Correct the configuration. If the same verified bootstrap no longer matches its
+saved block, the indexer records a stop even if the original branch returns.
 
 If a funding transaction is missing, the reader retries from its saved scan position. Unreadable withdrawal metadata on
 a bridge spend can also stall deposits. A parsed change to a new bridge with an empty verifier list stops the scan.
