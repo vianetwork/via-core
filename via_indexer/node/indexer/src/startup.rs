@@ -72,7 +72,11 @@ async fn open_saved(
     // A confirmed replacement must survive even if the wallets cannot be read.
     if let Ok(CheckpointStatus::Replaced(block)) = status {
         tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-        ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block).await?;
+        ViaIndexerDal::commit_displacement(transaction, MODULE, saved, block)
+            .await
+            .inspect_err(|err| {
+                tracing::error!("Retrying Bitcoin history stop before startup exits: {err:#}")
+            })?;
         return Ok(false);
     }
 

@@ -434,13 +434,17 @@ async fn a_delayed_stop_must_match_the_whole_history_checkpoint() -> anyhow::Res
     let (fixture, _) = Fixture::late_proposal(3).await?;
     let saved = fixture.position().await?;
     let mut storage = fixture.pool.connection().await?;
+    let mut previous = saved;
+    previous.block.height -= 1;
     let mut another = saved;
     another.block.hash = saved.through().hash;
     let mut earlier = saved;
     earlier.required = None;
     let mut other_proposal = saved;
     other_proposal.required.as_mut().unwrap().hash = saved.block.hash;
-    for stale in [another, earlier, other_proposal] {
+    let mut later = saved;
+    later.required.as_mut().unwrap().height += 1;
+    for stale in [previous, another, earlier, other_proposal, later] {
         let owner = HISTORY_OWNER.begin(&mut storage).await?;
         assert_error(
             ViaIndexerDal::commit_displacement(owner, MODULE, stale, saved.through()).await,
