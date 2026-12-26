@@ -67,6 +67,7 @@ impl ViaIndexerDal<'_, '_> {
         saved: Option<ScanCheckpoint>,
         replay_from: Option<u32>,
     ) -> anyhow::Result<Option<u32>> {
+        let replay_from = replay_from.map(i64::from);
         let row = sqlx::query!(
             r#"
             WITH coverage AS (
@@ -101,7 +102,7 @@ impl ViaIndexerDal<'_, '_> {
                        ))) AS "broken!"
             FROM path
             "#,
-            replay_from.map(i64::from).unwrap_or(i64::MIN)
+            replay_from.unwrap_or(i64::MIN)
         )
         .instrument("history_coverage")
         .fetch_one(self.storage)
@@ -120,11 +121,11 @@ impl ViaIndexerDal<'_, '_> {
         let height = i64::from(saved.block.height);
         let through = i64::from(saved.through().height);
         ensure!(!row.broken, IncompleteHistory("Missing or disconnected Bitcoin ancestry"));
-        if let Some(first) = replay_from.map(i64::from) {
+        let span = row.first.zip(row.last);
+        if let Some(first) = replay_from {
             ensure!(
                 row.headers == through - first + 1
-                    && (row.headers == 0
-                        || (row.first == Some(first) && row.last == Some(through))),
+                    && (row.headers == 0 || span == Some((first, through))),
                 IncompleteHistory("Missing or disconnected replay ancestry")
             );
             if height == first - 1 {
@@ -141,24 +142,23 @@ impl ViaIndexerDal<'_, '_> {
                 }
                 return Ok(None);
             }
-        }
-        let target = height.max(row.newest.max(row.scanned).unwrap_or_default());
-        // A checkpoint without a ledger still needs a rebuild from the configured bootstrap.
-        if let (Some(first), Some(last)) = (row.first, row.last) {
+        } else if let Some((first, last)) = span {
             ensure!(
                 row.headers == last - first + 1,
                 IncompleteHistory("Missing or disconnected Bitcoin ancestry")
             );
-            if target == height
-                && row.scanned == Some(height)
-                && row.processed == height - first + 1
-                && last == through
-                && !row.mismatch
-            {
-                self.check_position(saved).await?;
-                return Ok(None);
-            }
         }
+        let target = height.max(row.newest.max(row.scanned).unwrap_or_default());
+        if target == height
+            && row.scanned == Some(height)
+            && row.first.is_some_and(|first| row.processed == height - first + 1)
+            && row.last == Some(through)
+            && !row.mismatch
+        {
+            self.check_position(saved).await?;
+            return Ok(None);
+        }
+        // A checkpoint without a ledger still needs a rebuild from the configured bootstrap.
         Ok(Some(target.try_into()?))
     }
 }

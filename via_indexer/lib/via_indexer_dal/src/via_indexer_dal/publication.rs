@@ -133,12 +133,11 @@ impl ViaIndexerDal<'_, '_> {
         sqlx::query!(
             "WITH resumed AS (UPDATE indexer_metadata m SET last_indexer_l1_block = $2, last_indexer_l1_hash = $3,
                     required_l1_block = $4, required_l1_hash = $5, updated_at = now(), stopped = FALSE, repair_token = NULL
-             FROM history_repairs p, via_history_rebuild.indexer_metadata c
-             WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped
-               AND m.module = p.module AND m.module = c.module AND NOT c.stopped
-               AND m.repair_token = p.repair_token AND c.repair_token = p.repair_token
-               AND c.replay_from = p.replay_from AND p.replay_from = $6 AND p.target = $2
-               AND p.rebuild = $7 AND m.updated_at = p.updated_at
+             FROM history_repairs p
+             JOIN via_history_rebuild.indexer_metadata c USING (module, repair_token, replay_from)
+             WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND NOT p.stopped
+               AND m.stopped AND NOT c.stopped AND p.target = $2 AND p.replay_from = $6 AND p.rebuild = $7
+               AND (m.module, m.repair_token, m.updated_at) = (p.module, p.repair_token, p.updated_at)
                AND (m.last_indexer_l1_block, m.last_indexer_l1_hash, m.required_l1_block, m.required_l1_hash)
                 IS NOT DISTINCT FROM
                    (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)
@@ -181,7 +180,7 @@ impl ViaIndexerDal<'_, '_> {
                 WHERE l1_block_number >= $1 ORDER BY l1_block_number, id
              )
              INSERT INTO history_blocks SELECT * FROM via_history_rebuild.history_blocks
-             WHERE height >= $1 OR NOT EXISTS (SELECT 1 FROM history_blocks)",
+             WHERE height >= CASE WHEN EXISTS (SELECT 1 FROM history_blocks) THEN $1 ELSE 1 END",
             first
         )
         .instrument("publish_history_suffix")

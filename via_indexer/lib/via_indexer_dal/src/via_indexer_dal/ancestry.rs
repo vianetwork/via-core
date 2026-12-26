@@ -1,6 +1,6 @@
 use anyhow::{ensure, Context};
 use bitcoin::{hashes::Hash, BlockHash};
-use zksync_db_connection::instrument::InstrumentExt;
+use zksync_db_connection::{error::SqlxContext, instrument::InstrumentExt};
 use zksync_types::btc_block::{BitcoinBlock, ScanCheckpoint};
 
 use super::ViaIndexerDal;
@@ -112,50 +112,45 @@ impl ViaIndexerDal<'_, '_> {
         tip: BitcoinBlock,
         limit: u32,
     ) -> anyhow::Result<Vec<(u32, BlockHash, BlockHash)>> {
-        let rows = sqlx::query!(
-            "SELECT height, hash, parent_hash FROM history_blocks
-             WHERE height BETWEEN $1 AND $2 ORDER BY height DESC",
+        sqlx::query!(
+            r#"SELECT height, hash AS "hash: [u8; 32]", parent_hash AS "parent_hash: [u8; 32]"
+               FROM history_blocks WHERE height BETWEEN $1 AND $2 ORDER BY height DESC"#,
             i64::from(tip.height.saturating_sub(limit)),
             i64::from(tip.height)
         )
+        .try_map(|row| {
+            Ok((
+                u32::try_from(row.height).decode_column("height")?,
+                BlockHash::from_byte_array(row.hash),
+                BlockHash::from_byte_array(row.parent_hash),
+            ))
+        })
         .instrument("history_ancestry")
         .fetch_all(self.storage)
-        .await?;
-        rows.into_iter()
-            .map(|r| {
-                Ok((
-                    r.height.try_into()?,
-                    BlockHash::from_slice(&r.hash)?,
-                    BlockHash::from_slice(&r.parent_hash)?,
-                ))
-            })
-            .collect()
+        .await
+        .map_err(Into::into)
     }
 
     /// Keep a position only if the entire decision at that height survives.
     pub async fn replay_anchor(&mut self, fork: BitcoinBlock) -> anyhow::Result<ScanCheckpoint> {
-        let height = i64::from(fork.height);
         let row = sqlx::query!(
-            "SELECT height, hash, required_height, required_hash FROM history_blocks
-             WHERE height <= $1 AND deposits IS NOT NULL AND height < COALESCE(
-                (SELECT min(height) FROM history_blocks WHERE required_height > $1), $1 + 1
-             ) ORDER BY height DESC LIMIT 1",
-            height
+            r#"SELECT height, hash AS "hash: [u8; 32]", required_height, required_hash AS "required_hash: [u8; 32]"
+               FROM history_blocks
+               WHERE height <= $1 AND deposits IS NOT NULL AND height < COALESCE(
+                   (SELECT min(height) FROM history_blocks WHERE required_height > $1), $1 + 1
+               ) ORDER BY height DESC LIMIT 1"#,
+            i64::from(fork.height)
         )
         .instrument("history_replay_anchor")
         .fetch_optional(self.storage)
         .await?
         .context("No retained history before the first affected wallet decision")?;
-        let block = |height: i64, hash: Vec<u8>| -> anyhow::Result<_> {
-            Ok(BitcoinBlock { height: height.try_into()?, hash: BlockHash::from_slice(&hash)? })
+        let block = |(height, hash): (i64, _)| -> anyhow::Result<_> {
+            Ok(BitcoinBlock { height: height.try_into()?, hash: BlockHash::from_byte_array(hash) })
         };
         Ok(ScanCheckpoint {
-            block: block(row.height, row.hash)?,
-            required: row
-                .required_height
-                .zip(row.required_hash)
-                .map(|(height, hash)| block(height, hash))
-                .transpose()?,
+            block: block((row.height, row.hash))?,
+            required: row.required_height.zip(row.required_hash).map(block).transpose()?,
         })
     }
 }

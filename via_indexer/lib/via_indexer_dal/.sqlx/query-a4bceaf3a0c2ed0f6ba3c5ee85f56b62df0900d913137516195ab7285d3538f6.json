@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH retained AS (\n                   SELECT DISTINCT ON (role) role, address, tx_hash, l1_block_number FROM via_wallets\n                   WHERE NOT $3 AND l1_block_number < $2 ORDER BY role, l1_block_number DESC, id DESC\n               ), seed AS (\n                   SELECT * FROM via_history_rebuild.via_wallets WHERE l1_block_number < $2\n               )\n               SELECT c.last_indexer_l1_block, c.last_indexer_l1_hash, c.required_l1_block, c.required_l1_hash,\n                   EXISTS(SELECT 1 FROM retained a FULL JOIN seed b USING (role, address, tx_hash, l1_block_number)\n                          WHERE a.role IS NULL OR b.role IS NULL)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.deposits WHERE block_number < $2)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.withdrawals WHERE block_number < $2)\n                   OR EXISTS(SELECT 1 FROM via_history_rebuild.history_blocks WHERE height < $2)\n                   OR (NOT $3 AND EXISTS (\n                       SELECT 1 FROM via_history_rebuild.history_blocks h\n                       WHERE height = $2 AND NOT EXISTS (\n                           SELECT 1 FROM history_blocks WHERE height = $2 - 1 AND hash = h.parent_hash\n                       )\n                   )) AS \"mismatch!\"\n               FROM history_repairs p\n               JOIN indexer_metadata m USING (module, repair_token, updated_at)\n               JOIN via_history_rebuild.indexer_metadata c USING (module, repair_token, replay_from)\n               WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND NOT p.stopped\n                 AND m.stopped AND NOT c.stopped AND p.replay_from = $2 AND p.rebuild = $3 AND p.target = $4\n                 AND p.replay_from BETWEEN 1 AND p.target\n                 AND c.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_indexer_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_indexer_l1_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "required_l1_block",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "required_l1_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "mismatch!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "a4bceaf3a0c2ed0f6ba3c5ee85f56b62df0900d913137516195ab7285d3538f6"
+}

@@ -237,13 +237,14 @@ impl ViaIndexerDal<'_, '_> {
                            SELECT 1 FROM history_blocks WHERE height = $2 - 1 AND hash = h.parent_hash
                        )
                    )) AS "mismatch!"
-               FROM via_history_rebuild.indexer_metadata c
-               JOIN history_repairs p USING (module, repair_token, replay_from)
-               JOIN indexer_metadata m USING (module, repair_token)
-               WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND m.stopped AND NOT c.stopped
-                 AND p.rebuild = $3 AND p.replay_from = $2 AND p.replay_from BETWEEN 1 AND p.target
+               FROM history_repairs p
+               JOIN indexer_metadata m USING (module, repair_token, updated_at)
+               JOIN via_history_rebuild.indexer_metadata c USING (module, repair_token, replay_from)
+               WHERE p.id = $1 AND p.published_at IS NULL AND p.conflict IS NULL AND NOT p.stopped
+                 AND m.stopped AND NOT c.stopped AND p.replay_from = $2 AND p.rebuild = $3 AND p.target = $4
+                 AND p.replay_from BETWEEN 1 AND p.target
                  AND c.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target"#,
-            repair.id, i64::from(first), repair.rebuild
+            repair.id, i64::from(first), repair.rebuild, i64::from(repair.target)
         )
         .instrument("history_replay_position")
         .fetch_optional(self.storage)
