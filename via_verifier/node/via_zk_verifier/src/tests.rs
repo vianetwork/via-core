@@ -1223,6 +1223,50 @@ async fn initialize(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_checks_payment_evidence_but_opens_with_the_proof_wallets() -> anyhow::Result<()> {
+    let mut fixture = lifecycle_fixture(true, false).await;
+    let mut db = fixture.verifier.pool.connection().await?;
+    let proof_wallets = db.via_indexer_dal().watch_wallets().await?;
+    let pool = fixture.verifier.pool.clone();
+    let mut rotated = proof_wallets.clone();
+    rotated.verifiers.push(via_test_utils::bitcoin_chain::p2wpkh(9));
+    let payment = {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.block(2, 0, vec![]);
+        chain.block(3, 0, vec![]);
+        let mut payment = chain.checkpoint(2);
+        payment.required = Some(chain.checkpoint(3).block);
+        payment
+    };
+    let mut owner = BTC_WATCH_OWNER.begin(&mut db).await?;
+    owner.via_indexer_dal().advance_payments(payment, &rotated.clone().try_into()?).await?;
+    owner.commit().await?;
+    let positions = db.via_indexer_dal().watch_positions().await?.unwrap();
+    assert_eq!(positions.payments, Some(payment));
+    assert_eq!(initialize(pool.clone(), fixture.client.clone(), true).await?, proof_wallets);
+    assert_eq!(db.via_indexer_dal().wallets_at(2).await?, rotated);
+    assert_eq!(db.via_indexer_dal().ready_watch_checkpoint().await?, None);
+
+    // The local Bitcoin node may fall back to the exact proof height during restart.
+    fixture.chain.lock().unwrap().canonical.retain(|height, _| *height <= 1);
+    let before = durable_effects(&mut db).await;
+    fixture.verifier.loop_iteration(&mut db).await?;
+    assert_eq!(durable_effects(&mut db).await, before);
+    assert!(initialize(pool.clone(), fixture.client.clone(), true).await.is_err());
+    assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    {
+        let mut chain = fixture.chain.lock().unwrap();
+        chain.canonical.insert(2, payment.block.hash);
+        chain.block(3, 1, vec![]);
+    }
+    let error = initialize(pool, fixture.client, true).await.unwrap_err();
+    assert!(error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
+    assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, Some((3, 0)));
+    assert_eq!(db.via_indexer_dal().watch_positions().await?, Some(positions));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_refuses_future_wallets_and_pending_verifier_deposits() -> anyhow::Result<()> {
     for rotation in [false, true] {
         let fixture = lifecycle_fixture(true, false).await;

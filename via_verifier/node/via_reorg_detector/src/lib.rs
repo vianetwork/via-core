@@ -5,7 +5,7 @@ use tokio::{sync::watch::Receiver, time::interval};
 
 use via_btc_client::client::{reorg_window_start, BitcoinClient, DetectorWindow, HeaderUpdate};
 use via_verifier_dal::{
-    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
+    via_indexer_dal::{ViaIndexerDal, WatchPositions, BTC_WATCH_OWNER},
     Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
@@ -106,15 +106,20 @@ impl ViaVerifierReorgDetector {
             return Ok(None);
         }
 
-        let saved = storage.via_indexer_dal().read_checkpoint("via_btc_watch").await?;
-        let Some(height) = storage.via_indexer_dal().get_or_seed_detector_tip(saved).await? else {
+        let positions = storage.via_indexer_dal().watch_positions().await?;
+        // An empty store starts at the lower position to leave no header gap before the higher one.
+        let seed = positions.map(|saved| saved.proof);
+        let Some(height) = storage.via_indexer_dal().get_or_seed_detector_tip(seed).await? else {
             return Ok(None);
         };
+        let saved: Vec<_> = positions.into_iter().flat_map(WatchPositions::iter).collect();
         let window = self.config.reorg_window();
         let first = reorg_window_start(height, window);
         let rows = storage.via_l1_block_dal().list_l1_blocks(first, window).await?;
-        let update =
-            self.headers.check(&self.btc_client, &self.config, first..=height, &rows, saved).await;
+        let update = self
+            .headers
+            .check(&self.btc_client, &self.config, first..=height, &rows, saved.iter().copied())
+            .await;
         match update {
             Err(err) => {
                 let replaced = err.downcast::<ReplacedBlock>()?;
@@ -135,7 +140,7 @@ impl ViaVerifierReorgDetector {
                 Ok(None)
             }
             Ok(HeaderUpdate::ReplacedFrom { height: start, displaced }) => {
-                let affects_saved = saved.is_some_and(|s| start <= i64::from(s.through().height));
+                let affects_saved = saved.iter().any(|s| start <= i64::from(s.through().height));
                 let result =
                     Self::record_reorg(storage, start, height, affects_saved).await.map(Some);
                 match displaced {
@@ -172,5 +177,163 @@ impl ViaVerifierReorgDetector {
             ReorgKind::Hard
         };
         Ok(DetectedReorg { kind, start_block, end_block })
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use std::{sync::Mutex, time::Duration};
+
+    use bitcoin::{hashes::Hash, BlockHash};
+    use via_test_utils::{
+        bitcoin_chain::{regtest_client, Chain},
+        bitcoin_rpc::BitcoinRpcServer,
+    };
+    use via_verifier_block_reverter::ViaVerifierBlockReverter;
+    use via_verifier_dal::via_indexer_dal::PAYMENT_MODULE;
+    use zksync_types::btc_block::{BitcoinBlock, ScanCheckpoint};
+
+    use super::*;
+
+    struct Fixture {
+        chain: Arc<Mutex<Chain>>,
+        client: Arc<BitcoinClient>,
+        pool: ConnectionPool<Verifier>,
+        storage: Connection<'static, Verifier>,
+        _server: BitcoinRpcServer,
+    }
+
+    impl Fixture {
+        async fn new(chain: Chain, stored: u32, saved: WatchPositions) -> anyhow::Result<Self> {
+            let pool = ConnectionPool::<Verifier>::test_pool().await;
+            let mut storage = pool.connection().await?;
+            for height in 1..=stored {
+                let hash = chain.canonical[&height].to_string();
+                storage.via_l1_block_dal().insert_l1_block(height.into(), hash).await?;
+            }
+            let mut dal = storage.via_indexer_dal();
+            dal.init_checkpoint("via_btc_watch", saved.proof).await?;
+            dal.init_checkpoint(PAYMENT_MODULE, saved.payments.unwrap()).await?;
+            let chain = Arc::new(Mutex::new(chain));
+            let source = chain.clone();
+            let server = BitcoinRpcServer::new(None, false, move |_, request| {
+                source.lock().unwrap().answer(&request)
+            })?;
+            let client = regtest_client(&server.url("positions"));
+            Ok(Self { chain, client, pool, storage, _server: server })
+        }
+
+        fn replace_from(&self, fork: u32) {
+            let mut chain = self.chain.lock().unwrap();
+            let tip = *chain.canonical.keys().max().unwrap();
+            for height in fork..=tip {
+                chain.block(height, 1, vec![]);
+            }
+        }
+
+        // Skip the polling loop because other tests compare its process-wide metrics.
+        async fn detect(&mut self) -> anyhow::Result<Option<DetectedReorg>> {
+            let mut detector = ViaVerifierReorgDetector::new(
+                ViaReorgDetectorConfig::for_tests(),
+                self.pool.clone(),
+                self.client.clone(),
+            );
+            let owner = BTC_WATCH_OWNER.begin(&mut self.storage).await?;
+            detector.process_chain(owner).await
+        }
+    }
+
+    fn chain(tip: u32) -> Chain {
+        let mut chain = Chain::default();
+        for height in 1..=tip {
+            chain.block(height, 0, vec![]);
+        }
+        chain
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_below_the_window_stops_at_the_lowest_replaced_position() -> anyhow::Result<()> {
+        // The detector compares 51 to 150, so its rows cover neither position.
+        for (fork, lost) in [(None, None), (Some(15), Some(20)), (Some(5), Some(10))] {
+            let chain = chain(150);
+            let saved = WatchPositions {
+                proof: chain.checkpoint(10),
+                payments: Some(chain.checkpoint(20)),
+            };
+            let mut fixture = Fixture::new(chain, 150, saved).await?;
+            if let Some(fork) = fork {
+                fixture.replace_from(fork);
+            }
+            let found = fixture.detect().await?;
+            let found = found.map(|r| (matches!(r.kind, ReorgKind::Hard), r.start_block));
+            assert_eq!(found, lost.map(|height| (true, height)));
+            let mut storage = fixture.storage;
+            let marker = storage.via_l1_block_dal().has_reorg_in_progress().await?;
+            assert_eq!(marker, lost.map(|height| (height, 0)));
+            assert_eq!(storage.via_indexer_dal().watch_positions().await?, Some(saved));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payment_dependency_above_the_new_headers_is_checked() -> anyhow::Result<()> {
+        // The first append ends at 52. Bitcoin contradicts the proposal at 200 and lacks block 201.
+        for (height, replaced) in [(200, true), (201, false)] {
+            let chain = chain(200);
+            let required = BitcoinBlock { height, hash: BlockHash::all_zeros() };
+            let payments = ScanCheckpoint { required: Some(required), ..chain.checkpoint(2) };
+            let saved = WatchPositions { proof: chain.checkpoint(1), payments: Some(payments) };
+            let mut fixture = Fixture::new(chain, 0, saved).await?;
+            match fixture.detect().await {
+                Ok(found) => {
+                    assert_eq!(found.map(|r| r.start_block), replaced.then_some(200));
+                    assert!(replaced, "A shorter chain authorized new headers");
+                }
+                Err(error) => assert!(!replaced && !error.is::<ReplacedBlock>(), "{error:#}"),
+            }
+            let mut storage = fixture.storage;
+            let marker = storage.via_l1_block_dal().has_reorg_in_progress().await?;
+            assert_eq!(marker, replaced.then_some((200, 0)));
+            let tip = storage.via_l1_block_dal().get_last_l1_block().await?;
+            assert_eq!(tip.map(|(height, _)| height), replaced.then_some(1));
+            assert_eq!(storage.via_indexer_dal().watch_positions().await?, Some(saved));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_requires_the_payment_position_to_remain_active() -> anyhow::Result<()> {
+        for (required, lost) in [(None, None), (None, Some(3)), (Some(4), Some(4))] {
+            let chain = chain(6);
+            let payments = ScanCheckpoint {
+                required: required.map(|height| chain.checkpoint(height).block),
+                ..chain.checkpoint(3)
+            };
+            let saved = WatchPositions { proof: chain.checkpoint(1), payments: Some(payments) };
+            let fixture = Fixture::new(chain, 6, saved).await?;
+            fixture.replace_from(lost.unwrap_or(6));
+            let mut storage = fixture.storage;
+            storage.via_l1_block_dal().insert_reorg_metadata(6, 0).await?;
+
+            let (stop, receiver) = tokio::sync::watch::channel(false);
+            let config = ViaReorgDetectorConfig { poll_interval_ms: 1 };
+            let reverter = ViaVerifierBlockReverter::new(fixture.pool, config, fixture.client);
+            let task = tokio::spawn(reverter.run(receiver));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while storage.via_l1_block_dal().has_reorg_in_progress().await? == Some((6, 0)) {
+                    tokio::task::yield_now().await;
+                }
+                stop.send(true)?;
+                task.await?
+            })
+            .await??;
+
+            let marker = storage.via_l1_block_dal().has_reorg_in_progress().await?;
+            assert_eq!(marker, lost.map(|height| (i64::from(height), 0)));
+            let tip = storage.via_l1_block_dal().get_last_l1_block().await?;
+            assert_eq!(tip.map(|(height, _)| height), Some(if lost.is_some() { 6 } else { 5 }));
+            assert_eq!(storage.via_indexer_dal().watch_positions().await?, Some(saved));
+        }
+        Ok(())
     }
 }

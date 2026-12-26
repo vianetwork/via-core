@@ -54,18 +54,6 @@ impl ScanCheckpoint {
         tip.checked_sub(confirmations) == Some(u64::from(self.block.height))
     }
 
-    /// The detector can see a saved dependency before it has a local header for it.
-    pub fn displaced_in(self, headers: &[(i64, BlockHash)]) -> Option<BitcoinBlock> {
-        [Some(self.block), self.required]
-            .into_iter()
-            .flatten()
-            .find(|saved| {
-                headers
-                    .iter()
-                    .any(|&(height, hash)| height == i64::from(saved.height) && hash != saved.hash)
-            })
-    }
-
     pub fn into_storage(self) -> (i64, String, Option<i64>, Option<String>) {
         let (height, hash) = self
             .required

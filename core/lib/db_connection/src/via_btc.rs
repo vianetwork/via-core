@@ -61,7 +61,7 @@ macro_rules! bitcoin_inscription_queries {
 /// The history reader owns its stop flag. The other readers use their existing reorg marker.
 #[macro_export]
 macro_rules! bitcoin_checkpoint_queries {
-    (watch, $db:ident, $stop:ident) => {
+    (watch, $db:ident, $stop:ident $(, $payments:ident)?) => {
         $crate::bitcoin_checkpoint_queries!("via_indexer_metadata", "FALSE");
 
         pub async fn get_or_seed_detector_tip(
@@ -78,10 +78,23 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok(Some(height))
         }
 
+        pub async fn watch_blocked(&mut self) -> $crate::error::DalResult<bool> {
+            if self.storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+                return Ok(true);
+            }
+            // A shorter Bitcoin tip can reach the proof position while payment evidence is ahead.
+            $(
+                if self.read_checkpoint($payments).await?.is_some() {
+                    return Ok(true);
+                }
+            )?
+            Ok(false)
+        }
+
         pub async fn ready_watch_checkpoint(
             &mut self,
         ) -> $crate::error::DalResult<Option<zksync_types::btc_block::ScanCheckpoint>> {
-            if self.storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
+            if self.watch_blocked().await? {
                 return Ok(None);
             }
             self.watch_checkpoint().await.map(Some)
@@ -249,8 +262,19 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             checkpoint: zksync_types::btc_block::ScanCheckpoint,
             verified: &[zksync_types::btc_block::BitcoinBlock],
-            mut rows: Vec<(i64, String)>,
+            rows: Vec<(i64, String)>,
             wallets: &zksync_types::via_wallet::SystemWalletsDetails,
+        ) -> anyhow::Result<()> {
+            self.store_watch_headers(checkpoint, verified, rows).await?;
+            self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
+            Ok(())
+        }
+
+        pub async fn store_watch_headers(
+            &mut self,
+            checkpoint: zksync_types::btc_block::ScanCheckpoint,
+            verified: &[zksync_types::btc_block::BitcoinBlock],
+            mut rows: Vec<(i64, String)>,
         ) -> anyhow::Result<()> {
             // Sparse first pages require reading only uncovered proposal heights.
             let through = rows.last().map_or(0, |row| row.0);
@@ -275,7 +299,6 @@ macro_rules! bitcoin_checkpoint_queries {
                 }
             }
             anyhow::ensure!(verified.contains(&checkpoint.block), "Missing verified Bitcoin scan endpoint");
-            self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
             Ok(())
         }
 

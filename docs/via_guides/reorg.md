@@ -89,9 +89,9 @@ once. A restart or a marker written by another component can therefore leave the
 if no counter changed.
 
 ```sql
-SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
+SELECT module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
 FROM via_indexer_metadata
-WHERE module = 'via_btc_watch';
+WHERE module IN ('via_btc_watch', 'via_btc_withdrawals');
 
 SELECT l1_block_number, l1_batch_number FROM via_l1_reorg ORDER BY l1_block_number;
 ```
@@ -144,17 +144,23 @@ withdrawal binding before reconciliation. A mismatch pauses processing even with
 
 ### Verifier progress and proof-gap pause
 
-If the reader finds a proof whose parent batch is missing, it rolls back the scan and pauses. The gauge
-`via_verifier_btc_watch_proof_continuity_blocked` is 1 while paused. Alert on
-`via_verifier_btc_watch_proof_continuity_blocked == 1`. Setting up that alert and its delivery is an infrastructure
-task. A verifier that answers HTTP requests can still be paused, so check this gauge, not only the health endpoint. Only
-proofs from the configured sequencer address can trigger the pause.
+If a sequencer proof has a missing parent, the verifier keeps `via_btc_watch` at the last complete scan. Proofs, votes,
+deposits and protocol upgrades wait there. After checking the Bitcoin branch, the reader can still save wallet changes,
+payment observations and holds. The temporary `via_btc_withdrawals` row records how far those checks got. While it
+exists, the verifier pauses voting, signing, submission and payment reconciliation. A wallet mismatch or unavailable
+Bitcoin evidence can also stop observation.
 
-Before restarting a paused verifier, find out which proof is missing and why. Keep proof verdicts, votes, withdrawal
-obligations and signing risk as they are. A restart clears only the in-memory proof pause. Missing history pauses the
-reader again. A durable recovery marker survives. Re-reading old history needs a separately approved procedure and a
-rehearsal on a copy of the database. Never mark batches final by hand, and never move the position forward to get past
-the pause. [ADR 0007](../adr/0007-serialize-verifier-scans-and-cap-recovery.md) explains the decision.
+Alert on `via_verifier_btc_watch_proof_continuity_blocked == 1`. Check the two rows above even if HTTP health is green.
+Preserve both positions, their required blocks, payment evidence and signing history. Keep Bitcoin block bodies
+available from the earlier position. A shorter local chain pauses recovery. A confirmed replacement affecting either
+position or its dependencies requires reconciliation.
+
+Find out which proof is missing and why. A restart retries proof history in groups of up to 50 blocks, using the wallets
+at the start of each group. A persistent gap leaves the payment position intact and observation can continue. When both
+scans reach the same block, one transaction removes the temporary row and retains the furthest required block.
+Reconciliation can resume on the next poll. Never advance a position, delete the temporary row or mark a batch final by
+hand. Repairs to the stored prefix need separate approval and a rehearsal on a copy. See
+[ADR 0010](../adr/0010-commit-each-scan-group-with-its-position.md#interim-verifier-behavior).
 
 If the verifier reports that it cannot locate an executed protocol upgrade, a replacement would remove verified batches
 and an older execution has no recorded batch. Keep the database and batch data intact. Check the first upgrade log

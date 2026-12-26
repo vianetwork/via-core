@@ -882,6 +882,18 @@ async fn assert_share_waits_for_source(
     let before = owner.via_withdrawal_dal().list_recoverable_withdrawal_attempts(wallet).await?;
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].state, WithdrawalAttemptState::Signed);
+    // The old proof position can still match the tip while payments are ahead.
+    let mut paused = owner.start_transaction().await?;
+    let saved = paused.via_indexer_dal().watch_checkpoint().await?;
+    let payment = ScanCheckpoint::at(saved.block.height + 1, BlockHash::from_byte_array([19; 32]));
+    paused.via_indexer_dal().advance_payments(payment, &Default::default()).await?;
+    signer.iteration(&mut paused, wallet).await?;
+    assert_eq!(coordinator.faults.shares.load(Ordering::SeqCst), posts);
+    assert_eq!(withdrawal_reservation_counts(&mut paused).await, (1, 1, 2));
+    assert!(
+        paused.via_withdrawal_dal().list_recoverable_withdrawal_attempts(wallet).await? == before
+    );
+    paused.rollback().await?;
     owner.via_withdrawal_dal().invalidate_withdrawal_batches_from(batch.batch_number).await?;
     signer.share_source_check = vise::Gauge::default();
     assert_eq!(signer.share_source_check.get(), 0);
@@ -1982,7 +1994,8 @@ async fn bounded_signing_digest_precedes_bincode_and_real_signer_admission() {
 }
 
 #[tokio::test]
-async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyhow::Result<()> {
+async fn withdrawal_submission_rechecks_proof_progress_and_tip_after_the_wallet_lock(
+) -> anyhow::Result<()> {
     let network = TestNetwork::empty().await;
     let server = network.coordinator(PeerMode::Writer, ProbeRoutes::Normal).await;
     let mut client = network.writer(&server);
@@ -2001,9 +2014,11 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
     let wallet = network.wallets.bridge.script_pubkey().into_bytes();
     assert!(owner.via_withdrawal_dal().acquire_withdrawal_signer_lock(&wallet).await?);
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(owner.conn()).await?;
-    let mut lock = watcher.start_transaction().await?;
-    lock.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await?;
-    let result = {
+    for gap in [false, true] {
+        let mut lock =
+            via_verifier_dal::via_indexer_dal::BTC_WATCH_OWNER.begin(&mut watcher).await?;
+        lock.via_indexer_dal().lock_withdrawal_invalidation().await?;
+        lock.via_withdrawal_dal().verify_withdrawal_wallet(&wallet).await?;
         let submission = client.submit(&mut owner, &wallet, Submission::Broadcast(&[]));
         tokio::pin!(submission);
         let blocked = async {
@@ -2023,12 +2038,17 @@ async fn withdrawal_submission_rechecks_the_tip_after_the_wallet_lock() -> anyho
             result = &mut submission => panic!("Submission skipped the wallet lock: {result:?}"),
             result = tokio::time::timeout(std::time::Duration::from_secs(5), blocked) => result??,
         }
-        btc.tip_replies.lock().push_back(Ok(2));
+        if gap {
+            let payment = ScanCheckpoint::at(2, BlockHash::from_byte_array([6; 32]));
+            lock.via_indexer_dal().advance_payments(payment, &Default::default()).await?;
+        } else {
+            btc.tip_replies.lock().push_back(Ok(2));
+        }
         lock.commit().await?;
-        submission.await
-    };
-    let error = result.unwrap_err();
-    assert!(error.to_string().contains("fell behind"), "{error:#}");
+        let error = submission.await.unwrap_err();
+        let reason = if gap { "checkpoint changed" } else { "fell behind" };
+        assert!(error.to_string().contains(reason), "{error:#}");
+    }
     owner.via_withdrawal_dal().release_withdrawal_signer_lock(&wallet).await?;
     Ok(())
 }

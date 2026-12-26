@@ -60,12 +60,21 @@ async fn resume_or_bootstrap(
 ) -> anyhow::Result<SystemWallets> {
     let mut storage = pool.connection().await?;
     let mut tx = BTC_WATCH_OWNER.begin(&mut storage).await?;
-    let position = tx.via_indexer_dal().read_checkpoint(MODULE).await?;
+    let positions = tx.via_indexer_dal().watch_positions().await?;
     let initialized =
         tx.via_protocol_versions_dal().latest_protocol_semantic_version().await?.is_some();
     let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
-    if let Some(saved) = position {
-        let checked = client.check_restart(saved, &config, pending.map(|(height, _)| height)).await;
+    if let Some(positions) = positions {
+        let first_replaced = pending.map(|(height, _)| height);
+        // Payment evidence can be ahead of the proofs and must also remain active.
+        // Tasks still open with the wallets at the proof position.
+        let checked = async {
+            for saved in positions.iter() {
+                client.check_restart(saved, &config, first_replaced).await?;
+            }
+            anyhow::Ok(positions.proof)
+        }
+        .await;
         let wallets = ViaIndexerDal::resume_watch(tx, checked).await?;
         ensure!(initialized, "Missing verifier protocol version at the Bitcoin checkpoint");
         return Ok(wallets);

@@ -7,7 +7,8 @@ date: 2026-10-14
 
 [ADR 0023](0023-check-bridge-proposals-at-the-approval-block.md) supersedes the automatic rewind in decision 1. If a
 replacement affects saved work, the reader keeps its scan position and stops. Single-writer ownership and the proof-gap
-pause still apply.
+pause still apply. During a proof gap the verifier can now record payments and holds at a separate
+[temporary position](0010-commit-each-scan-group-with-its-position.md#interim-verifier-behavior).
 
 ## In short
 

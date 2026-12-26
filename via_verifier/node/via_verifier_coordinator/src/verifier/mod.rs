@@ -217,7 +217,7 @@ impl ViaWithdrawalVerifier {
                 tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet).await?;
             }
             anyhow::ensure!(
-                tx.via_indexer_dal().watch_checkpoint().await? == saved,
+                tx.via_indexer_dal().ready_watch_checkpoint().await? == Some(saved),
                 "Bitcoin checkpoint changed before withdrawal submission"
             );
             self.check_wallets(&mut tx, saved.block.height).await?;
