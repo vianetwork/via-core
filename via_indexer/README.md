@@ -118,15 +118,26 @@ WHERE module = 'l1_indexer';
 ### Is a repair in progress?
 
 Run this read-only query on the history database after migrating. A pending repair keeps `stopped = true`. The visible
-scan position stays fixed while the replay height advances toward its target. A conflict requires a person. If there is
-a stop without a pending repair, or a repair and replay with different identifiers or starting heights, preserve the
-database and logs for investigation. A replay has no position until the reader has prepared its first batch.
+scan position stays fixed while the replay height advances toward its target. Before the reader prepares a replay,
+`replay_height` and `replay_matches` are null. If either check returns false, a conflict appears or a stop has no
+pending repair, preserve both schemas and the logs for investigation. These checks compare the saved positions and
+identifiers. Only the reader checks the payments, wallets and Bitcoin branch.
 
 ```sql
 SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_from,
        r.last_indexer_l1_block AS replay_height, p.target, p.conflict, p.started_at,
-       m.stopped AND p.repair_token = m.repair_token AS stop_matches,
-       p.repair_token = r.repair_token AND p.replay_from = r.replay_from AS replay_matches
+       (m.stopped AND NOT p.stopped AND (p.rebuild OR p.target = p.last_indexer_l1_block)
+        AND p.repair_token = m.repair_token AND p.updated_at = m.updated_at
+        AND (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)
+            IS NOT DISTINCT FROM
+            (m.last_indexer_l1_block, m.last_indexer_l1_hash, m.required_l1_block, m.required_l1_hash)
+       ) IS TRUE AS stop_matches,
+       CASE WHEN p.replay_from IS NOT NULL OR r.module IS NOT NULL THEN
+           (NOT r.stopped AND p.repair_token = r.repair_token AND p.replay_from = r.replay_from
+            AND p.replay_from BETWEEN 1 AND p.target
+            AND r.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target
+            AND (NOT p.rebuild OR r.last_indexer_l1_block >= p.replay_from)) IS TRUE
+       END AS replay_matches
 FROM history_repairs p
 LEFT JOIN indexer_metadata m USING (module)
 LEFT JOIN via_history_rebuild.indexer_metadata r USING (module)
@@ -159,8 +170,9 @@ skip payments.
 ### Startup stops with `Undated wallet in via_wallets`
 
 An older reader could save the wallet approved in block 43 while its checkpoint still said 41. Resuming with that wallet
-would miss payments to the old wallet in blocks 42 and 43. One undated row stops startup before any writes, even if
-newer rows have heights or the checkpoint is missing. All history, wallet rows and metadata stay intact.
+would miss payments to the old wallet in blocks 42 and 43. One undated row prevents a normal restart, even if newer rows
+have heights or the checkpoint is missing. Payments and wallets stay intact. If Bitcoin has replaced a saved block, the
+reader records the stop before checking the wallets.
 
 Run this read-only query on the history database.
 
