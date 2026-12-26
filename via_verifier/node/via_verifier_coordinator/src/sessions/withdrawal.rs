@@ -2,7 +2,7 @@ use std::{any::Any, collections::HashSet, sync::Arc};
 
 use anyhow::Context;
 use axum::async_trait;
-use bitcoin::{hashes::Hash, Transaction, TxOut};
+use bitcoin::{hashes::Hash, Transaction, TxOut, Txid};
 use via_btc_client::{
     indexer::{withdrawal::L1Withdrawal, MessageParser},
     types::FullInscriptionMessage,
@@ -80,6 +80,16 @@ impl WithdrawalSession {
             .await
     }
 
+    pub(crate) async fn has_observation(&self, txid: Txid) -> anyhow::Result<bool> {
+        let wallet = self.wallet_script().await?;
+        self.master_connection_pool
+            .connection_tagged("withdrawal observation lookup")
+            .await?
+            .via_withdrawal_dal()
+            .observed_withdrawal_transaction_exists(&wallet, txid.as_byte_array())
+            .await
+    }
+
     /// Authorize fixed transaction content, then let durable admission reserve its exact facts.
     /// Like sBTC's approved-sighash handoff, this does not authorize another proposal:
     /// https://github.com/stacks-network/sbtc/blob/ee7ec0076f610e7bf96f0893df80b4a9a0dcbcef/signer/src/transaction_signer.rs#L1218-L1245
@@ -87,7 +97,7 @@ impl WithdrawalSession {
         &self,
         session_op: &SessionOperation,
     ) -> anyhow::Result<Vec<WithdrawalRequest>> {
-        let candidate = session_op.get_unsigned_bridge_tx();
+        let SessionOperation::Withdrawal(candidate, messages, parents) = session_op;
         let config = TransactionBuilderConfig::withdrawal(self.get_system_wallets().await?.bridge);
         let wallet = config.bridge_address.script_pubkey();
         let payments = self.parse_bridge_withdrawal(&candidate.tx).await?;
@@ -120,7 +130,7 @@ impl WithdrawalSession {
             candidate.fee_rate.abs_diff(network_fee) <= 1,
             "Withdrawal fee rate outside accepted tolerance"
         );
-        let mut parents = session_op.get_parent_transactions().to_vec();
+        let mut parents = parents.clone();
         let mut seen: HashSet<_> = parents.iter().map(Transaction::compute_txid).collect();
         for (outpoint, _) in &candidate.utxos {
             if seen.insert(outpoint.txid) {
@@ -136,15 +146,14 @@ impl WithdrawalSession {
         }
         self.transaction_builder
             .verify_fixed_bridge_tx(
-                &candidate,
+                candidate,
                 Self::requested_outputs(&requests)?,
                 &config,
                 &parents,
             )
             .context("Withdrawal transaction differs from retained authority")?;
         anyhow::ensure!(
-            self.transaction_builder.get_tr_sighashes(&candidate)?
-                == session_op.get_message_to_sign(),
+            self.transaction_builder.get_tr_sighashes(candidate)? == *messages,
             "Withdrawal signing messages differ from the authorized transaction"
         );
         Ok(requests)
@@ -274,16 +283,14 @@ impl ISession for WithdrawalSession {
         &self,
         session_op: &SessionOperation,
     ) -> anyhow::Result<bool> {
+        let SessionOperation::Withdrawal(candidate, ..) = session_op;
         let wallet = self.wallet_script().await?;
         Ok(!self
             .master_connection_pool
             .connection_tagged("withdrawal rebroadcast inclusion")
             .await?
             .via_withdrawal_dal()
-            .observed_withdrawal_transaction_has_canonical_inclusion(
-                &wallet,
-                session_op.get_unsigned_bridge_tx().txid.as_byte_array(),
-            )
+            .observed_withdrawal_transaction_has_canonical_inclusion(&wallet, candidate.txid.as_byte_array())
             .await?)
     }
 
@@ -292,7 +299,7 @@ impl ISession for WithdrawalSession {
         transaction: &Transaction,
         session_op: &SessionOperation,
     ) -> anyhow::Result<bool> {
-        let candidate = session_op.get_unsigned_bridge_tx();
+        let SessionOperation::Withdrawal(candidate, ..) = session_op;
         anyhow::ensure!(
             transaction.compute_txid() == candidate.txid,
             "Broadcast transaction identity differs from authorization"
@@ -300,7 +307,7 @@ impl ISession for WithdrawalSession {
         let payments = self.parse_bridge_withdrawal(transaction).await?;
         let observation = WithdrawalObservation {
             transaction: transaction.clone(),
-            prevouts: candidate.utxos,
+            prevouts: candidate.utxos.clone(),
             withdrawals: payments
                 .into_iter()
                 .map(|payment| ObservedWithdrawal {
@@ -329,16 +336,8 @@ impl ISession for WithdrawalSession {
         &self,
         session_op: &SessionOperation,
     ) -> anyhow::Result<bool> {
-        let wallet = self.wallet_script().await?;
-        self.master_connection_pool
-            .connection_tagged("withdrawal observation lookup")
-            .await?
-            .via_withdrawal_dal()
-            .observed_withdrawal_transaction_exists(
-                &wallet,
-                session_op.get_unsigned_bridge_tx().txid.as_byte_array(),
-            )
-            .await
+        let SessionOperation::Withdrawal(candidate, ..) = session_op;
+        self.has_observation(candidate.txid).await
     }
 
     fn as_any(&self) -> &dyn Any {

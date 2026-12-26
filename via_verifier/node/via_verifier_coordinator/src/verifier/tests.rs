@@ -38,7 +38,23 @@ fn substituted_own_nonce_is_not_retried_as_missing() {
             nonce: "durable".into(),
         },
     )]);
-    assert!(contains_batch(&transcript, &cached, 0).is_err());
+    assert!(contains_batch(&transcript, &cached, 0, |pair| &pair.nonce).is_err());
+}
+
+#[test]
+fn a_missing_input_cannot_hide_a_changed_share() {
+    let cached =
+        BTreeMap::from([0, 1].map(|input| {
+            (input, PartialSignaturePair { signer_index: 0, signature: "saved".into() })
+        }));
+    let mut transcript = BTreeMap::from([(1, BTreeMap::from([(0, "changed".into())]))]);
+    let present =
+        |values: &PublicTranscript| contains_batch(values, &cached, 0, |pair| &pair.signature);
+    assert!(present(&transcript).is_err());
+    transcript.insert(1, BTreeMap::from([(0, "saved".into())]));
+    assert!(!present(&transcript).unwrap());
+    transcript.insert(0, BTreeMap::from([(0, "saved".into())]));
+    assert!(present(&transcript).unwrap());
 }
 
 // Only the Bitcoin boundary is simulated. All authorization, HTTP authentication,
@@ -590,8 +606,8 @@ async fn run_actual_iterations(
     }
     assert_eq!(op.get_message_to_sign().len(), 2);
     assert!(complete(&snapshot.nonces, 2, 2));
-    let own_b = serde_json::from_slice(&pending_b).unwrap();
-    assert!(contains_batch(&snapshot.nonces, &own_b, 1).unwrap());
+    let own_b: BTreeMap<usize, NoncePair> = serde_json::from_slice(&pending_b).unwrap();
+    assert!(contains_batch(&snapshot.nonces, &own_b, 1, |pair| &pair.nonce).unwrap());
     if lose_acks {
         use std::sync::atomic::Ordering;
         let posts = coordinator.faults.shares.load(Ordering::SeqCst);
@@ -755,7 +771,7 @@ async fn run_actual_iterations(
             bitcoin::secp256k1::schnorr::Signature::from_slice(&witness[0][..64]).unwrap();
         secp.verify_schnorr(
             &signature,
-            &bitcoin::secp256k1::Message::from_digest_slice(&message).unwrap(),
+            &bitcoin::secp256k1::Message::from_digest_slice(message).unwrap(),
             &output_key,
         )
         .unwrap();

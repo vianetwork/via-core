@@ -37,18 +37,19 @@ impl SessionOperation {
         }
     }
 
-    pub fn get_message_to_sign(&self) -> Vec<Vec<u8>> {
-        match self {
-            Self::Withdrawal(_, message, _) => message.clone(),
-        }
+    pub fn get_message_to_sign(&self) -> &[Vec<u8>] {
+        let Self::Withdrawal(_, messages, _) = self;
+        messages
     }
 
+    #[cfg(test)]
     pub fn get_unsigned_bridge_tx(&self) -> UnsignedBridgeTx {
         match self {
             Self::Withdrawal(unsigned_tx, _, _) => unsigned_tx.clone(),
         }
     }
 
+    #[cfg(test)]
     pub fn get_parent_transactions(&self) -> &[bitcoin::Transaction] {
         match self {
             Self::Withdrawal(_, _, parents) => parents,

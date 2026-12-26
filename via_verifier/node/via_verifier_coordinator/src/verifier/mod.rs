@@ -367,6 +367,14 @@ impl ViaWithdrawalVerifier {
         Ok(snapshot)
     }
 
+    async fn matches_domain(&self, wallet: &[u8], bound: &AdmittedContent) -> anyhow::Result<bool> {
+        Ok(bound.wallet == wallet
+            && bound.network == self.btc_client.get_network()
+            && bound.chain_id == self.withdrawal_session.chain_id().await?
+            && bound.participants == self.via_bridge_config.verifiers_pub_keys
+            && bound.tweak == self.verifier_config.bridge_address_merkle_root)
+    }
+
     async fn iteration(
         &mut self,
         owner: &mut Connection<'_, Verifier>,
@@ -390,11 +398,7 @@ impl ViaWithdrawalVerifier {
                 let recovered: anyhow::Result<()> = async {
                     let bound: AdmittedContent = bincode::deserialize(&record.content)?;
                     anyhow::ensure!(
-                        bound.wallet == wallet
-                            && bound.network == self.btc_client.get_network()
-                            && bound.chain_id == self.withdrawal_session.chain_id().await?
-                            && bound.participants == self.via_bridge_config.verifiers_pub_keys
-                            && bound.tweak == self.verifier_config.bridge_address_merkle_root,
+                        self.matches_domain(wallet, &bound).await?,
                         "Changed finalized recovery domain"
                     );
                     let operation: SessionOperation = bincode::deserialize(&bound.proposal)?;
@@ -425,12 +429,7 @@ impl ViaWithdrawalVerifier {
             .await?;
             snapshot = self.snapshot().await?;
         }
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.id != snapshot.round_id)
-        {
-            let old = self.live.take().unwrap();
+        if let Some(old) = self.live.take_if(|live| live.id != snapshot.round_id) {
             let record = owner
                 .via_withdrawal_dal()
                 .get_withdrawal_attempt(wallet, &old.id)
@@ -459,7 +458,7 @@ impl ViaWithdrawalVerifier {
             "Changed participant count"
         );
         let operation: SessionOperation = bincode::deserialize(&snapshot.session_op)?;
-        let messages = operation.get_message_to_sign();
+        let SessionOperation::Withdrawal(candidate, messages, _) = &operation;
         anyhow::ensure!(!messages.is_empty(), "Empty signing round");
         validate_transcript(&snapshot.nonces, messages.len(), snapshot.required_signers)?;
         validate_transcript(
@@ -476,11 +475,7 @@ impl ViaWithdrawalVerifier {
             anyhow::ensure!(
                 record.content == snapshot.authorized_content
                     && bound.proposal == snapshot.session_op
-                    && bound.wallet == wallet
-                    && bound.chain_id == self.withdrawal_session.chain_id().await?
-                    && bound.network == self.btc_client.get_network()
-                    && bound.participants == self.via_bridge_config.verifiers_pub_keys
-                    && bound.tweak == self.verifier_config.bridge_address_merkle_root,
+                    && self.matches_domain(wallet, &bound).await?,
                 "Changed admitted context"
             );
             (record, bound.expected)
@@ -510,7 +505,7 @@ impl ViaWithdrawalVerifier {
                     &snapshot.round_id,
                     &content,
                     &admitted.expected,
-                    &operation.get_unsigned_bridge_tx().utxos,
+                    &candidate.utxos,
                 )
                 .await?;
             (record, admitted.expected)
@@ -580,7 +575,9 @@ impl ViaWithdrawalVerifier {
         let nonce_bytes = &live.public_nonces;
         let own_nonces: BTreeMap<usize, NoncePair> = serde_json::from_slice(nonce_bytes)?;
         let index = self.signer_index()?;
-        if !contains_batch(&snapshot.nonces, &own_nonces, index)? {
+        if !contains_batch(&snapshot.nonces, &own_nonces, index, |pair| &pair.nonce)
+            .context("Coordinator substituted local nonce")?
+        {
             self.admit_submission(owner, wallet, None).await?;
             self.request(
                 "POST",
@@ -598,14 +595,9 @@ impl ViaWithdrawalVerifier {
         }
         // Decode and receive the full transcript before making signing risk durable.
         // Invalid public data must not strand an otherwise unsigned reservation.
-        let signers = self
-            .live
-            .as_mut()
-            .unwrap()
-            .signers
-            .as_mut()
-            .context("Round nonce already consumed")?;
-        for (input, signer) in signers.iter_mut().enumerate() {
+        let signers = &mut self.live.as_mut().unwrap().signers;
+        let active = signers.as_mut().context("Round nonce already consumed")?;
+        for (input, signer) in active.iter_mut().enumerate() {
             for (other, nonce) in &snapshot.nonces[&input] {
                 if *other != index {
                     signer.receive_nonce(
@@ -625,13 +617,7 @@ impl ViaWithdrawalVerifier {
             .via_withdrawal_dal()
             .mark_withdrawal_may_have_signed(wallet, &snapshot.round_id, &record.content)
             .await?;
-        let mut signers = self
-            .live
-            .as_mut()
-            .unwrap()
-            .signers
-            .take()
-            .context("Round nonce already consumed")?;
+        let mut signers = signers.take().context("Round nonce already consumed")?;
         let mut shares = BTreeMap::new();
         for (input, signer) in signers.iter_mut().enumerate() {
             shares.insert(
@@ -665,20 +651,13 @@ impl ViaWithdrawalVerifier {
             "Coordinator changed signed nonce transcript"
         );
         let index = self.signer_index()?;
-        let mut submitted = true;
-        for (input, pair) in &cached.shares {
-            match snapshot.signatures.get(input).and_then(|m| m.get(&index)) {
-                Some(value) => {
-                    anyhow::ensure!(value == &pair.signature, "Coordinator changed cached share")
-                }
-                None => submitted = false,
-            }
-        }
-        if !submitted {
+        if !contains_batch(&snapshot.signatures, &cached.shares, index, |pair| &pair.signature)
+            .context("Coordinator changed cached share")?
+        {
             let pending = PendingShares { snapshot, cached, expected };
             return self.admit_submission(owner, wallet, Some(pending)).await;
         }
-        let messages = operation.get_message_to_sign();
+        let SessionOperation::Withdrawal(candidate, messages, _) = operation;
         if !complete(
             &snapshot.signatures,
             messages.len(),
@@ -686,7 +665,7 @@ impl ViaWithdrawalVerifier {
         ) {
             return Ok(());
         }
-        let mut transaction = operation.get_unsigned_bridge_tx().tx;
+        let mut transaction = candidate.tx.clone();
         for (input, message) in messages.iter().enumerate() {
             let nonces = snapshot.nonces[&input]
                 .iter()
@@ -756,7 +735,8 @@ impl ViaWithdrawalVerifier {
             return Ok(());
         }
         let transaction: Transaction = bitcoin::consensus::deserialize(bytes)?;
-        let authorized = operation.get_unsigned_bridge_tx().tx;
+        let SessionOperation::Withdrawal(candidate, ..) = operation;
+        let authorized = &candidate.tx;
         anyhow::ensure!(
             transaction.version == authorized.version
                 && transaction.lock_time == authorized.lock_time
@@ -812,16 +792,19 @@ fn complete(transcript: &PublicTranscript, inputs: usize, signers: usize) -> boo
             .values()
             .all(|values| values.len() == signers && values.keys().copied().eq(0..signers))
 }
-fn contains_batch(
+
+// A missing input permits replay only if every contribution already present matches.
+fn contains_batch<T>(
     transcript: &PublicTranscript,
-    own: &BTreeMap<usize, NoncePair>,
+    own: &BTreeMap<usize, T>,
     signer: usize,
+    encoded: impl Fn(&T) -> &str,
 ) -> anyhow::Result<bool> {
     let mut present = true;
     for (input, pair) in own {
         match transcript.get(input).and_then(|values| values.get(&signer)) {
             Some(value) => {
-                anyhow::ensure!(value == &pair.nonce, "Coordinator substituted local nonce")
+                anyhow::ensure!(value == encoded(pair), "Contribution differs at input {input}")
             }
             None => present = false,
         }

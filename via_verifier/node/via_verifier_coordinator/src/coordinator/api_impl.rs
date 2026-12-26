@@ -14,7 +14,7 @@ use crate::{
     auth::{digest, random_id},
     metrics::{SigningSizeLabel, SigningSizeStage, METRICS},
     transport,
-    types::{NoncePair, PartialSignaturePair, SigningSession},
+    types::{AdmittedContent, NoncePair, PartialSignaturePair, SessionOperation, SigningSession},
     utils::{decode_nonce, decode_signature, seconds_since_epoch},
 };
 
@@ -25,14 +25,17 @@ fn ok_json<T: serde::Serialize>(data: T) -> Result<Response<String>, ApiError> {
         .map_err(|e| ApiError::InternalServerError(e.to_string()))
 }
 
-fn check_round(session: &SigningSession, auth: &AuthenticatedRequest) -> Result<usize, ApiError> {
+fn round_messages<'a>(
+    session: &'a SigningSession,
+    auth: &AuthenticatedRequest,
+) -> Result<&'a [Vec<u8>], ApiError> {
     if session.round_id != auth.binding.round || session.content_hash != auth.binding.content {
         return Err(ApiError::BadRequest("Stale or substituted round".into()));
     }
     session
         .session_op
         .as_ref()
-        .map(|op| op.get_message_to_sign().len())
+        .map(SessionOperation::get_message_to_sign)
         .ok_or_else(|| ApiError::BadRequest("No active round".into()))
 }
 
@@ -46,6 +49,10 @@ fn check_batch<T>(batch: &BTreeMap<usize, T>, count: usize) -> Result<(), ApiErr
 }
 
 impl RestApi {
+    fn participants(&self) -> Vec<String> {
+        self.state.verifiers_pub_keys.iter().map(ToString::to_string).collect()
+    }
+
     pub async fn new_session(
         State(this): State<Arc<Self>>,
         Extension(auth): Extension<AuthenticatedRequest>,
@@ -58,36 +65,24 @@ impl RestApi {
             ));
         }
         let _creation = this.creation.lock().await;
-        let current = this.state.signing_session.read().await.clone();
-        if auth.binding.round != current.round_id || auth.binding.content != current.content_hash {
-            return Err(ApiError::BadRequest("Stale session creation".into()));
-        }
-        if let Some(operation) = current.session_op.as_ref() {
-            // An unfinished round has no wall-clock expiry: slow peers and fee-admission
-            // retries must retain its public transcript and existing exposure reservations.
-            // Only the session owner's positive payment observation permits advancement;
-            // a no-inclusion observation still leaves exact-byte recovery and holds intact.
-            if this
-                .session_manager
-                .is_session_in_progress(operation)
-                .await?
+        let current_txid = {
+            let session = this.state.signing_session.read().await;
+            if auth.binding.round != session.round_id
+                || auth.binding.content != session.content_hash
             {
+                return Err(ApiError::BadRequest("Stale session creation".into()));
+            }
+            session.session_op.as_ref().map(|SessionOperation::Withdrawal(tx, ..)| tx.txid)
+        };
+        let authorizer = this.session_manager.withdrawal()?;
+        if let Some(txid) = current_txid {
+            // Only a payment observation permits advancement, even if a peer is slow.
+            // An observation without inclusion still leaves exact-byte recovery and holds intact.
+            if !authorizer.has_observation(txid).await? {
                 return ok_json("");
             }
         }
         {
-            let authorizer = this
-                .session_manager
-                .sessions
-                .get(&crate::types::SessionType::Withdrawal)
-                .and_then(|session| {
-                    session
-                        .as_any()
-                        .downcast_ref::<crate::sessions::withdrawal::WithdrawalSession>()
-                })
-                .ok_or_else(|| {
-                    ApiError::InternalServerError("Missing withdrawal authorizer".into())
-                })?;
             let wallet = authorizer.wallet_script().await?;
             let records = this
                 .master_connection_pool
@@ -97,7 +92,7 @@ impl RestApi {
                 .list_recoverable_withdrawal_attempts(&wallet)
                 .await?;
             for record in records {
-                let bound: crate::types::AdmittedContent =
+                let bound: AdmittedContent =
                     bincode::deserialize(&record.content).map_err(anyhow::Error::from)?;
                 let operation =
                     bincode::deserialize(&bound.proposal).map_err(anyhow::Error::from)?;
@@ -111,13 +106,7 @@ impl RestApi {
                 if bound.wallet != wallet
                     || bound.network != this.network
                     || bound.chain_id != authorizer.chain_id().await?
-                    || bound.participants
-                        != this
-                            .state
-                            .verifiers_pub_keys
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
+                    || bound.participants != this.participants()
                     || bound.tweak != this.config.bridge_address_merkle_root
                 {
                     return Err(ApiError::BadRequest(
@@ -168,30 +157,13 @@ impl RestApi {
         let mut next = SigningSession::default();
         if let Some(op) = this.session_manager.get_next_session().await? {
             next.round_id = random_id();
-            let session = this
-                .session_manager
-                .sessions
-                .get(&crate::types::SessionType::Withdrawal)
-                .and_then(|session| {
-                    session
-                        .as_any()
-                        .downcast_ref::<crate::sessions::withdrawal::WithdrawalSession>()
-                })
-                .ok_or_else(|| {
-                    ApiError::InternalServerError("Missing withdrawal authorizer".into())
-                })?;
-            let expected = session.authorize_withdrawal(&op).await?;
-            let authorized = crate::types::AdmittedContent {
+            let expected = authorizer.authorize_withdrawal(&op).await?;
+            let authorized = AdmittedContent {
                 proposal: op.to_bytes(),
                 network: this.network,
-                chain_id: session.chain_id().await?,
-                wallet: session.wallet_script().await?,
-                participants: this
-                    .state
-                    .verifiers_pub_keys
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
+                chain_id: authorizer.chain_id().await?,
+                wallet: authorizer.wallet_script().await?,
+                participants: this.participants(),
                 tweak: this.config.bridge_address_merkle_root.clone(),
                 expected,
             };
@@ -207,8 +179,7 @@ impl RestApi {
                 tracing::warn!(round = %hex::encode(next.round_id), "Signing admission refused: {error:#}");
                 return Err(ApiError::SigningRoundTooLarge);
             }
-            let crate::types::SessionOperation::Withdrawal(candidate, ..) =
-                next.session_op.as_ref().unwrap();
+            let SessionOperation::Withdrawal(candidate, ..) = next.session_op.as_ref().unwrap();
             this.master_connection_pool
                 .connection()
                 .await?
@@ -230,13 +201,15 @@ impl RestApi {
         State(this): State<Arc<Self>>,
         Extension(auth): Extension<AuthenticatedRequest>,
     ) -> Result<Response, ApiError> {
-        let session = this.state.signing_session.read().await.clone();
-        let snapshot =
-            transport::snapshot(&session, this.state.verifiers_pub_keys.len(), auth.transport)?;
+        let snapshot = {
+            let session = this.state.signing_session.read().await;
+            transport::snapshot(&session, this.state.verifiers_pub_keys.len(), auth.transport)?
+        };
+        let round_id = snapshot.round_id;
         let body = transport::encode_snapshot(snapshot, auth.transport).map_err(|error| {
             METRICS.signing_size_refusals[&SigningSizeLabel { stage: SigningSizeStage::Serving }]
                 .inc();
-            tracing::warn!(round = %hex::encode(session.round_id), "Retained signing round unservable: {error:#}");
+            tracing::warn!(round = %hex::encode(round_id), "Retained signing round unservable: {error:#}");
             ApiError::SigningRoundUnservable
         })?;
         let mut response = Response::new(axum::body::Body::from(body));
@@ -250,7 +223,7 @@ impl RestApi {
         Json(batch): Json<BTreeMap<usize, NoncePair>>,
     ) -> Result<Response<String>, ApiError> {
         let mut session = this.state.signing_session.write().await;
-        let count = check_round(&session, &auth)?;
+        let count = round_messages(&session, &auth)?.len();
         check_batch(&batch, count)?;
         let mut decoded = Vec::with_capacity(count);
         for (input, pair) in batch {
@@ -285,16 +258,10 @@ impl RestApi {
         Json(batch): Json<BTreeMap<usize, PartialSignaturePair>>,
     ) -> Result<Response<String>, ApiError> {
         let mut session = this.state.signing_session.write().await;
-        let count = check_round(&session, &auth)?;
-        check_batch(&batch, count)?;
-        let messages = session.session_op.as_ref().unwrap().get_message_to_sign();
-        let pubkeys: Vec<_> = this
-            .state
-            .verifiers_pub_keys
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let mut decoded = Vec::with_capacity(count);
+        let messages = round_messages(&session, &auth)?;
+        check_batch(&batch, messages.len())?;
+        let pubkeys = this.participants();
+        let mut decoded = Vec::with_capacity(messages.len());
         for (input, pair) in batch {
             if pair.signer_index != auth.signer {
                 return Err(ApiError::Unauthorized("Signer attribution mismatch".into()));
