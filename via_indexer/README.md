@@ -54,7 +54,9 @@ repairs exist, downgrade is blocked. An older image can lose evidence.
 
 The migration owner needs permission to create a schema. Rehearse startup and publication as the writer. It needs
 `READ COMMITTED` to see the last writer's commit after waiting for the lock, `USAGE` on both schemas and their
-sequences, and `SELECT` on both `history_effects` views.
+sequences, and `SELECT` on both `history_effects` views. Startup now uses the same Bitcoin RPC endpoint as the reader.
+Verify that endpoint can read historical transactions and blocks. Check `statement_timeout` against a full audit and
+`idle_in_transaction_session_timeout` against the time spent waiting for Bitcoin during a scan.
 
 | Tables                                                       | Writer privileges                      |
 | ------------------------------------------------------------ | -------------------------------------- |
@@ -100,7 +102,7 @@ Verify that a person receives both a failed-start alert and a stalled-reader ale
 
 ```sql
 SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, stopped, updated_at
-FROM indexer_metadata
+FROM public.indexer_metadata
 WHERE module = 'l1_indexer';
 ```
 
@@ -127,8 +129,8 @@ SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_fro
             AND r.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target
             AND (NOT p.rebuild OR r.last_indexer_l1_block >= p.replay_from)) IS TRUE
        END AS replay_matches
-FROM history_repairs p
-LEFT JOIN indexer_metadata m USING (module)
+FROM public.history_repairs p
+LEFT JOIN public.indexer_metadata m USING (module)
 LEFT JOIN via_history_rebuild.indexer_metadata r USING (module)
 WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
 ```
@@ -168,7 +170,7 @@ Run this read-only query on the history database.
 
 ```sql
 SELECT role, count(*) AS undated_wallets
-FROM via_wallets
+FROM public.via_wallets
 WHERE l1_block_number <= 0
 GROUP BY role;
 ```
