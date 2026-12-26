@@ -192,10 +192,11 @@ macro_rules! inscription_manager {
                     Some(row) => self.inscriber.restore_request(request, row)?,
                     None => self.prepare(storage, request).await?,
                 };
+                let check_tip = || self.inscriber.verified_tip(saved);
                 let mut indexer = storage.via_indexer_dal();
-                let (mut tx, height) = indexer.admit_inscription(
-                    saved, &wallets, self.watch_confirmations, self.inscriber.verified_tip(saved),
-                ).await?;
+                let (mut tx, height) = indexer
+                    .admit_inscription(saved, &wallets, self.watch_confirmations, check_tip())
+                    .await?;
                 // A competing sender may have saved a pair, or a proof replacement removed this vote.
                 if !matches!(tx.$dal().next_inscription().await?,
                     Some((r, h)) if r == *request && h.as_ref() == history
@@ -224,9 +225,9 @@ macro_rules! inscription_manager {
 
                 // The proof can be replaced while Bitcoin handles the commit.
                 // Recheck before publishing the reveal and keep the lock through the handoff.
-                let (mut tx, _) = indexer.admit_inscription(
-                    saved, &wallets, self.watch_confirmations, self.inscriber.verified_tip(saved),
-                ).await?;
+                let (mut tx, _) = indexer
+                    .admit_inscription(saved, &wallets, self.watch_confirmations, check_tip())
+                    .await?;
                 if !matches!(tx.$dal().next_inscription().await?,
                     Some((r, Some(row))) if r == *request && row.id == attempt
                 ) {

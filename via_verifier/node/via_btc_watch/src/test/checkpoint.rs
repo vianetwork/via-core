@@ -695,6 +695,21 @@ async fn recovery_above_lagging_cursor_imports_the_previously_skipped_proof() ->
     Ok(())
 }
 
+async fn assert_gap_discarded(
+    watcher: &mut VerifierBtcWatch,
+    storage: &mut Connection<'_, Verifier>,
+    expected: &str,
+) -> anyhow::Result<()> {
+    let error = watcher.loop_iteration(storage).await.unwrap_err();
+    assert!(
+        matches!(&error, MessageProcessorError::Internal(err) if format!("{err:#}").contains(expected)),
+        "{error:#}"
+    );
+    assert!(!watcher.proofs_paused);
+    assert_eq!(storage.via_indexer_dal().watch_positions().await?.unwrap().payments, None);
+    assert_progress(storage, 1, None).await
+}
+
 #[tokio::test]
 async fn a_proof_gap_on_a_branch_the_detector_rejected_does_not_pause_retries() -> anyhow::Result<()>
 {
@@ -703,14 +718,7 @@ async fn a_proof_gap_on_a_branch_the_detector_rejected_does_not_pause_retries() 
     let (pool, mut storage) = fixture.seeded_store(1).await?;
     let mut watcher = fixture.watcher(pool)?;
     fixture.add_block(2, Some((3, H256::repeat_byte(3), H256::repeat_byte(2))));
-    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(
-        matches!(&error, MessageProcessorError::Internal(err) if format!("{err:#}").contains("disagree at block 2")),
-        "{error:#}"
-    );
-    assert!(!watcher.proofs_paused);
-    assert_eq!(storage.via_indexer_dal().watch_positions().await?.unwrap().payments, None);
-    assert_progress(&mut storage, 1, None).await?;
+    assert_gap_discarded(&mut watcher, &mut storage, "disagree at block 2").await?;
     fixture.chain.lock().unwrap().canonical.insert(2, original);
     watcher.loop_iteration(&mut storage).await?;
     assert_progress(&mut storage, 2, Some((1, 1))).await
@@ -736,14 +744,8 @@ async fn a_discarded_proof_gap_does_not_pause_the_next_scan() -> anyhow::Result<
     })?;
     fixture.client = bitcoin_chain::regtest_client(&server.url("watcher"));
     let mut watcher = fixture.watcher(pool)?;
-    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(
-        matches!(&error, MessageProcessorError::Internal(err) if format!("{err:#}").contains(&format!("Bitcoin block {fork} replaced"))),
-        "{error:#}"
-    );
-    assert!(!watcher.proofs_paused);
-    assert_eq!(storage.via_indexer_dal().watch_positions().await?.unwrap().payments, None);
-    assert_progress(&mut storage, 1, None).await?;
+    assert_gap_discarded(&mut watcher, &mut storage, &format!("Bitcoin block {fork} replaced"))
+        .await?;
     storage.via_l1_block_dal().delete_l1_blocks(4).await?;
     fixture.sync_headers(&mut storage).await?;
     watcher.loop_iteration(&mut storage).await?;
