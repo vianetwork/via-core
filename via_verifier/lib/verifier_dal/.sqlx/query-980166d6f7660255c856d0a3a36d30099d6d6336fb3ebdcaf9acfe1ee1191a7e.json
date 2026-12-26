@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                is_finalized,\n                l1_batch_status,\n                proof_l1_block_number,\n                source_l1_block_number\n            FROM\n                via_votable_transactions\n            WHERE\n                id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_finalized",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "l1_batch_status",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "proof_l1_block_number",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "source_l1_block_number",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "980166d6f7660255c856d0a3a36d30099d6d6336fb3ebdcaf9acfe1ee1191a7e"
+}

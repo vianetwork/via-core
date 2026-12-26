@@ -17,7 +17,7 @@ use crate::{
 
 mod scan;
 mod wallets;
-pub use scan::ScannedBlocks;
+pub use scan::{ScannedBlocks, UpgradeScanMode};
 pub mod withdrawal;
 
 /// Controls withdrawal provenance work independently of deposit and system-message ingestion.

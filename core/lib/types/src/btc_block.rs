@@ -18,9 +18,9 @@ impl BitcoinBlock {
         ReplacedBlock(self).into()
     }
 
-    pub fn check_detector(self, recorded: Option<String>) -> anyhow::Result<()> {
+    pub fn check_detector(self, recorded: &str) -> anyhow::Result<()> {
         ensure!(
-            recorded.is_some_and(|hash| hash.parse::<BlockHash>().ok() == Some(self.hash)),
+            recorded.parse::<BlockHash>().ok() == Some(self.hash),
             "Bitcoin detector and reader disagree at block {} ({}). Retry after header synchronization.",
             self.height,
             self.hash

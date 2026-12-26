@@ -100,6 +100,8 @@ impl ViaVerifierReorgDetector {
         mut storage: Connection<'_, Verifier>,
     ) -> anyhow::Result<Option<DetectedReorg>> {
         if let Some((height, batch)) = storage.via_l1_block_dal().has_reorg_in_progress().await? {
+            // A reader may have committed the marker, or the detector may have restarted.
+            METRICS.reorg_data[&ReorgInfo::StartBlock].set(height as usize);
             tracing::debug!(height, batch, "Reorg in progress. Waiting for external recovery");
             return Ok(None);
         }
@@ -118,7 +120,12 @@ impl ViaVerifierReorgDetector {
                 let replaced = err.downcast::<ReplacedBlock>()?;
                 ViaIndexerDal::commit_displacement(storage, replaced.0).await?;
                 tracing::error!("{replaced}");
-                Ok(None)
+                let start_block = i64::from(replaced.0.height);
+                Ok(Some(DetectedReorg {
+                    kind: ReorgKind::Hard,
+                    start_block,
+                    end_block: height.max(start_block),
+                }))
             }
             Ok(HeaderUpdate::Append(blocks)) => {
                 for (number, hash) in blocks {
@@ -128,7 +135,9 @@ impl ViaVerifierReorgDetector {
                 Ok(None)
             }
             Ok(HeaderUpdate::ReplacedFrom { height: start, displaced }) => {
-                let result = Self::record_reorg(storage, start, height).await.map(Some);
+                let affects_saved = saved.is_some_and(|s| start <= i64::from(s.through().height));
+                let result =
+                    Self::record_reorg(storage, start, height, affects_saved).await.map(Some);
                 match displaced {
                     Some(block) => result.context(ReplacedBlock(block)),
                     None => result,
@@ -141,6 +150,7 @@ impl ViaVerifierReorgDetector {
         mut storage: Connection<'_, Verifier>,
         start_block: i64,
         end_block: i64,
+        affects_saved: bool,
     ) -> anyhow::Result<DetectedReorg> {
         // Publish the marker under the same gate as the last withdrawal admission check.
         storage.via_indexer_dal().lock_withdrawal_invalidation().await?;
@@ -152,17 +162,15 @@ impl ViaVerifierReorgDetector {
         let affected = deposit.into_iter().chain(source).min();
         let pending = storage.via_transactions_dal().get_not_finalized_transactions(keep).await?;
         let batch = affected.unwrap_or_default();
-        let kind = if affected.is_none() && pending == 0 {
+        storage.via_l1_block_dal().insert_reorg_metadata(start_block, batch).await?;
+        storage.commit().await?;
+        let kind = if !affects_saved && affected.is_none() && pending == 0 {
             tracing::info!("Soft reorg detected: no transactions affected");
             ReorgKind::Soft
         } else {
-            tracing::warn!(
-                "Hard reorg detected: affects L1 batch {batch} and {pending} transactions"
-            );
+            tracing::warn!(batch, pending, affects_saved, "Bitcoin reorg requires reconciliation");
             ReorgKind::Hard
         };
-        storage.via_l1_block_dal().insert_reorg_metadata(start_block, batch).await?;
-        storage.commit().await?;
         Ok(DetectedReorg { kind, start_block, end_block })
     }
 }

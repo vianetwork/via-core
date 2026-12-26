@@ -7,6 +7,8 @@ pub enum InscriptionStage {
     Upgrade,
 }
 
+pub(crate) type ScanProgress = std::collections::HashMap<InscriptionStage, usize>;
+
 #[derive(Debug, Metrics)]
 #[metrics(prefix = "via_server_btc_watch")]
 pub struct ViaBtcWatcherMetrics {

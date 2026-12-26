@@ -113,6 +113,13 @@ impl ViaVerifierBlockReverter {
             return Err(replaced.into());
         }
         let keep = l1_block_number - 1;
+        let boundary = transaction
+            .via_l1_block_dal()
+            .recovery_boundary(keep, self.config.reorg_window())
+            .await?;
+        if boundary.block != saved.through() {
+            self.client.confirm_checkpoint(boundary).await?;
+        }
         transaction.via_l1_block_dal().delete_l1_blocks(keep).await?;
         transaction.via_l1_block_dal().delete_l1_reorg(keep).await?;
         transaction.commit().await?;

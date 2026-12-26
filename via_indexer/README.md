@@ -73,8 +73,10 @@ Verify that a person receives both a failed-start alert and a stalled-reader ale
 2. Run the read-only query below. Compare the saved height and hash with an independent Bitcoin node on the same
    network. History follows the tip. Investigate a scan position ahead of the tip, one that stays behind as new blocks
    arrive, or a different hash at the same height. A quiet period without payments is normal.
-3. For an RPC outage, check connectivity and transaction indexing. A running reader retries. For missing data or a
-   replaced block, preserve the four tables and escalate to the indexer maintainer.
+3. If the checkpoint check fails, the reader reports `NaN` for `via_verifier_btc_watch_current_block_number`. Its last
+   indexed height still comes from the store. Check RPC connectivity and transaction indexing. A running reader retries
+   an inconclusive check. For missing data or a replaced block, preserve the four tables and escalate to the indexer
+   maintainer. Let a pending stop write finish even if the original branch returns.
 4. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
 
 ```sql

@@ -164,10 +164,12 @@ impl ViaVerifier {
                     .with_context(|| {
                         format!("Missing, mismatched or uncovered proof inclusion for L1 batch {l1_batch_number}")
                     })?;
-                let opening = storage.via_indexer_dal().wallets_at(opening_height).await?;
                 anyhow::ensure!(
-                    opening.verifiers == wallets.verifiers
-                        && self.indexer.get_state().verifiers == wallets.verifiers,
+                    self.indexer.get_state().verifiers == wallets.verifiers
+                        && storage
+                            .via_votes_dal()
+                            .verifier_set_unchanged(opening_height, checkpoint.block.height)
+                            .await?,
                     "Bitcoin verifier set changed. Reconcile pending proofs before voting."
                 );
                 let proof = self.check_proof(storage, l1_batch_number, &mut raw_tx_id).await?;

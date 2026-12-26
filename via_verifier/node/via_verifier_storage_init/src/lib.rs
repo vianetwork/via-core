@@ -2,11 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 use bitcoin::blockdata::constants::genesis_block;
-use via_btc_client::{
-    bootstrap::ViaBootstrap,
-    client::{BitcoinClient, CheckpointStatus},
-    traits::BitcoinOps,
-};
+use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient, traits::BitcoinOps};
 use via_verifier_dal::{
     via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
     via_store_mode_dal::StoreMode,
@@ -51,6 +47,17 @@ pub async fn initialize_storage(
         );
     }
 
+    let period = config.poll_interval();
+    let result = resume_or_bootstrap(&pool, client, via_genesis_config, config).await;
+    ViaIndexerDal::confirm_startup_stop(&pool, period, result).await
+}
+
+async fn resume_or_bootstrap(
+    pool: &ConnectionPool<Verifier>,
+    client: Arc<BitcoinClient>,
+    via_genesis_config: ViaGenesisConfig,
+    config: ViaBtcWatchConfig,
+) -> anyhow::Result<SystemWallets> {
     let mut storage = pool.connection().await?;
     let mut tx = BTC_WATCH_OWNER.begin(&mut storage).await?;
     let position = tx.via_indexer_dal().read_checkpoint(MODULE).await?;
@@ -58,21 +65,9 @@ pub async fn initialize_storage(
         tx.via_protocol_versions_dal().latest_protocol_semantic_version().await?.is_some();
     let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
     if let Some(saved) = position {
-        let status =
-            client.check_restart(saved, &config, pending.map(|(height, _)| height)).await?;
-        if let CheckpointStatus::Replaced(block) = status {
-            ViaIndexerDal::commit_displacement(tx, block).await.with_context(|| {
-                format!(
-                    "Verifier stop at Bitcoin block {} unconfirmed. Reconcile before restart.",
-                    block.height
-                )
-            })?;
-            return Err(block.replaced());
-        }
+        let checked = client.check_restart(saved, &config, pending.map(|(height, _)| height)).await;
+        let wallets = ViaIndexerDal::resume_watch(tx, checked).await?;
         ensure!(initialized, "Missing verifier protocol version at the Bitcoin checkpoint");
-        tx.via_indexer_dal().ensure_watch_coverage(Some(saved.block.height)).await?;
-        let wallets = tx.via_indexer_dal().wallets_at(saved.block.height).await?;
-        tx.commit().await?;
         return Ok(wallets);
     }
 

@@ -9,7 +9,10 @@ use via_reorg::{scan_for_reorg, ReorgScan};
 use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
 
-use super::{chain::ActiveHeader, BitcoinClient};
+use super::{
+    chain::{checked_parent, ActiveHeader},
+    BitcoinClient,
+};
 
 #[derive(Debug, Default)]
 pub struct DetectorWindow {
@@ -75,16 +78,22 @@ impl Check<'_> {
             }
         };
         let raw = self.client.rpc.get_block_header_info(&hash).await?;
+        // An inactive saved block still proves its own parent, even on a detector's first poll.
+        if raw.confirmations == -1
+            && raw.hash == hash
+            && raw.height == height as usize
+            && self
+                .saved
+                .is_some_and(|s| [s.block, s.through()].contains(&BitcoinBlock { height, hash }))
+        {
+            self.observe(h - 1, checked_parent(&raw)?);
+        }
         let header = ActiveHeader::check(&raw, hash, Some(height))?;
         self.observe(h - 1, header.parent);
         self.observe(h, hash);
-        if let Some(next) = header.next {
+        if let Some(next) = header.checked_successor()? {
             self.observe(h + 1, next);
         }
-        ensure!(
-            (header.tip == height) == header.next.is_none(),
-            "Inconsistent Bitcoin successor at {height}"
-        );
         Ok(header)
     }
 

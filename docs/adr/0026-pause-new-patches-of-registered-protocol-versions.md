@@ -5,6 +5,20 @@ date: 2026-12-25
 
 # Pause a new patch of an already registered Via protocol version
 
+## Establish approval before comparing versions
+
+The main node and verifier require the proposal on the approval's Bitcoin chain by the end of the approval block. Either
+transaction can come first within that block. Use the same inclusion and witness checks as
+[bridge approvals](0023-check-bridge-proposals-at-the-approval-block.md). A missing or unmined proposal leaves the scan
+uncommitted. A proposal proved late is skipped. Keep its block as a dependency until the scan reaches it. Governance can
+approve the same proposal again after inclusion.
+
+Older readers could use an unmined proposal or one from a different branch. Before switching versions, reconcile the
+ordered approvals and installed versions on both nodes. A replay cannot undo an executed upgrade. External sync and
+payment history do not select local protocol upgrades, so a missing upgrade proposal does not stop those readers.
+
+## Compare with the registered version
+
 Via's upgrade transaction identifies the minor version. The verifier also keeps one execution record per minor. It
 cannot stage a newer patch of that version while retaining the identity of the executed upgrade.
 

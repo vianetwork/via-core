@@ -6,7 +6,7 @@ use anyhow::Context;
 use tokio::sync::watch;
 use via_btc_client::{
     client::CheckpointStatus,
-    indexer::{BitcoinInscriptionIndexer, WithdrawalScanMode},
+    indexer::{BitcoinInscriptionIndexer, UpgradeScanMode, WithdrawalScanMode},
 };
 use via_musig2::{transaction_builder::TransactionBuilder, types::TransactionBuilderConfig};
 use via_verifier_dal::{
@@ -209,10 +209,11 @@ impl VerifierBtcWatch {
         let rechecks_saved = end > height || !pending.is_empty();
         let mut owner = None;
         let mut tx = if rechecks_saved { owner.insert(tx).start_transaction().await? } else { tx };
+        let mut progress = metrics::ScanProgress::new();
         let staged: Result<_, MessageProcessorError> = async {
             tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet.as_bytes()).await?;
-            let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
             if end <= height {
+                let confirmed = self.reconcile_withdrawals(&mut tx, tip, pending).await?;
                 if confirmed > 0 {
                     // Detector rows may arrive between scans while fulfillment continues.
                     let through = tip.min(saved.through().height);
@@ -230,14 +231,23 @@ impl VerifierBtcWatch {
             }
 
             self.indexer.update_system_wallets(wallets);
-            let mut scan = self.indexer.scan(start, end).await?;
-            message_processors::process_upgrades(&mut tx, &scan.messages, self.indexer.client())
+            let mut scan = self.indexer.scan(start, end, UpgradeScanMode::Required).await?;
+            // Proof and vote writes require a matching source header, even after a sparse import.
+            tx.via_indexer_dal()
+                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
                 .await?;
+            message_processors::process_upgrades(
+                &mut tx,
+                std::mem::take(&mut scan.upgrades),
+                &mut progress,
+            )
+            .await?;
             let deposits = message_processors::store_deposits(&mut tx, &scan.messages).await?;
             let gap = match message_processors::process_verifier_messages(
                 &mut tx,
                 &scan.messages,
                 &mut self.indexer,
+                &mut progress,
             )
             .await
             {
@@ -250,10 +260,13 @@ impl VerifierBtcWatch {
                 Err(err) => return Err(err),
             };
 
+            // A replacement proof in this scan can invalidate a payment reaching maturity now.
+            let confirmed = if gap.is_none() {
+                self.reconcile_withdrawals(&mut tx, tip, pending).await?
+            } else {
+                0
+            };
             // A proof on a discarded fork must not pause the verifier until restart.
-            tx.via_indexer_dal()
-                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
-                .await?;
             let mut minimum_tip =
                 u64::from(scan.checkpoint.block.height) + self.config.block_confirmations;
             // Fulfillment records its accepted tip independently of scan depth.
@@ -288,6 +301,9 @@ impl VerifierBtcWatch {
             }
         }
         let (scanned, confirmed) = staged?;
+        for (stage, value) in progress {
+            METRICS.inscriptions_processed[&stage].set(value);
+        }
         METRICS.withdrawal_confirmed.inc_by(confirmed);
         let Some((scan, deposits)) = scanned else { return Ok(()) };
         let last = scan.checkpoint.block;

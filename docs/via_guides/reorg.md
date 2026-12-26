@@ -14,7 +14,8 @@ The reader saves a block's height and hash in the same transaction as the effect
 its approval matters even though the reader rejects it. For example, an approval in block 43 can be rejected because the
 proposal was mined in 44. If only 44 disappears, that decision loses its evidence. The reader keeps the furthest such
 dependency until its scan position reaches it. This dependency can be at the tip even for a reader that waits for
-confirmations.
+confirmations. This applies to bridge changes and, on the main node and verifier, protocol upgrades. A later proposal
+needs a new approval. If the proposal is unavailable or unmined, the reader waits for evidence and retries.
 
 ## What happens after a fork
 
@@ -22,18 +23,22 @@ confirmations.
   or if a scan cannot establish a single chain. A confirmed replacement of saved work takes precedence.
 - For a fork above the scan position and every saved dependency, the detector can discard unread headers after
   rechecking the retained chain. The main and external nodes handle this in the detector. The verifier uses its
-  reverter. Both paths require a marker with no affected batch. The first header mismatch can come after a gap. On main
-  and external nodes, any executed deposit above the scan position or at an unknown Bitcoin height blocks cleanup, even
-  before it belongs to a batch. For example, an external node may have executed a deposit from block 44 while its reader
-  is at 43. If only 45 changes, the Bitcoin reader stays paused until an operator reconciles the payment. The external
-  node can serve its API, but sync waits at the first L2 block that needs an unconfirmed deposit. A matching header for
-  44 alone cannot prove that the payment was in that block. Preserve the marker.
+  reverter. Both paths require a marker with no affected batch. Bitcoin must confirm the highest retained header within
+  the detector window. If none survives in that window, leave the marker in place and reconcile the store. The first
+  header mismatch can come after a gap. On main and external nodes, any executed deposit above the scan position or at
+  an unknown Bitcoin height blocks cleanup, even before it belongs to a batch. For example, an external node may have
+  executed a deposit from block 44 while its reader is at 43. If only 45 changes, the Bitcoin reader stays paused until
+  an operator reconciles the payment. The external node can serve its API, but sync waits at the first L2 block that
+  needs an unconfirmed deposit. A matching header for 44 alone cannot prove that the payment was in that block. Preserve
+  the marker.
 - If the fork reaches saved work, the reader stops advancing. The nodes keep a recovery marker in `via_l1_reorg`.
   History records a stop in its own database and exits when Bitcoin confirms a replacement. A restart cannot clear that
   stop. The running main node can still execute deposits already in its queue. Reconcile those deposits along with work
   that was already signed, sent or executed.
-- If the main server or a default external node finds a replacement of saved work on startup, the process exits. Its API
-  stays unavailable, as does the main server's sequencer. Check the recovery marker before planning a restart.
+- If the main server or a default external node finds a replacement of saved work on startup, the process exits after
+  saving the stop. Its API stays unavailable, as does the main server's sequencer. This includes starting the state
+  keeper on its own. If the marker write fails, initialization retries that write with the original evidence. Avoid
+  interrupting the process while the write is pending. A restart can miss a branch that Bitcoin has switched back from.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy
   row. Stop all previous writers before migration and arrange a separately reviewed upgrade.
 
@@ -77,9 +82,11 @@ for those proofs.
 ## Read-only checks
 
 On each main, external or verifier database, inspect the scan position and any recovery marker. The reader records a
-displaced block with batch number zero. On main and external nodes this can stop progress without changing the hard
-reorg gauge. Look for `Bitcoin reorg detection or recovery failed` in the detector logs. The verifier detector logs
-`Bitcoin reader stopped` after saving a replacement found on a failed check. Its reorg counters can stay flat.
+displaced block with batch number zero. That number alone cannot establish that recovery is safe. The main and external
+detectors set the hard reorg gauge when the marker reaches saved work or an executed deposit blocks cleanup. The
+verifier detector reports the start height again when it sees a pending marker. It counts a newly detected replacement
+once. A restart or a marker written by another component can therefore leave the counters flat. Check the database even
+if no counter changed.
 
 ```sql
 SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at

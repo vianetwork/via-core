@@ -32,11 +32,18 @@ async fn proofs(
     };
     let mut indexer =
         BitcoinInscriptionIndexer::new(fixture.client.clone(), Arc::new(fixture.wallets.clone()));
-    let scan = indexer.scan(start, saved.block.height + batches.len() as u32).await?;
+    let scan = indexer
+        .scan(
+            start,
+            saved.block.height + batches.len() as u32,
+            via_btc_client::indexer::UpgradeScanMode::Required,
+        )
+        .await?;
     assert_eq!(scan.messages.len(), batches.len());
-    process_verifier_messages(storage, &scan.messages, &mut indexer).await?;
+    let mut progress = crate::metrics::ScanProgress::new();
+    process_verifier_messages(storage, &scan.messages, &mut indexer, &mut progress).await?;
     if repeat {
-        process_verifier_messages(storage, &scan.messages, &mut indexer).await?;
+        process_verifier_messages(storage, &scan.messages, &mut indexer, &mut progress).await?;
     }
     Ok(())
 }
@@ -113,6 +120,28 @@ async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Resu
     assert!(matches!(result, Err(MessageProcessorError::ProofContinuityGap(_))));
     assert!(!storage.via_votes_dal().batch_exists(6).await?);
     verify_chain(&mut storage, 5).await
+}
+
+#[tokio::test]
+async fn replacing_a_verified_batch_cannot_orphan_an_executed_upgrade() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1)], false).await?;
+    vote(&mut storage, true).await?;
+    vote(&mut storage, true).await?;
+    let version = via_verifier_types::protocol_version::get_sequencer_version();
+    let mut versions = storage.via_protocol_versions_dal();
+    versions.save_protocol_version(version, &[1; 32], &[2; 32], &[3; 32], &[4; 32]).await?;
+    versions.mark_upgrade_as_executed(&[3; 32]).await?;
+    let err = proofs(&fixture, &mut storage, &[(2, 12, 1)], false).await.unwrap_err();
+    assert!(err.to_string().contains("executed protocol upgrade"), "{err:#}");
+    assert_eq!(
+        storage.via_votes_dal().get_last_batch_in_canonical_chain().await?,
+        Some((2, H256::repeat_byte(2).as_bytes().to_vec()))
+    );
+    assert_eq!(storage.via_votes_dal().get_last_finalized_l1_batch().await?, Some(2));
+    // Unverified descendants could not have executed that upgrade.
+    proofs(&fixture, &mut storage, &[(3, 3, 2), (3, 13, 2)], false).await?;
+    verify_chain(&mut storage, 3).await
 }
 
 #[tokio::test]

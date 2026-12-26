@@ -37,12 +37,13 @@ impl ViaBootstrap {
 
         let txid = Txid::from_str(bootstrap_txid)?;
         let mut branch = Branch::default();
-        let (_, message) = self
+        let (_, messages) = self
             .client
-            .mined_message(&mut branch, txid, None)
+            .mined_messages(&mut branch, txid, None)
             .await
             .context("Cannot verify Bitcoin bootstrap")?;
-        let Some(FullInscriptionMessage::SystemBootstrapping(state)) = message else {
+        let Some(FullInscriptionMessage::SystemBootstrapping(state)) = messages.into_iter().next()
+        else {
             anyhow::bail!("Invalid Bitcoin bootstrap message");
         };
 

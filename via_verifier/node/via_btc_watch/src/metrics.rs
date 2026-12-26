@@ -10,6 +10,8 @@ pub enum InscriptionStage {
     Vote,
 }
 
+pub(crate) type ScanProgress = std::collections::HashMap<InscriptionStage, usize>;
+
 #[derive(Debug, Metrics)]
 #[metrics(prefix = "via_verifier_btc_watch")]
 pub struct ViaVerifierBtcWatcherMetrics {

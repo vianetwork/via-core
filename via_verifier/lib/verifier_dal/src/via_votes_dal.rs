@@ -5,7 +5,7 @@ use zksync_db_connection::{
     error::DalResult,
     instrument::{InstrumentExt, Instrumented},
 };
-use zksync_types::H256;
+use zksync_types::{via_wallet::WalletRole, H256};
 
 use crate::{
     models::storage_vote::CanonicalChainStatus, Verifier, WITHDRAWAL_INVALIDATION_LOCK_KEY,
@@ -229,10 +229,29 @@ impl ViaVotesDal<'_, '_> {
         .fetch_one(self.storage)
         .await?;
 
-        let not_ok_votes = row.not_ok_votes.unwrap_or(0);
-        let ok_votes = row.ok_votes.unwrap_or(0);
-        let total_votes = row.total_votes.unwrap_or(0);
-        Ok((not_ok_votes, ok_votes, total_votes))
+        Ok((
+            row.not_ok_votes.unwrap_or_default(),
+            row.ok_votes.unwrap_or_default(),
+            row.total_votes.unwrap_or_default(),
+        ))
+    }
+
+    /// Comparing the endpoints would miss votes cast by a temporary verifier set.
+    pub async fn verifier_set_unchanged(&mut self, opening: u32, through: u32) -> DalResult<bool> {
+        sqlx::query_scalar(
+            "SELECT count(DISTINCT address) = 1
+             FROM via_wallets
+             WHERE role = $1 AND l1_block_number <= $3 AND l1_block_number >= (
+                 SELECT max(l1_block_number) FROM via_wallets
+                 WHERE role = $1 AND l1_block_number <= $2
+             )",
+        )
+        .bind(WalletRole::Verifier.to_string())
+        .bind(i64::from(opening))
+        .bind(i64::from(through))
+        .instrument("verifier_set_unchanged")
+        .fetch_one(self.storage)
+        .await
     }
 
     /// Marks the transaction as finalized if #ok_votes / #total_votes >= threshold.
@@ -246,7 +265,9 @@ impl ViaVotesDal<'_, '_> {
             r#"
             SELECT
                 is_finalized,
-                l1_batch_status
+                l1_batch_status,
+                proof_l1_block_number,
+                source_l1_block_number
             FROM
                 via_votable_transactions
             WHERE
@@ -265,6 +286,20 @@ impl ViaVotesDal<'_, '_> {
         // The verifier cannot finalize the block unless the zk verification has been successfully completed.
         if row.l1_batch_status.is_none() {
             return Ok(false);
+        }
+
+        // A later vote can reach quorum after the local verdict is already stored.
+        // The opening wallets authorize all messages in the same block.
+        if let (Some(proof), Some(last)) = (row.proof_l1_block_number, row.source_l1_block_number) {
+            let (Ok(proof), Ok(last)) = (u32::try_from(proof), u32::try_from(last)) else {
+                return Ok(false);
+            };
+            if proof == 0
+                || last < proof
+                || (last > proof && !self.verifier_set_unchanged(proof - 1, last - 1).await?)
+            {
+                return Ok(false);
+            }
         }
 
         let (not_ok_votes, ok_votes, _total_votes) = self.get_vote_count(id).await?;
@@ -843,6 +878,23 @@ impl ViaVotesDal<'_, '_> {
     }
 
     pub async fn delete_votable_transactions(&mut self, l1_batch_number: i64) -> DalResult<()> {
+        // Only bootstrap has a zero upgrade hash. The store does not say which verified
+        // batch executed a later upgrade, so deleting one could leave the wrong rules active.
+        let ambiguous: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM protocol_versions WHERE executed AND upgrade_tx_hash <> $1)
+                AND EXISTS (SELECT 1 FROM via_votable_transactions
+                            WHERE l1_batch_number > $2 AND l1_batch_status IS TRUE)",
+        )
+        .bind(H256::zero().as_bytes())
+        .bind(l1_batch_number)
+        .instrument("check_replaced_protocol_upgrade")
+        .fetch_one(self.storage)
+        .await?;
+        if ambiguous {
+            return Err(Instrumented::new("delete_votable_transactions").constraint_error(
+                anyhow::anyhow!("Cannot locate the executed protocol upgrade relative to batch {l1_batch_number}. Preserve the store and reconcile."),
+            ));
+        }
         sqlx::query_scalar!(
             r#"
             DELETE FROM via_votable_transactions 

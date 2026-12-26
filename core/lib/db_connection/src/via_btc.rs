@@ -112,6 +112,42 @@ macro_rules! bitcoin_checkpoint_queries {
             owner.commit().await.context(ReplacedBlock(block))
         }
 
+        pub async fn resume_watch(
+            mut owner: $crate::connection::Connection<'_, $db>,
+            checked: anyhow::Result<zksync_types::btc_block::ScanCheckpoint>,
+        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            use zksync_types::btc_block::ReplacedBlock;
+
+            let height = match checked {
+                Ok(saved) => saved.block.height,
+                Err(error) => {
+                    if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
+                        Self::commit_displacement(owner, block).await?;
+                    }
+                    return Err(error);
+                }
+            };
+            owner.via_indexer_dal().ensure_watch_coverage(Some(height)).await?;
+            let wallets = owner.via_indexer_dal().wallets_at(height).await?;
+            owner.commit().await?;
+            Ok(wallets)
+        }
+
+        // A failed initialization releases its connection before any retry, even for a singleton pool.
+        pub async fn confirm_startup_stop(
+            pool: &$crate::connection_pool::ConnectionPool<$db>,
+            period: std::time::Duration,
+            result: anyhow::Result<zksync_types::via_wallet::SystemWallets>,
+        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
+            use zksync_types::btc_block::ReplacedBlock;
+
+            let Err(error) = result else { return result };
+            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
+            let Some(&ReplacedBlock(block)) = unsaved else { return Err(error) };
+            Self::retry_displacement(pool, error, period, std::future::pending::<()>()).await?;
+            Err(block.replaced())
+        }
+
         // ReplacedBlock alone means persistence succeeded.
         // Nested DAL errors indicate failed writes or commits.
         // Rechecking Bitcoin risks missing displacement after branch restoration.
@@ -227,18 +263,18 @@ macro_rules! bitcoin_checkpoint_queries {
                         .await?,
                 );
             }
-            // Only the scanned endpoint must be present. Every stored ancestor in the overlap must agree.
-            let mut active = verified.iter();
-            let mut scanned = None;
-            for (height, hash) in rows {
-                let Some(block) = active.find(|b| i64::from(b.height) == height) else { break };
-                if *block == checkpoint.block {
-                    scanned = Some(hash);
-                } else {
-                    block.check_detector(Some(hash))?;
+            // The detector only appends. Fill gaps from verified bodies under the same lock as its writes.
+            // A proposal above the scan can prove ancestry but cannot supply a missing body.
+            let mut rows = rows.into_iter().peekable();
+            for block in verified {
+                let height = i64::from(block.height);
+                if let Some((_, hash)) = rows.next_if(|row| row.0 == height) {
+                    block.check_detector(&hash)?;
+                } else if block.height <= checkpoint.block.height {
+                    self.storage.via_l1_block_dal().insert_l1_block(height, block.hash.to_string()).await?;
                 }
             }
-            checkpoint.block.check_detector(scanned)?;
+            anyhow::ensure!(verified.contains(&checkpoint.block), "Missing verified Bitcoin scan endpoint");
             self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
             Ok(())
         }

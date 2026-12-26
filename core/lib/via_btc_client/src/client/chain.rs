@@ -48,7 +48,7 @@ impl ActiveCheckpoint {
             }
             let height = u32::try_from(number)?;
             let hash = path.at(height).context("Missing verified Bitcoin ancestor")?;
-            BitcoinBlock { height, hash }.check_detector(Some(recorded))?;
+            BitcoinBlock { height, hash }.check_detector(&recorded)?;
         }
         Ok(())
     }
@@ -93,7 +93,7 @@ pub(super) struct ActiveHeader {
     pub tip: u32,
 }
 
-fn checked_parent(raw: &GetBlockHeaderResult) -> anyhow::Result<BlockHash> {
+pub(super) fn checked_parent(raw: &GetBlockHeaderResult) -> anyhow::Result<BlockHash> {
     let header = Header {
         version: raw.version,
         prev_blockhash: raw.previous_block_hash.context("Missing Bitcoin parent")?,
@@ -121,6 +121,16 @@ impl ActiveHeader {
         let tip =
             height.checked_add(raw.confirmations as u32 - 1).context("Bitcoin tip overflow")?;
         Ok(Self { block: BitcoinBlock { height, hash }, parent, next: raw.next_block_hash, tip })
+    }
+
+    // The parent is committed by the header, but the successor is a separate claim about the active tip.
+    pub(super) fn checked_successor(&self) -> anyhow::Result<Option<BlockHash>> {
+        let height = self.block.height;
+        ensure!(
+            (self.tip == height) == self.next.is_none(),
+            "Inconsistent Bitcoin successor at {height}"
+        );
+        Ok(self.next)
     }
 }
 
@@ -155,7 +165,7 @@ impl BitcoinClient {
         saved: ScanCheckpoint,
         config: &zksync_config::ViaBtcWatchConfig,
         first_replaced: Option<i64>,
-    ) -> anyhow::Result<CheckpointStatus> {
+    ) -> anyhow::Result<ScanCheckpoint> {
         if let Some(height) = first_replaced {
             saved.ensure_unaffected(height)?;
         }
@@ -164,7 +174,10 @@ impl BitcoinClient {
             !config.restart_indexing || config.start_l1_block_number == height,
             "Cannot move Bitcoin checkpoint {height} by height alone. Preserve the store and reconcile."
         );
-        self.check_checkpoint(saved).await
+        match self.check_checkpoint(saved).await? {
+            CheckpointStatus::Active(_) => Ok(saved),
+            CheckpointStatus::Replaced(block) => Err(block.replaced()),
+        }
     }
 
     /// Missing evidence pauses the reader. A different active block proves displacement.
@@ -284,7 +297,8 @@ impl Branch {
 
     fn observe_header(&mut self, header: &ActiveHeader) -> anyhow::Result<()> {
         self.observe_link(header.block, header.parent)?;
-        if let Some((height, hash)) = header.block.height.checked_add(1).zip(header.next) {
+        if let Some(hash) = header.checked_successor()? {
+            let height = header.block.height + 1;
             self.observe(BitcoinBlock { height, hash })?;
         }
         // A shorter tip can invalidate admission even when every hash in this reply matches.
@@ -383,10 +397,7 @@ impl BitcoinClient {
             Some(hash) => BitcoinBlock { height, hash },
             None => self.block_at(height).await?,
         };
-        let body = self.checked_block(block.hash).await?;
-        let parent = BitcoinBlock { height: last.height, hash: body.header.prev_blockhash };
-        branch.observe(parent).with_context(|| format!("Bitcoin parent changed at {height}"))?;
-        branch.observe(block)?;
+        let body = self.checked_block(branch, block).await?;
         if branch.detector_tip.is_some() {
             branch.verified.push(block);
         }
@@ -431,26 +442,52 @@ impl BitcoinClient {
     // The transaction ID omits witness data, including the proposed wallet addresses.
     // Adapted from Via's block checks (verify parents separately when linking blocks across a scan).
     // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_client/src/traits.rs#L151-L164
-    async fn checked_block(&self, hash: BlockHash) -> anyhow::Result<Block> {
+    async fn checked_block(
+        &self,
+        branch: &mut Branch,
+        expected: BitcoinBlock,
+    ) -> anyhow::Result<Block> {
+        let BitcoinBlock { height, hash } = expected;
         let block = self.rpc.get_block_by_hash(&hash).await?;
+        ensure!(block.block_hash() == hash, "Invalid Bitcoin block body for {hash}");
+        // A bad body cannot undo a replacement already proved by the header.
+        branch
+            .observe_link(expected, block.header.prev_blockhash)
+            .with_context(|| format!("Bitcoin parent changed at {height}"))?;
+        // rust-bitcoin skips the commitment check if every witness was stripped.
+        // A BIP141 commitment in the coinbase still requires the reserved value.
+        let stripped = block.coinbase().is_some_and(|tx| {
+            tx.input.iter().all(|i| i.witness.is_empty())
+                && tx.output.iter().any(|o| {
+                    let script = o.script_pubkey.as_bytes();
+                    script.len() >= 38 && script.starts_with(b"\x6a\x24\xaa\x21\xa9\xed")
+                })
+        });
         ensure!(
-            block.block_hash() == hash
-                && block.check_merkle_root()
-                && block.check_witness_commitment(),
+            !stripped && block.check_merkle_root() && block.check_witness_commitment(),
             "Invalid Bitcoin block body for {hash}"
         );
         Ok(block)
     }
 
+    /// Verify a single inscription for a consumer that checks the inclusion against its own headers.
+    pub async fn mined_inscription(
+        &self,
+        txid: Txid,
+    ) -> anyhow::Result<(BitcoinBlock, Option<FullInscriptionMessage>)> {
+        let (block, messages) = self.mined_messages(&mut Branch::default(), txid, None).await?;
+        Ok((block, messages.into_iter().next()))
+    }
+
     // Parse mined bytes because transaction lookup alone proves neither inclusion nor witness identity.
     // Adapted from Via's transaction lookup (compare witness IDs to catch a changed proposal).
     // https://github.com/vianetwork/via-core/blob/22fdb5bf9fd695f1885da94737cbf38ad0d3a24d/core/lib/via_btc_client/src/client/mod.rs#L52-L93
-    pub(crate) async fn mined_message(
+    pub(crate) async fn mined_messages(
         &self,
         branch: &mut Branch,
         txid: Txid,
         approval: Option<&Block>,
-    ) -> anyhow::Result<(BitcoinBlock, Option<FullInscriptionMessage>)> {
+    ) -> anyhow::Result<(BitcoinBlock, Vec<FullInscriptionMessage>)> {
         // Release the verbose transaction before fetching its block.
         let (source, wtxid) = {
             let info = self.rpc.get_raw_transaction_info(&txid).await?;
@@ -465,7 +502,7 @@ impl BitcoinClient {
         let block = match approval {
             Some(body) if body.block_hash() == hash => body,
             _ => {
-                fetched = self.checked_block(hash).await?;
+                fetched = self.checked_block(branch, inclusion).await?;
                 &fetched
             }
         };
@@ -476,13 +513,11 @@ impl BitcoinClient {
             .context("Transaction missing from the reported block")?;
         ensure!(tx.compute_wtxid() == wtxid, "Transaction witness differs from block {hash}");
         let height = inclusion.height;
-        let message = MessageParser::new(self.get_network())
-            .parse_system_transaction(tx, height, None)
-            .into_iter()
-            .next();
+        let messages =
+            MessageParser::new(self.get_network()).parse_system_transaction(tx, height, None);
         let (first, last) = branch.inclusion_heights.unwrap_or((height, height));
         branch.inclusion_heights = Some((first.min(height), last.max(height)));
-        Ok((inclusion, message))
+        Ok((inclusion, messages))
     }
 
     /// Scanned bodies and the opening walk already link all blocks between the saved position and the higher endpoint.
