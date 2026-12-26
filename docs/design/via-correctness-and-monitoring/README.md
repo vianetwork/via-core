@@ -148,6 +148,10 @@ Prefer an explicit signed operation and durable round lifecycle using the existi
 handlers, and signer owners. A cryptographically valid HTTP request does not make a signing retry safe;
 a durable signing round does not authenticate the HTTP request.
 
+[ADR 0028](../../adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md) settles when to withhold saved
+withdrawal shares. The [signer guide](../../../via_verifier/README.md#signing-and-recovery) covers the refusal signal
+and the evidence to preserve.
+
 | Choice | Alternatives and recommendation; reason it remains open |
 | --- | --- |
 | S1 — Signed request meaning | Choose an exact-byte versioned envelope, a complete RFC 9421 profile, or specified canonical encoding. Prefer an envelope binding operation, audience, network, round, and transmitted body, with the authenticated principal propagated to handlers. Proxy and encoding semantics still need selection. |

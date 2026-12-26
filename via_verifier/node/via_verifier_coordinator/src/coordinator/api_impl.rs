@@ -150,12 +150,16 @@ impl RestApi {
                         );
                     }
                 }
-                for (input, pair) in cached.shares {
-                    restored
-                        .received_sigs
-                        .entry(input)
-                        .or_default()
-                        .insert(pair.signer_index, decode_signature(pair.signature)?);
+                // A saved share may never have left this process.
+                // Until finalization the local signer must recheck the source before publishing it.
+                if record.finalized_transaction.is_some() {
+                    for (input, pair) in cached.shares {
+                        restored
+                            .received_sigs
+                            .entry(input)
+                            .or_default()
+                            .insert(pair.signer_index, decode_signature(pair.signature)?);
+                    }
                 }
                 *this.state.signing_session.write().await = restored;
                 return ok_json("");
