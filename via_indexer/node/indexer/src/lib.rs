@@ -73,6 +73,8 @@ impl L1Indexer {
                     return Err(err);
                 }
                 tracing::error!("Failed to process new blocks: {err:#}");
+                // A slow failed audit or RPC must not trigger a burst of overdue retries.
+                timer.reset();
             }
         }
 
@@ -92,22 +94,21 @@ impl L1Indexer {
             History::Repair(repair) => return self.repair(transaction, repair).await,
             History::Ready(saved) => saved,
         };
-        let start = match self.client.check_checkpoint(saved).await? {
-            CheckpointStatus::Active(start) => start,
-            CheckpointStatus::Replaced(block) => {
-                ViaIndexerDal::commit_displacement(transaction, MODULE, block).await?;
-                return Err(block.replaced().context(ReplayPending));
+        let height = saved.block.height;
+        let scan = match self.client.check_history_checkpoint(saved).await? {
+            CheckpointStatus::Replaced(block) => Err(block.replaced()),
+            CheckpointStatus::Active(start) => {
+                METRICS.current_block_number.set(start.tip as usize);
+                METRICS.last_indexed_block_number.set(height as usize);
+                let end = start.end_height(0, L1_BLOCKS_CHUNK);
+                if end <= height {
+                    transaction.commit().await?;
+                    return Ok(());
+                }
+                self.scan_into(&mut transaction, saved, start, end).await
             }
         };
-        let height = saved.block.height;
-        METRICS.current_block_number.set(start.tip as usize);
-        METRICS.last_indexed_block_number.set(height as usize);
-        let end = start.end_height(0, L1_BLOCKS_CHUNK);
-        if end <= height {
-            transaction.commit().await?;
-            return Ok(());
-        }
-        let last = match self.scan_into(&mut transaction, saved, start, end).await {
+        let last = match scan {
             Ok(next) => next.block.height,
             Err(error) => {
                 let Some(ReplacedBlock(block)) = error.downcast_ref() else { return Err(error) };
@@ -131,16 +132,12 @@ impl L1Indexer {
         let wallets = transaction.via_indexer_dal().wallets_at(saved.block.height).await?;
         let scan = BitcoinInscriptionIndexer::new(self.client.clone(), wallets.into())
             .with_withdrawal_mode(WithdrawalScanMode::Required)
-            .scan(start.for_history(), end)
+            .scan(start, end)
             .await?;
         let mut effects = transaction.start_transaction().await?;
-        effects
-            .via_indexer_dal()
-            .advance_checkpoint(MODULE, scan.checkpoint, &scan.wallets)
-            .await?;
-        message_processors::store_payments(&mut effects, saved, &scan).await?;
-        self.client.confirm_progress(Some(saved), scan.checkpoint, 0).await?;
+        let next = message_processors::store_scan(&mut effects, saved, scan).await?;
+        self.client.confirm_progress(Some(saved), next, 0).await?;
         effects.commit().await?;
-        Ok(scan.checkpoint)
+        Ok(next)
     }
 }

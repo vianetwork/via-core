@@ -1,12 +1,23 @@
 use anyhow::{ensure, Context};
 use via_btc_client::client::{CheckpointStatus, ForkError, ROLLBACK_SEARCH_LIMIT};
 use via_indexer_dal::{
-    via_indexer_dal::{IncompleteHistory, Publication, Repair},
+    via_indexer_dal::{IncompleteHistory, Publication, Repair, ViaIndexerDal},
     Connection, Indexer, IndexerDal,
 };
 use zksync_types::btc_block::{ReplacedBlock, ScanCheckpoint};
 
 use crate::{metrics::METRICS, L1Indexer, ReplayPending, L1_BLOCKS_CHUNK, MODULE};
+
+/// A durable stop can precede the first copy, but a damaged copy must fail verification.
+pub(super) async fn staged_checkpoint(
+    dal: &mut ViaIndexerDal<'_, '_>,
+    repair: &Repair,
+) -> anyhow::Result<Option<ScanCheckpoint>> {
+    match repair.replay_from {
+        Some(_) => dal.replay_position(repair).await.map(Some),
+        None => Ok(None),
+    }
+}
 
 impl L1Indexer {
     /// Each poll commits one bounded batch to the isolated copy or publishes the whole repair.
@@ -16,29 +27,24 @@ impl L1Indexer {
         repair: Repair,
     ) -> anyhow::Result<()> {
         let mut dal = transaction.via_indexer_dal();
-        if repair.replay_from.is_none() {
+        let Some(saved) = staged_checkpoint(&mut dal, &repair).await? else {
             ensure!(!repair.rebuild, "Waiting for history bootstrap before rebuilding");
-            return self.prepare_fork(transaction, &repair, repair.original).await;
-        }
-
-        let saved = dal.replay_position(&repair).await?;
-        let CheckpointStatus::Active(start) = self.client.check_checkpoint(saved).await? else {
-            return self.prepare_fork(transaction, &repair, saved).await;
+            return self.prepare_fork(transaction, &repair, None).await;
+        };
+        let CheckpointStatus::Active(start) = self.client.check_history_checkpoint(saved).await?
+        else {
+            return self.prepare_fork(transaction, &repair, Some(saved)).await;
         };
         METRICS.current_block_number.set(start.tip as usize);
         if saved.block.height < repair.target {
             let end = start.end_height(0, L1_BLOCKS_CHUNK).min(repair.target);
             ensure!(end > saved.block.height, "Waiting for Bitcoin to reach the saved position");
             dal.use_rebuild().await?;
-            let next =
-                self.scan_into(&mut transaction, saved, start, end).await.map_err(|error| {
-                    // The original stop is durable. Recheck the provisional branch on the next poll.
-                    if error.is::<ReplacedBlock>() {
-                        error.context(ReplayPending)
-                    } else {
-                        error
-                    }
-                })?;
+            let next = match self.scan_into(&mut transaction, saved, start, end).await {
+                // The original stop is durable, so retry a changed copy on the next poll.
+                Err(err) if err.is::<ReplacedBlock>() => return Err(err.context(ReplayPending)),
+                result => result?,
+            };
             transaction.commit().await?;
             tracing::info!(
                 repair = repair.id,
@@ -65,14 +71,15 @@ impl L1Indexer {
         &self,
         mut transaction: Connection<'_, Indexer>,
         repair: &Repair,
-        staged: ScanCheckpoint,
+        staged: Option<ScanCheckpoint>,
     ) -> anyhow::Result<()> {
         let mut dal = transaction.via_indexer_dal();
-        let last = if repair.rebuild {
-            dal.use_rebuild().await?;
-            staged.through()
-        } else {
-            repair.original.through()
+        let last = match staged {
+            Some(saved) if repair.rebuild => {
+                dal.use_rebuild().await?;
+                saved.through()
+            }
+            _ => repair.original.through(),
         };
         let stored = dal.stored_path(last, ROLLBACK_SEARCH_LIMIT).await?;
         // Avoid hashing the entire history while Bitcoin is unavailable or the old branch is back.
@@ -88,7 +95,7 @@ impl L1Indexer {
             Err(ForkError::MissingHistory) => Err("Incomplete stored Bitcoin ancestry"),
         };
         dal.check_original(repair).await?;
-        if repair.replay_from.is_some() {
+        if let Some(staged) = staged {
             dal.check_replay(repair, staged).await?;
         }
         let fork = match walk {
@@ -102,7 +109,7 @@ impl L1Indexer {
         let anchor = dal.replay_anchor(fork).await?;
         let active = self
             .client
-            .check_checkpoint(anchor)
+            .check_history_checkpoint(anchor)
             .await
             .context("Checking the retained Bitcoin history")?;
         ensure!(matches!(active, CheckpointStatus::Active(_)), "History replay anchor changed");

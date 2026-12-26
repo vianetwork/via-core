@@ -565,13 +565,13 @@ async fn history_extends_the_saved_path_once_and_rechecks_both_endpoints() -> an
         [(2, (2..=9).collect::<Vec<_>>()), (3, vec![3, 10, 11, 12]), (4, vec![4])]
     {
         calls.store(0, Ordering::SeqCst);
-        let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
+        let CheckpointStatus::Active(start) = client.check_history_checkpoint(saved).await? else {
             anyhow::bail!("The saved path is still active");
         };
         if saved.required.is_some() {
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
-        let scan = reader.scan(start.for_history(), height).await?;
+        let scan = reader.scan(start, height).await?;
         assert_eq!(scan.verified.iter().map(|b| b.height).collect::<Vec<_>>(), expected);
         client.confirm_checkpoint(scan.checkpoint).await?;
         saved = scan.checkpoint;
@@ -591,7 +591,7 @@ async fn history_extends_the_saved_path_once_and_rechecks_both_endpoints() -> an
 async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyhow::Result<()> {
     use std::sync::Mutex;
 
-    use via_btc_client::traits::BitcoinOps;
+    use via_btc_client::{client::CheckpointStatus, traits::BitcoinOps};
     use zksync_types::btc_block::ReplacedBlock;
 
     let mut chain = Chain::default();
@@ -601,12 +601,16 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     let mut saved = chain.checkpoint(1);
     let late = chain.checkpoint(6).block;
     saved.required = Some(late);
-    let state = Arc::new(Mutex::new((chain, 0)));
+    let state = Arc::new(Mutex::new((chain, Vec::new(), false)));
     let source = state.clone();
     let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
         let mut state = source.lock().unwrap();
-        state.1 += 1;
-        state.0.answer(&request)
+        let reply = state.0.answer(&request);
+        state.1.push(reply["height"].as_u64().unwrap_or_default());
+        if reply["height"] == 6 && std::mem::take(&mut state.2) {
+            state.0.block(6, 11, vec![]);
+        }
+        reply
     })?;
     let client = regtest_client(&server.url("admission"));
     let canonical = state.lock().unwrap().0.canonical.clone();
@@ -619,14 +623,19 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     let error = client.verified_tip(other).await.unwrap_err();
     assert_eq!(error.downcast::<ReplacedBlock>()?.0, other.block);
     state.lock().unwrap().0.canonical = canonical.clone();
-    state.lock().unwrap().1 = 0;
+
+    // Replace only the endpoint after it answers, while all missing lower links remain active.
+    state.lock().unwrap().2 = true;
+    let result = client.check_history_checkpoint(saved).await?;
+    assert!(matches!(result, CheckpointStatus::Replaced(block) if block == late));
+    state.lock().unwrap().0.canonical = canonical.clone();
+    state.lock().unwrap().1.clear();
     assert_eq!(client.verified_tip(saved).await?, 6);
-    // Check both active endpoints, walk 4 to 1, then recheck the upper endpoint.
-    assert_eq!(state.lock().unwrap().1, 6);
+    assert_eq!(state.lock().unwrap().1, [1, 6, 4, 3, 2, 6]);
     saved.block = state.lock().unwrap().0.checkpoint(2).block;
-    state.lock().unwrap().1 = 0;
+    state.lock().unwrap().1.clear();
     assert_eq!(client.verified_tip(saved).await?, 6);
-    assert_eq!(state.lock().unwrap().1, 2);
+    assert_eq!(state.lock().unwrap().1, [2, 6]);
 
     state.lock().unwrap().0.canonical.remove(&6);
     let error = client.verified_tip(saved).await.unwrap_err();

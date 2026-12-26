@@ -14,18 +14,18 @@ async fn a_conflicting_last_header_rolls_back_the_whole_extension() -> anyhow::R
     let next = ScanCheckpoint { block: path[0], required: path.last().copied() };
     let pool = ConnectionPool::<Indexer>::test_pool().await;
     let mut storage = pool.connection().await?;
-    // The second page has the right hash but the wrong parent.
-    sqlx::query("INSERT INTO history_blocks (height, hash, parent_hash) VALUES (1025, $1, $1)")
-        .bind(next.through().hash.to_byte_array().to_vec())
+    let opening = chain.checkpoint(0);
+    // The second page must link to the end of the first page, never back to the opening.
+    sqlx::query("INSERT INTO history_blocks (height, hash, parent_hash) VALUES (1025, $1, $2)")
+        .bind(next.through().hash.as_byte_array().as_slice())
+        .bind(opening.block.hash.as_byte_array().as_slice())
         .execute(storage.conn())
         .await?;
     let mut tx = HISTORY_OWNER.begin(&mut storage).await?;
-    let error = tx
-        .via_indexer_dal()
-        .record_path(chain.checkpoint(0), next, &path, &[PaymentCounts::default()])
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("conflicts with verified history"), "{error:#}");
+    assert_error(
+        tx.via_indexer_dal().record_path(opening, next, &path, &[PaymentCounts::default()]).await,
+        "conflicts with verified history",
+    );
     tx.rollback().await?;
     let remaining: Vec<i64> =
         sqlx::query_scalar("SELECT height FROM history_blocks").fetch_all(storage.conn()).await?;
@@ -65,6 +65,23 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
     assert_eq!(fixture.reopen_wallets().await?, old);
     assert!(!fixture.stopped().await?);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_opening_keeps_its_later_wallet_dependency() -> anyhow::Result<()> {
+    let (chain, genesis) = Chain::late_approvals(&fixture_wallets());
+    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+    fixture.scan(&[2, 3, 12]).await?;
+    // Replacing the proposal at 12 replays approval 3, retaining approval 2 and its path to 9.
+    source.lock().unwrap().block(12, 1, vec![]);
+    fixture.open(false).await?;
+    fixture.poll().await?;
+    fixture.open(false).await?;
+    // No successor in the copy can expose a change to the last header.
+    let damage =
+        "UPDATE via_history_rebuild.history_blocks SET hash = parent_hash WHERE height = 9";
+    assert_eq!(fixture.execute(damage).await?, 1);
+    fixture.assert_paused("Replay opening lost its wallet dependency", Hold::Retry).await
 }
 
 #[tokio::test]
@@ -142,7 +159,7 @@ async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> 
             assert_eq!(range, (2, 104));
             assert!(fixture.deposits().await?.is_empty());
         } else {
-            fixture.assert_recovery_error("exceeds the history repair limit").await?;
+            fixture.assert_paused("exceeds the history repair limit", Hold::Dispute).await?;
             assert_eq!(fixture.deposits().await?, original);
             assert_eq!(fixture.saved_block().await?, old.block);
         }
@@ -171,7 +188,7 @@ async fn a_later_header_only_blocks_publication_if_it_was_processed() -> anyhow:
             sqlx::query("UPDATE history_blocks SET deposits = 0, withdrawals = 0, wallets = 0 WHERE height = 3")
                 .execute(store.conn())
                 .await?;
-            fixture.assert_recovery_error("history beyond the replay target").await?;
+            fixture.assert_paused("history beyond the replay target", Hold::Dispute).await?;
         } else {
             fixture.recover().await?;
             assert_eq!(fixture.position().await?, saved);
@@ -189,5 +206,5 @@ async fn restoring_a_checkpoint_also_compares_its_later_wallet_evidence() -> any
     fixture.open(false).await?;
     assert!(fixture.stopped().await?);
     fixture.execute("UPDATE history_blocks SET parent_hash = hash WHERE height = 4").await?;
-    fixture.assert_recovery_error("stored Bitcoin ancestry").await
+    fixture.assert_paused("stored Bitcoin ancestry", Hold::Dispute).await
 }

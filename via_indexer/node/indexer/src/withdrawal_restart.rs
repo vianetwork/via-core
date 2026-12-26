@@ -65,6 +65,19 @@ async fn restart(
 
 type OutputRow = (i64, Vec<u8>, i64, String, i64, String, i64, i64);
 
+/// The rows expected for a `payment` of `events` that the fixture chain mines at `height`.
+fn output_rows(height: i64, time: i64, tx: &Transaction, events: &[i64]) -> Vec<OutputRow> {
+    let txid = tx.compute_txid().to_byte_array().to_vec();
+    let receiver = fixture_wallets().sequencer.to_string();
+    (0..)
+        .zip(events)
+        .map(|(vout, &event)| {
+            let id = format!("{event:020x}");
+            (height, txid.clone(), vout, id, event, receiver.clone(), 9_000, time)
+        })
+        .collect()
+}
+
 async fn assert_history(
     storage: &mut Connection<'_, Indexer>,
     height: u32,
@@ -96,16 +109,7 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
     assert_ne!(id, genesis.bootstrap_txids[0]);
     let old_payment = payment(&mut chain, &old.bridge, &[1]);
     let new_payment = payment(&mut chain, &new_bridge, &[2]);
-    let expected = [(
-        44,
-        old_payment.compute_txid().to_byte_array().to_vec(),
-        0,
-        format!("{:020x}", 1),
-        1,
-        old.sequencer.to_string(),
-        9_000,
-        1_600_001_200,
-    )];
+    let expected = output_rows(44, 1_600_001_200, &old_payment, &[1]);
     // Only the competing branch includes the proposal before the approval.
     let fork = chain.block(41, 1, vec![proposal.clone()]);
     chain.canonical.insert(41, active);
@@ -158,10 +162,12 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let first = payment(&mut chain, &old.bridge, &[2, 1]);
     let second = payment(&mut chain, &old.bridge, &[4, 3, 6, 5, 1, 7, 8]);
     let third = payment(&mut chain, &new_bridge, &[9]);
+    let mut expected = output_rows(42, 1_600_000_000, &first, &[2, 1]);
+    expected.extend(output_rows(43, 1_600_000_600, &second, &[4, 3, 6, 5, 1, 7, 8]));
+    expected.extend(output_rows(44, 1_600_001_200, &third, &[9]));
+    // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
+    let old_outputs = &expected[..9];
     let missing_parent = json!(second.input[0].previous_output.txid);
-    let first_payment = (42, first.compute_txid(), 1_600_000_000);
-    let second_payment = (43, second.compute_txid(), 1_600_000_600);
-    let third_payment = (44, third.compute_txid(), 1_600_001_200);
     let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
     let proposal_id = json!(proposal.compute_txid());
     let genesis = chain.bootstrap_at(41, &old);
@@ -211,33 +217,6 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
 
     let pool = ConnectionPool::<Indexer>::test_pool().await;
     let mut observer = pool.connection().await?;
-    let receiver = old.sequencer.to_string();
-    let expected = [
-        (first_payment, 0, 2),
-        (first_payment, 1, 1),
-        (second_payment, 0, 4),
-        (second_payment, 1, 3),
-        (second_payment, 2, 6),
-        (second_payment, 3, 5),
-        (second_payment, 4, 1),
-        (second_payment, 5, 7),
-        (second_payment, 6, 8),
-        (third_payment, 0, 9),
-    ]
-    .map(|((height, txid, time), vout, event)| {
-        (
-            height,
-            txid.to_byte_array().to_vec(),
-            vout,
-            format!("{event:020x}"),
-            event,
-            receiver.clone(),
-            9_000,
-            i64::from(time),
-        )
-    });
-    // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
-    let old_outputs = &expected[..9];
 
     let result = restart(&pool, &genesis, &rpc.url("missing-parent")).await;
     assert_history(&mut observer, 41, &[]).await?;

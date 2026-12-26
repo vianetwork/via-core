@@ -76,15 +76,12 @@ impl Fork {
         Ok(())
     }
 
-    async fn assert_refused(&self) -> anyhow::Result<()> {
-        // A running reader meets the fork before any restart.
-        // It may pause first and report the refusal later.
-        let running = reader(&self.fixture.pool, &self.fixture.server.url("running"));
-        let _ = running.loop_iteration(self.fixture.pool.connection().await?).await;
-        // Another restart must not get past the refusal.
+    async fn assert_refused(&self, reason: &str, hold: Hold) -> anyhow::Result<()> {
+        let error = self.fixture.poll().await.unwrap_err();
+        assert!(error.is::<ReplayPending>(), "{error:#}");
+        // A restart must not get past the refusal.
         for _ in 0..2 {
-            assert!(self.fixture.recover().await.is_err());
-            assert!(self.fixture.stopped().await?);
+            self.fixture.assert_paused(reason, hold).await?;
             assert_eq!(self.fixture.saved_block().await?, self.old_tip);
             assert_eq!(self.fixture.payments("deposits").await?, self.original);
         }
@@ -118,7 +115,7 @@ async fn a_fork_of_100_saved_blocks_is_replaced() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_fork_of_101_saved_blocks_keeps_the_original() -> anyhow::Result<()> {
-    Fork::new(101, 0).await?.assert_refused().await
+    Fork::new(101, 0).await?.assert_refused("exceeds the history repair limit", Hold::Dispute).await
 }
 
 #[tokio::test]
@@ -132,5 +129,5 @@ async fn a_missing_saved_parent_keeps_the_original() -> anyhow::Result<()> {
     let fork = Fork::new(3, 120).await?;
     let parent = format!("DELETE FROM history_blocks WHERE height = {}", COMMON + 2);
     assert_eq!(fork.fixture.execute(&parent).await?, 1);
-    fork.assert_refused().await
+    fork.assert_refused("disconnected Bitcoin ancestry", Hold::Retry).await
 }

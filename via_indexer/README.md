@@ -48,9 +48,11 @@ take the original name during restore. The history migrations give colliding cop
 catalog matches the backup. Apply all pending history migrations before taking the new backup.
 
 - **New store.** An empty history starts at the configured bootstrap block.
-- **Existing store with a saved hash and dated wallets.** If the store predates `history_blocks`, the first start
-  rebuilds from the configured bootstrap and compares the entire saved history. Allow time for Bitcoin reads and space
-  for a second copy, indexes and transaction logs. Keep the same bootstrap configuration during a repair.
+- **Store from before `history_blocks` with a saved hash and dated wallets.** The first start rebuilds from the
+  configured bootstrap and compares the saved history. If Bitcoin has already replaced the saved block or its
+  dependency, the reader stops first. Without the old ledger it cannot prove the fork point. Preserve the store and
+  reconcile separately. Allow time for Bitcoin reads and space for a second copy, indexes and transaction logs. Keep the
+  same bootstrap configuration during a repair.
 - **Missing or older checksums.** Earlier builds omitted the link from an approval to a later proposal. A ledger with
   such a dependency needs reconciliation if its checksum omits the link, even when no payment changed. Preserve both
   copies. Never fill missing evidence from restored rows. A repair without a matching identifier also stays paused.
