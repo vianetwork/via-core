@@ -675,8 +675,9 @@ async fn missing_progress_never_resets_existing_history() -> anyhow::Result<()> 
         fixture.execute(damage).await?;
 
         assert_error(fixture.open(false).await, "Missing or zero history checkpoint");
-        let sql = "SELECT (SELECT count(*) FROM indexer_metadata), (SELECT count(*) FROM via_wallets),
-                          (SELECT count(*) FROM deposits), (SELECT count(*) FROM withdrawals)";
+        let sql =
+            "SELECT (SELECT count(*) FROM indexer_metadata), (SELECT count(*) FROM via_wallets),
+                    (SELECT count(*) FROM deposits), (SELECT count(*) FROM withdrawals)";
         let rows: (i64, i64, i64, i64) = fixture.row(sql).await?;
         assert_eq!(rows, expected, "{damage}");
         assert_eq!(fixture.checkpoint().await?, 0);

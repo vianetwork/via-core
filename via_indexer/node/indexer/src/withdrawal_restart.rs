@@ -22,8 +22,10 @@ use via_test_utils::{
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWallets};
 
-use crate::tests::{assert_error, assert_retry};
-use crate::{L1Indexer, MODULE};
+use crate::{
+    tests::{assert_error, assert_retry},
+    L1Indexer, MODULE,
+};
 
 pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
     let parent = transaction(vec![TxOut {
