@@ -27,7 +27,11 @@ pub struct Output {
 
 impl ViaInscriptionManagerLayer {
     pub fn new(config: ViaBtcSenderConfig, wallet: ViaWallet, watch_confirmations: u64) -> Self {
-        Self { config, wallet, watch_confirmations }
+        Self {
+            config,
+            wallet,
+            watch_confirmations,
+        }
     }
 }
 
@@ -42,13 +46,22 @@ impl WiringLayer for ViaInscriptionManagerLayer {
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
         let master_pool = input.master_pool.get().await?;
-        let client = input.btc_client_resource.btc_sender.context("Missing sequencer Bitcoin sender")?;
+        let client = input
+            .btc_client_resource
+            .btc_sender
+            .context("Missing sequencer Bitcoin sender")?;
         let inscriber = Inscriber::new(client, &self.wallet.private_key, None)
             .await
             .context("Initializing sequencer inscriber")?;
-        let via_btc_inscription_manager =
-            ViaBtcInscriptionManager::new(inscriber, master_pool, self.config, self.watch_confirmations);
-        Ok(Output { via_btc_inscription_manager })
+        let via_btc_inscription_manager = ViaBtcInscriptionManager::new(
+            inscriber,
+            master_pool,
+            self.config,
+            self.watch_confirmations,
+        );
+        Ok(Output {
+            via_btc_inscription_manager,
+        })
     }
 }
 

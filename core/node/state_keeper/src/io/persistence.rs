@@ -683,8 +683,8 @@ mod tests {
         // 5 L2 block sealing commands can be submitted without blocking.
         let mut updates_manager = create_updates_manager();
         for i in 1..=5 {
-            let seal_command =
-                updates_manager.seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
+            let seal_command = updates_manager
+                .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
             updates_manager.push_l2_block(L2BlockParams {
                 timestamp: i,
                 virtual_blocks: 1,

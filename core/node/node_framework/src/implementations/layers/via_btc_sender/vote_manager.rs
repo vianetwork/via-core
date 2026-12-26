@@ -46,7 +46,10 @@ impl WiringLayer for ViaInscriptionManagerLayer {
     }
 
     async fn wire(self, input: Self::Input) -> Result<Self::Output, WiringError> {
-        let client = input.btc_client_resource.btc_sender.context("Missing verifier vote sender")?;
+        let client = input
+            .btc_client_resource
+            .btc_sender
+            .context("Missing verifier vote sender")?;
         let inscriber = Inscriber::new(client, &self.wallet.private_key, None)
             .await
             .context("Initializing verifier vote inscriber")?;

@@ -131,9 +131,10 @@ impl StateKeeperHandles {
                 .await
                 .unwrap();
         let tree_writes_persistence = TreeWritesPersistence::new(pool.clone());
-        let output_handler = OutputHandler::new(Box::new(persistence.with_transaction_source(source)))
-            .with_handler(Box::new(tree_writes_persistence))
-            .with_handler(Box::new(sync_state.clone()));
+        let output_handler =
+            OutputHandler::new(Box::new(persistence.with_transaction_source(source)))
+                .with_handler(Box::new(tree_writes_persistence))
+                .with_handler(Box::new(sync_state.clone()));
 
         tokio::spawn(l2_block_sealer.run());
         let io = ExternalIO::new(
@@ -448,6 +449,8 @@ async fn external_io_basics(snapshot_recovery: bool) {
 #[test_casing(2, [false, true])]
 #[tokio::test]
 async fn external_io_works_without_local_protocol_version(snapshot_recovery: bool) {
+    // Both fixtures install the latest version, which can also be the next version.
+    let remote_version = ProtocolVersionId::Version27;
     let pool = ConnectionPool::<Core>::test_pool().await;
     let mut storage = pool.connection().await.unwrap();
     let snapshot = if snapshot_recovery {
@@ -463,7 +466,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
         snapshot.l2_block_number.0 + 1,
     );
     if let SyncAction::OpenBatch { params, .. } = &mut open_l1_batch {
-        params.protocol_version = ProtocolVersionId::next();
+        params.protocol_version = remote_version;
     } else {
         unreachable!();
     };
@@ -475,7 +478,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
     let (actions_sender, action_queue) = ActionQueue::new();
     let mut client = MockMainNodeClient::default();
     let next_protocol_version = api::ProtocolVersion {
-        minor_version: Some(ProtocolVersionId::next() as u16),
+        minor_version: Some(remote_version as u16),
         timestamp: snapshot.l2_block_timestamp + 1,
         bootloader_code_hash: Some(H256::repeat_byte(1)),
         default_account_code_hash: Some(H256::repeat_byte(1)),
@@ -500,7 +503,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
     // Check that the L2 block and the protocol version for it are persisted.
     let persisted_protocol_version = storage
         .protocol_versions_dal()
-        .get_protocol_version_with_latest_patch(ProtocolVersionId::next())
+        .get_protocol_version_with_latest_patch(remote_version)
         .await
         .unwrap()
         .expect("next protocol version not persisted");
@@ -535,7 +538,7 @@ async fn external_io_works_without_local_protocol_version(snapshot_recovery: boo
         .unwrap()
         .expect("New L2 block is not persisted");
     assert_eq!(l2_block.timestamp, snapshot.l2_block_timestamp + 1);
-    assert_eq!(l2_block.protocol_version, Some(ProtocolVersionId::next()));
+    assert_eq!(l2_block.protocol_version, Some(remote_version));
 }
 
 pub(super) async fn run_state_keeper_with_multiple_l2_blocks(

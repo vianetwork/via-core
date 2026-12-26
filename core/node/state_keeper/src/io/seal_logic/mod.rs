@@ -58,10 +58,8 @@ impl UpdatesManager {
 
         let progress = L1_BATCH_METRICS.start(L1BatchSealStage::FictiveL2Block);
         // Seal fictive L2 block with last events and storage logs.
-        let l2_block_command = self.seal_l2_block_command(
-            l2_legacy_shared_bridge_addr,
-            TransactionSource::Mempool,
-        );
+        let l2_block_command =
+            self.seal_l2_block_command(l2_legacy_shared_bridge_addr, TransactionSource::Mempool);
 
         let mut connection = pool.connection_tagged("state_keeper").await?;
         let transaction = connection.start_transaction().await?;
