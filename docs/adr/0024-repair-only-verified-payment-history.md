@@ -1,44 +1,55 @@
 ---
 status: accepted
-date: 2026-12-24
+date: 2026-12-27
 ---
 
-# Repair payment history only after verifying the replacement
+# Repair payment history in one verified transaction
 
-Payment history can show a Bitcoin payment as soon as it is mined because the history reader can correct its own records
-without changing credits, votes, signatures or payouts. For this reader, the stop in
-[ADR 0023](0023-check-bridge-proposals-at-the-approval-block.md) can end automatically only after a verified replay.
-Keep the previous records and publish the new history in one transaction.
+Payment history can show a Bitcoin payment as soon as it is mined because the reader only displays it. It can correct
+its own records without changing credits, votes, signatures or payouts. When Bitcoin replaces a saved block, the next
+poll repairs the history in one database transaction. The reader saves no stop, plan or partial copy.
 
-## Two reasons to replay
+## What one repair does
 
-- **Bitcoin replaced blocks.** Keep block hashes, parents and wallet dependencies. Prove the last common block within
-  the [100-block search limit](0008-one-bitcoin-reader-per-node-owns-reorg-recovery.md). Replay all affected payments
-  and decisions. If block 43 relied on block 44, replacing only 44 also requires reconsidering 43.
-- **The restored tables disagree.** A payment from 43 above a saved position of 41 can be harmless, but it can also
-  conceal a missing payment at 39. Rebuild independently from the configured bootstrap. Switch automatically only if the
-  saved block, its dependencies and every earlier wallet and payment agree. A disagreement requires a person to
-  reconcile the two copies. A missing block hash cannot be supplied by reading today's chain.
+While holding the history lock, the reader
 
-The extra writes and temporary space for replay let routine repairs finish without an operator. An unavailable source
-delays recovery. Missing evidence or a fork beyond the search limit keeps the reader paused. These limits apply only to
-payment history. The [maturity policy](0009-observe-at-the-tip-and-act-behind-maturity-depth.md) and the
-[restrictions on irreversible effects](0014-repair-only-reversible-provable-steps-and-inspect-read-only.md) still apply.
+1. compares the history with [its ledger](0027-check-payment-history-before-repairing-it.md) and refuses any difference.
+2. walks back to the last common block, within the
+   [100-block search limit](0008-one-bitcoin-reader-per-node-owns-reorg-recovery.md).
+3. returns to the last wallet decision both branches share. If block 43 relied on block 44, replacing only 44 also
+   requires deciding 43 again.
+4. archives and removes every later row, then scans the new branch up to the height people could already see. The next
+   poll reads newer blocks, so an approval nobody can verify there cannot keep replaced payments on display.
+5. confirms the branch with Bitcoin, checks the search limit again in case a deeper fork arrived meanwhile, and commits.
 
-## What survives a restart
+PostgreSQL shows the old rows until the commit, so people see one complete history or the other. An error, a crash or a
+stop signal before the commit rolls everything back. A connection lost during the commit leaves the outcome unknown to
+the reader. In every case the next poll decides again from the database and Bitcoin.
 
-Save the stop and identity of the old history before preparing a replacement. A return to the original branch alone
-cannot clear a stop. A repair can resume only while the stop still identifies the same saved work. An older stop without
-repair records requires investigation.
+## Why a replacement seen once is not recorded
 
-Run the same scanner on an isolated copy in bounded batches. One replaced block can invalidate a wallet decision
-hundreds of blocks earlier, so the search limit cannot also bound how many blocks must be replayed. A second fork can
-invalidate a partial copy. Replan a fork from the original history, or resume a rebuild at its own proved common
-ancestor. If replay starts before the search limit, verify that the final histories still share the block at that limit.
-Never discard a disputed comparison.
+A saved block's hash fixes all of its parents. If the original branch is active again, the saved rows are correct. If
+another branch is active, the next poll sees it. A branch missed in between cannot leave a wrong payment behind.
 
-Keep the agreed records in place. Archive the old rows that will change, publish their replacements and remove the stop
-in one transaction. Check the active Bitcoin branch immediately before commit. If publication fails, the old history,
-stop and replay remain together. See the
-[design comparison](../research/bitcoin-reorg-handling.md#when-can-payment-history-repair-itself) and
+An earlier version of this decision saved a stop as soon as Bitcoin confirmed a replacement and replayed into a second
+copy. A branch that left for one poll and then returned froze that reader until someone intervened. Testnet4 had
+[about 1,430 reorganizations in 90 days](../research/bitcoin-reorg-handling.md#measured-reorg-depths-per-network).
+
+The main node and the verifier keep their durable stops. A credit or signature given while a block was active remains
+after Bitcoin switches back. Forgetting the replacement could hide work that needs reconciliation under
+[ADR 0014](0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
+
+## What this gives up
+
+- **Automatic rebuild after a mixed restore.** The reader refuses. An operator restores one complete backup or
+  explicitly scans again from the bootstrap.
+- **Progress across an interruption.** A repair starts again from the beginning. It needs more than one batch of 100
+  blocks only when an approval depends on a much later proposal. The transaction and the lock stay open while the reader
+  waits for Bitcoin.
+- **A saved record of a refusal.** The reason is in the logs of every poll. An alert must cover a height that stands
+  still.
+
+A fork beyond the search limit, a replaced bootstrap or a missing record keeps the old history visible and refuses. The
+[maturity policy](0009-observe-at-the-tip-and-act-behind-maturity-depth.md) still applies to everything that credits or
+signs. See the [design comparison](../research/bitcoin-reorg-handling.md#when-can-payment-history-repair-itself) and
 [operator checks](../../via_indexer/README.md#if-payment-history-stops-updating).

@@ -27,6 +27,20 @@ impl ViaBootstrap {
     pub async fn process_bootstrap_messages(
         &self,
     ) -> anyhow::Result<(BootstrapState, ScanCheckpoint)> {
+        let mut branch = Branch::default();
+        let state = self.read_state(&mut branch).await?;
+        let block = self.client.block_at(state.starting_block_number).await?;
+        let checkpoint = self.client.bind_inclusions(&mut branch, block).await?;
+        Ok((state, checkpoint))
+    }
+
+    /// Read the mined bootstrap without walking to its start height, which can be thousands of blocks away.
+    /// Only a store that already holds the blocks between them can rely on this.
+    pub async fn mined_state(&self) -> anyhow::Result<BootstrapState> {
+        self.read_state(&mut Branch::default()).await
+    }
+
+    async fn read_state(&self, branch: &mut Branch) -> anyhow::Result<BootstrapState> {
         let network = self.client.get_network();
 
         let bootstrap_txid = self
@@ -36,10 +50,9 @@ impl ViaBootstrap {
             .ok_or_else(|| anyhow::anyhow!("Bootstrap transaction not found"))?;
 
         let txid = Txid::from_str(bootstrap_txid)?;
-        let mut branch = Branch::default();
         let (_, messages) = self
             .client
-            .mined_messages(&mut branch, txid, None)
+            .mined_messages(branch, txid, None)
             .await
             .context("Cannot verify Bitcoin bootstrap")?;
         let Some(FullInscriptionMessage::SystemBootstrapping(state)) = messages.into_iter().next()
@@ -70,9 +83,6 @@ impl ViaBootstrap {
         };
 
         bootstrap_state.validate()?;
-
-        let block = self.client.block_at(bootstrap_state.starting_block_number).await?;
-        let checkpoint = self.client.bind_inclusions(&mut branch, block).await?;
-        Ok((bootstrap_state, checkpoint))
+        Ok(bootstrap_state)
     }
 }

@@ -49,10 +49,8 @@ impl WiringLayer for L1IndexerLayer {
             .btc_client_resource
             .bridge
             .context("Missing Bitcoin client for the history reader")?;
-        // The first poll can reuse the parent links verified at startup.
-        let bootstrap = ViaBootstrap::new(client.clone(), self.genesis);
-        let l1_indexer = L1Indexer::new(self.btc_watch_config, bootstrap, client, pool).await?;
-        Ok(Output { l1_indexer })
+        let bootstrap = ViaBootstrap::new(client, self.genesis);
+        Ok(Output { l1_indexer: L1Indexer::new(self.btc_watch_config, bootstrap, pool) })
     }
 }
 

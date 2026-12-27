@@ -33,10 +33,9 @@ needs a new approval. If the proposal is unavailable or unmined, the reader wait
   the marker.
 - If the fork reaches saved work, the nodes keep a recovery marker in `via_l1_reorg`. The running main node can still
   execute deposits already in its queue. Reconcile those deposits along with work that was signed, sent or executed.
-- The [payment history reader](../../via_indexer/README.md#if-payment-history-stops-updating) records a stop in its own
-  database. It can replace its view after proving a fork of at most 100 stored blocks and replaying all affected wallet
-  decisions and payments. The old records remain visible until the replacement commits. A restart can resume the replay.
-  A gap, an older stop without repair evidence or a disagreement during a restore needs investigation.
+- The [payment history reader](../../via_indexer/README.md#when-bitcoin-replaces-a-block) replaces its own records in
+  one transaction and keeps no marker. The old records remain visible until it commits. It refuses a fork of more than
+  100 saved blocks or a history that differs from its ledger, writes nothing and repeats the reason in its log.
 - If the main server or a default external node finds a replacement of saved work on startup, the process exits after
   saving the stop. Its API stays unavailable, as does the main server's sequencer. This includes starting the state
   keeper on its own. If the marker write fails, initialization retries that write with the original evidence. Avoid
@@ -131,7 +130,8 @@ Compare each saved block and dependency with Bitcoin Core on the correct network
 report the saved height and positive confirmations. If confirmations are `-1`, check `getblockhash` at that height. A
 different hash confirms replacement. An out-of-range height can mean the node is still catching up. If a lookup fails or
 the original hash is active again, check synchronization and retry only if there is no recovery marker. A successful
-reply can already have established a replacement, even if a later request failed. Preserve any existing marker.
+reply can already have established a replacement, even if a later request failed. Preserve any existing marker. The
+history database has no marker and always retries.
 
 A running reader retries an inconclusive check. During startup the same check can cause the service to exit before its
 metrics start. Check the supervisor's restart limit and confirm the service resumes once Bitcoin Core has caught up.

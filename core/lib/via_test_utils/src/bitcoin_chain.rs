@@ -661,6 +661,21 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     assert_eq!(client.verified_tip(saved).await?, 6);
     assert_eq!(state.lock().unwrap().1, [2, 6]);
 
+    // A replay without a dependency can follow a different successor and then retry the old path.
+    let (proof, payments) = {
+        let mut state = state.lock().unwrap();
+        state.1.clear();
+        for height in 3..=6 {
+            state.0.block(height, 12, vec![]);
+        }
+        (state.0.checkpoint(2), state.0.checkpoint(6))
+    };
+    assert_eq!(client.verified_tip(proof).await?, 6);
+    assert_eq!(client.verified_tip(payments).await?, 6);
+    state.lock().unwrap().0.canonical = canonical.clone();
+    assert_eq!(client.verified_tip(saved).await?, 6);
+    assert_eq!(state.lock().unwrap().1, [2, 6, 2, 6]);
+
     // A retry can still use the parents of block 5 after its successor changes.
     let mut earlier = saved;
     earlier.required = Some(middle);
@@ -672,6 +687,19 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     assert_eq!(state.lock().unwrap().1, [2, 5]);
     assert_eq!(start.opening_path()?.last(), earlier.required.as_ref());
     start.check_saved_headers(vec![(6, successor.to_string())])?;
+
+    // The opening reply names a different successor before the new endpoint rejoins cached parents.
+    let mut joined = saved;
+    {
+        let mut state = state.lock().unwrap();
+        joined.required = Some(state.0.checkpoint(6).block);
+        state.0.block(3, 11, vec![]);
+        state.1.clear();
+    }
+    let error = client.verified_tip(joined).await.unwrap_err();
+    assert_eq!(error.downcast::<ReplacedBlock>()?.0, joined.through());
+    assert_eq!(state.lock().unwrap().1, [2, 6]);
+    state.lock().unwrap().0.canonical = canonical.clone();
 
     state.lock().unwrap().0.canonical.remove(&6);
     let error = client.verified_tip(saved).await.unwrap_err();

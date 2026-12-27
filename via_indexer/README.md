@@ -15,9 +15,11 @@ indexer saves payments, wallets and the scan position together. Block 44 uses th
 the same role in one block cancel each other, even when they name the same address.
 
 Use a Bitcoin node with full blocks and a synced transaction index (`txindex=1`). On restart the indexer fetches the
-configured bootstrap by Bitcoin transaction ID and checks its block, wallets and normalized ID against history. Input
-scripts can make the IDs differ. Restore access or correct a changed configuration before restarting. If the verified
-bootstrap no longer matches the saved block, the reader records a stop even if the original branch returns.
+configured bootstrap by Bitcoin transaction ID and checks its start height, wallets and normalized ID against history.
+Input scripts can make the IDs differ. Restore access or correct a changed configuration before restarting.
+
+During catch-up the reader starts the next batch as soon as it has saved the last one. Allow for sustained Bitcoin RPC
+traffic until it catches up.
 
 If a funding transaction is missing, the reader retries from its saved scan position. Unreadable withdrawal metadata on
 a bridge spend can also stall deposits. The reader skips an ineligible wallet instruction. In particular, a bridge
@@ -34,154 +36,152 @@ new approval.
 An unconfirmed proposal, a missing block or inconsistent evidence stalls the scan. The reader retries, so deposits and
 withdrawals can fall behind. Check the proposal ID and approval height in the log against Bitcoin Core's active chain.
 Check the transaction index and block availability. If the proposal never confirms, escalate to the indexer maintainer.
-Upgrading cannot recover payments missed by an older reader.
+Only [a new scan from the bootstrap](#move-to-a-new-history-database) can add payments an older reader missed.
 
 ## Upgrading the history indexer
 
-Stop previous writers and back up the entire database, including `via_history_rebuild`, sequences and archives. Rehearse
-a restore on a separate copy. Compare rows and schema. On PostgreSQL 18 the migrations give copied `NOT NULL`
-constraints distinct names so they survive a restore. Apply all migrations before the next backup. Once blocks or
-repairs exist, downgrade is blocked. An older image can lose evidence.
+An empty database starts at the configured bootstrap. **A store from before `history_blocks` cannot resume**, whether or
+not the earlier reader had stopped it. Its rows carry no evidence of the branch they came from. The reader refuses at
+startup and changes nothing. Never fill in hashes or heights from today's chain.
 
-- An empty store starts at the configured bootstrap. Keep that configuration throughout recovery.
-- A store that predates `history_blocks` needs dated wallets and a saved hash for comparison from bootstrap. Allow time
-  for Bitcoin reads and space for a second copy, indexes and transaction logs. If Bitcoin already replaced the saved
-  block or a dependency, the reader stops. Without a ledger it cannot prove the fork point.
-- If progress, a hash, a wallet height or a checksum is missing, preserve the store for reconciliation. The same applies
-  to mismatched repair identifiers and old checksums that omit a later proposal, even on blocks without payments. Never
-  infer evidence from restored rows or today's chain. If only archives and completed repairs remain, restore active
-  history from the same backup.
+Never start an older image on a migrated database, because it can add payments without recording their blocks. The down
+migration runs only on an empty history. Otherwise go back by restoring the backup.
 
-The migration owner needs permission to create a schema. Rehearse startup and publication as the writer. It needs
-`READ COMMITTED` to see the last writer's commit after waiting for the lock, `USAGE` on both schemas and their
-sequences, and `SELECT` on both `history_effects` views. Startup now uses the same Bitcoin RPC endpoint as the reader.
-Verify that endpoint can read historical transactions and blocks. Check `statement_timeout` against a full audit and
-`idle_in_transaction_session_timeout` against the time spent waiting for Bitcoin during a scan.
+### Move to a new history database
 
-| Tables                                                       | Writer privileges                      |
-| ------------------------------------------------------------ | -------------------------------------- |
-| `history_blocks` and `indexer_metadata` in both schemas      | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
-| `deposits`, `withdrawals`, and `via_wallets` in both schemas | `SELECT`, `INSERT`, `DELETE`           |
-| `public.history_repairs`                                     | `SELECT`, `INSERT`, `UPDATE`           |
-| The four public archive tables                               | `SELECT`, `INSERT`                     |
+Fill a new database while the earlier reader keeps serving the old one, so nobody sees missing payments.
 
-Even the first block insert needs `UPDATE` because the same statement can fill in a previously verified block. The
-writer never needs `TRUNCATE`. Ordinary API queries continue to read the original tables.
+1. Back up the old database. Leave it, its reader and its schema unchanged.
+2. Create an empty database, apply every migration and grant the [privileges](#privileges-and-timeouts). Grant the API
+   `SELECT` on `deposits` and `withdrawals`.
+3. Start one new reader on it with the same bootstrap and `restart_indexing=false`.
+4. When the new reader is at the Bitcoin tip, run the query below on each database and compare the results with `diff`.
+   Replace 43 with the lower of the two scan positions. An earlier reader that has stopped keeps its last position.
+   - A payment only in the new database is one the earlier reader missed. Confirm it in Bitcoin. A repeated row is a
+     separate payout. Reverse the byte order of a withdrawal's `tx` before looking it up.
+   - A payment only in the old database means stop and look it up in Bitcoin. Continue only if a reorganization moved it
+     to the block in the new database or removed it from the active chain.
+5. Point the API at the new database. Check one known deposit and one known withdrawal.
+6. Keep the old reader and database running until the new history is accepted. To go back, point the API at the old
+   database again.
 
-### What changes during a repair
+```sql
+SELECT 'deposit' AS kind, block_number, encode(tx_id, 'hex') AS tx, priority_id::text AS reference,
+       encode(canonical_tx_hash, 'hex') AS via_hash, receiver, value
+FROM deposits WHERE block_number <= 43
+UNION ALL
+SELECT 'withdrawal', block_number, encode(tx_id, 'hex'), id, NULL, receiver, value
+FROM withdrawals WHERE block_number <= 43
+ORDER BY kind, block_number, tx, reference, receiver, value;
+```
 
-**Bitcoin fork.** The reader stops and searches back up to **100 displaced blocks** from the last block it relied on.
-Newer blocks do not count. Replay can reach further back. If an approval in 43 depended on a proposal in 44, replacing
-44 requires rechecking 43. A second fork can change where replay starts.
+The scan makes about two Bitcoin calls per block, one after another. In a rehearsal with nearly empty blocks, 1,000
+blocks took 77 seconds at a 15 ms round trip to the Bitcoin node and 384 seconds at 98 ms. Real blocks take longer.
 
-**Mixed restore.** A payment at 43 above a checkpoint at 41 triggers an independent rebuild. The copies must agree
-through 41 on payments, wallet order, blocks and later dependencies. A missing deposit at 39 or new work beyond the
-replay target keeps both copies for reconciliation. A later proposal header alone does not count as processed work.
-Startup and publication can read every row.
-[Checksums](../docs/adr/0027-check-payment-history-before-resuming-a-repair.md) detect changed amounts even when counts
-agree. They cannot authenticate a backup or find an original omission.
+The first start and every reset also walk the Bitcoin headers between the bootstrap's start height and the block that
+mined it, two calls per block. The testnet gap is 13,661 blocks. Health answers during the walk, but no payments appear
+yet. A restart before the reader has passed that block repeats the walk once on its first poll.
 
-Users see the old history while the reader replays in batches. After verifying the branch, it archives the affected rows
-and switches payments, wallets and checkpoint together. No balance, vote, signature or Bitcoin payout changes.
+### Replace the history in place
+
+Use this only if a second database is impossible. **Payments disappear and return oldest first, so recent ones are
+missing for the entire scan.** At the rates above, 68,000 blocks take at least 1.5 hours at 15 ms and 7 hours at 98 ms.
+Stop every reader, back up the entire database including sequences, rehearse the restore, migrate and then
+[reindex](#reindexing) once. Going back means restoring that backup.
+
+### Privileges and timeouts
+
+The reader needs `READ COMMITTED`, `USAGE` on the `public` schema and on `via_wallets_id_seq`, `SELECT` on
+`history_effects` and these table privileges. It never needs `TRUNCATE`.
+
+| Tables                                                          | Writer privileges                      |
+| --------------------------------------------------------------- | -------------------------------------- |
+| `history_blocks`, `indexer_metadata`                            | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+| `deposits`, `withdrawals`, `via_wallets`                        | `SELECT`, `INSERT`, `DELETE`           |
+| `history_repairs`, `archived_blocks`                            | `SELECT`, `INSERT`                     |
+| `archived_deposits`, `archived_withdrawals`, `archived_wallets` | `INSERT`                               |
+
+Allow `statement_timeout` to cover a read of every payment, wallet and block. The reader does that at startup and before
+each repair. The transaction stays open while the reader waits for Bitcoin. Allow `idle_in_transaction_session_timeout`
+to cover the reads for 100 blocks plus one header read for each block between a wallet approval and its proposal,
+whichever came first. If it is shorter, every poll fails at the same approval. The header walk on a first start or reset
+must fit as well.
+
+## When Bitcoin replaces a block
+
+The reader repairs its own records in the same poll. It archives the replaced rows, scans the new branch up to the
+height people could already see and switches payments, wallets and scan position in one transaction. Until then everyone
+sees the old history. The next poll reads newer blocks. No balance, vote, signature or Bitcoin payout changes. The
+[decision record](../docs/adr/0024-repair-only-verified-payment-history.md) explains the design.
+
+If an approval in 43 depended on a proposal in 44, replacing only 44 also replaces 43. The new branch may not have mined
+the proposal yet. The old history then stays visible until it does.
+
+After a stop, a crash or a lost connection people see either the complete old history or the complete repaired one. The
+next poll reads which one was saved and continues. A branch that returns needs no operator. This read-only query lists
+finished repairs.
+
+```sql
+SELECT id, anchor_height, replaced_height, replaced_hash, repaired_at
+FROM history_repairs
+ORDER BY id DESC
+LIMIT 20;
+```
 
 ## If payment history stops updating
 
-Existing records can remain visible while new payments are missing. Before rollout, name a responder and a backup.
-Verify that a person receives both a failed-start alert and a stalled-reader alert without watching a dashboard.
+Existing records stay visible while new payments are missing. The reader keeps polling and logs
+`Failed to process new blocks` with the reason each time. A warning that Bitcoin replaced a block needs no action,
+because the next poll repairs it. Nothing in the database records a refusal, so alert on the metrics. Before rollout,
+name a responder and a backup and check that both alerts reach a person.
 
-1. Check service exits and logs. Startup can fail before metrics or health endpoints start. If a slow `history_owner`
-   query is the last message, check whether another reader holds the database lock.
-2. Run the read-only query below. Compare the saved height and hash with an independent Bitcoin node on the same
-   network. History follows the tip. Investigate a scan position ahead of the tip, one that stays behind as new blocks
-   arrive, or a different hash at the same height. A quiet period without payments is normal.
-3. If the checkpoint check fails, the reader reports `NaN` for `via_verifier_btc_watch_current_block_number`. Its last
-   indexed height still comes from the store. Check RPC connectivity, transaction indexing and synchronization.
-4. Use the second query to check replay progress. If it stalls, a conflict appears or the process exits, preserve both
-   schemas and escalate to the indexer maintainer.
-5. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
+```promql
+# For 15 minutes: more than one block behind, or the Bitcoin check fails and reports NaN.
+via_verifier_btc_watch_last_indexed_block_number
+  unless via_verifier_btc_watch_last_indexed_block_number >= via_verifier_btc_watch_current_block_number - 1
+
+# No poll yet, or no new block because the Bitcoin node or the database lock is stuck.
+absent(via_verifier_btc_watch_last_indexed_block_number)
+  or changes(via_verifier_btc_watch_last_indexed_block_number[3h]) == 0
+```
+
+1. Check service exits and logs. The reader checks its history right after the health endpoint starts, and a refusal
+   there ends the process. If a slow `history_owner` query is the last message, another reader holds the database lock.
+2. Compare the saved height and hash below with an independent Bitcoin node on the same network. A quiet period without
+   payments is normal.
+3. Find the logged reason in the table.
+4. Confirm the saved hash matches and the reader follows new blocks before clearing the alert.
 
 ```sql
-SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, stopped, updated_at
-FROM public.indexer_metadata
+SELECT last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
+FROM indexer_metadata
 WHERE module = 'l1_indexer';
 ```
 
-### Is a repair in progress?
+Rebuild means [filling a new database](#move-to-a-new-history-database) while people still see this one. Reindex in
+place only if that is impossible, because it hides payments until the scan ends.
 
-After migration, run this read-only query. During repair, `stopped` stays true and the visible position stays fixed.
-`replay_height` and `replay_matches` are null until replay starts. Expect the replay height to approach the target.
-Preserve both schemas and logs on a false check, a conflict or a stop without a plan. A null conflict does not prove the
-copy is complete. Startup can reject a missing payment before the running reader compares the copies and records a
-conflict. Check the logs as well as the positions and identifiers below.
+| Logged reason                                                                                           | What it means                                                                                            | What to do                                                                    |
+| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `Retry the scan`, `Check node synchronization`, `replaced by`, `different branches`, an RPC error       | The Bitcoin node is behind, changed branch during the poll or did not answer.                            | The reader retries. Check the node if it persists.                            |
+| `Cannot verify bridge proposal`                                                                         | A proposal has no confirmed block.                                                                       | See [above](#scan-stalls-with-cannot-verify-bridge-proposal).                 |
+| `Bitcoin fork exceeds the history repair limit`                                                         | More than 100 saved blocks were replaced.                                                                | Confirm the active branch with an independent node, then rebuild.             |
+| `Incomplete stored Bitcoin ancestry`, `No retained history`                                             | The fork reaches the bootstrap or a block it depends on.                                                 | Confirm the bootstrap is mined on the active branch, then rebuild.            |
+| `Payment history differs from its stored blocks`, `Saved Bitcoin position differs from the stored path` | Rows are missing or changed, tables come from different backups, or the store predates `history_blocks`. | Restore one complete backup. For an older store, rebuild.                     |
+| `no block hash`                                                                                         | An older reader wrote this store.                                                                        | Rebuild.                                                                      |
+| `Missing or zero history checkpoint`, `Invalid history checkpoint`                                      | Rows exist without a usable scan position.                                                               | Restore one complete backup, or rebuild. Guessing a height can skip payments. |
+| `Undated wallet in via_wallets`                                                                         | An older reader saved a wallet without its Bitcoin height.                                               | Rebuild. Do not assign a height from insertion order.                         |
+| `History bootstrap transaction changed`, `History bootstrap wallets changed`                            | The configured bootstrap is not the one this history started from.                                       | Correct the configuration.                                                    |
 
-```sql
-SELECT p.id, p.rebuild, p.last_indexer_l1_block AS original_height, p.replay_from,
-       r.last_indexer_l1_block AS replay_height, p.target, p.conflict, p.started_at,
-       (m.stopped AND NOT p.stopped AND (p.rebuild OR p.target = p.last_indexer_l1_block)
-        AND p.repair_token = m.repair_token AND p.updated_at = m.updated_at
-        AND (p.last_indexer_l1_block, p.last_indexer_l1_hash, p.required_l1_block, p.required_l1_hash)
-            IS NOT DISTINCT FROM
-            (m.last_indexer_l1_block, m.last_indexer_l1_hash, m.required_l1_block, m.required_l1_hash)
-       ) IS TRUE AS stop_matches,
-       CASE WHEN p.replay_from IS NOT NULL OR r.module IS NOT NULL THEN
-           (NOT r.stopped AND p.repair_token = r.repair_token AND p.replay_from = r.replay_from
-            AND p.replay_from BETWEEN 1 AND p.target
-            AND r.last_indexer_l1_block BETWEEN p.replay_from - 1 AND p.target
-            AND (NOT p.rebuild OR r.last_indexer_l1_block >= p.replay_from)) IS TRUE
-       END AS replay_matches
-FROM public.history_repairs p
-LEFT JOIN public.indexer_metadata m USING (module)
-LEFT JOIN via_history_rebuild.indexer_metadata r USING (module)
-WHERE p.module = 'l1_indexer' AND p.published_at IS NULL;
-```
-
-### Startup or scanning reports `Bitcoin history stop unconfirmed`
-
-Hold automatic restarts. The reader retries the same checkpoint and reason, including a bootstrap disagreement, even if
-Bitcoin switches back. It waits for the database and exits after saving the stop. If interrupted, the commit outcome can
-be unknown. Preserve the logs and reconcile the saved position and repair before restarting.
-
-### A saved block was replaced
-
-Check both saved hashes. A proposal can disappear while the scanned block stays active. If Bitcoin Core reports
-`confirmations: -1`, verify the active hash at that height. A lagging node can lack the block. Only a different active
-hash confirms replacement.
-
-A restart can resume replay. A returning branch alone cannot clear a stop. A gap, missing common block, fork beyond the
-limit or displaced bootstrap dependency prevents publication. There are no earlier wallets to recover a bootstrap even
-if the transaction is mined again. Preserve the store and logs for
-[read-only investigation](../docs/via_guides/reorg.md). Never clear a stop by hand or guess a hash.
-
-### Startup stops with `Missing or zero history checkpoint` or `Invalid history checkpoint`
-
-The indexer found existing rows without a usable scan position. Check `indexer_metadata.last_indexer_l1_block` and
-verify that both schemas came from the same backup. Preserve the entire database for recovery. Guessing a height can
-skip payments.
-
-### Startup stops with `Undated wallet in via_wallets`
-
-An older reader could save the wallet approved in block 43 while its checkpoint still said 41. Resuming with that wallet
-would miss payments to the old wallet in blocks 42 and 43. One undated row prevents a normal restart, even if newer rows
-have heights or the checkpoint is missing. Payments and wallets stay intact. If Bitcoin has replaced a saved block, the
-reader records the stop before checking the wallets.
-
-Run this read-only query on the history database.
-
-```sql
-SELECT role, count(*) AS undated_wallets
-FROM public.via_wallets
-WHERE l1_block_number <= 0
-GROUP BY role;
-```
-
-Preserve the database and review recovery separately. Retrying cannot supply the missing heights. Do not assign a height
-from insertion order or enable `restart_indexing` just to clear the error.
+Keep the database and logs until the cause is known. The
+[comparison](../docs/adr/0027-check-payment-history-before-repairing-it.md) detects a changed amount even when counts
+agree. It cannot authenticate a backup or find a payment the reader never recorded.
 
 ## Reindexing
 
-**Setting `restart_indexing=true` deletes the active history, block records and wallets, including undated rows.** Leave
-it off during ordinary restarts. A pending repair blocks this reset. A reset preserves earlier archives, restores the
-bootstrap wallets and scans from the next block. It ignores `start_l1_block_number` because a partial replay could start
+**Every start with `restart_indexing=true` deletes the active history, block records and wallets.** Turn it off again
+after one start. A reset keeps earlier archives, restores the bootstrap wallets and scans from the next block. Payments
+are missing until the scan reaches them. The reader ignores `start_l1_block_number` because a partial replay could start
 with the wrong wallets.
 
 Stop other history readers before a reset. Updated readers take the same database lock for scans and startup, but older

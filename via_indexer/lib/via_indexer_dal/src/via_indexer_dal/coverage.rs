@@ -2,72 +2,12 @@ use anyhow::ensure;
 use zksync_db_connection::instrument::InstrumentExt;
 use zksync_types::btc_block::ScanCheckpoint;
 
-use super::{IncompleteHistory, Repair, ViaIndexerDal};
-use crate::IndexerDal;
+use super::{ancestry::hash_bytes, ViaIndexerDal};
 
 impl ViaIndexerDal<'_, '_> {
-    pub(super) async fn ensure_no_repair(&mut self) -> anyhow::Result<()> {
-        let pending = sqlx::query_scalar!(
-            r#"SELECT EXISTS(SELECT 1 FROM history_repairs WHERE published_at IS NULL)
-                   OR EXISTS(SELECT 1 FROM indexer_metadata WHERE stopped OR repair_token IS NOT NULL)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.indexer_metadata)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.history_blocks)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.deposits)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.withdrawals)
-                   OR EXISTS(SELECT 1 FROM via_history_rebuild.via_wallets) AS "pending!""#
-        )
-        .instrument("check_pending_repair")
-        .fetch_one(self.storage)
-        .await?;
-        ensure!(!pending, "History repair is pending or incomplete. Preserve both copies.");
-        Ok(())
-    }
-
-    pub async fn rebuild_target(
-        &mut self,
-        saved: Option<ScanCheckpoint>,
-    ) -> anyhow::Result<Option<u32>> {
-        self.ensure_no_repair().await?;
-        self.coverage_gap(saved, None).await
-    }
-
-    /// A fork may replace a suffix only if the untouched history still matches its evidence.
-    /// An independent rebuild compares the original rows directly instead.
-    pub async fn check_original(&mut self, repair: &Repair) -> anyhow::Result<()> {
-        if !repair.rebuild {
-            ensure!(
-                self.coverage_gap(Some(repair.original), None).await?.is_none(),
-                IncompleteHistory("Stopped history is incomplete or changed before replay")
-            );
-        }
-        Ok(())
-    }
-
-    /// Use the same audit for both schemas and restore the caller's search path with the savepoint.
-    pub async fn check_replay(
-        &mut self,
-        repair: &Repair,
-        saved: ScanCheckpoint,
-    ) -> anyhow::Result<()> {
-        let mut copy = self.storage.start_transaction().await?;
-        let mut dal = copy.via_indexer_dal();
-        dal.use_rebuild().await?;
-        ensure!(
-            dal.coverage_gap(Some(saved), repair.replay_from).await?.is_none(),
-            IncompleteHistory("Payment history replay is incomplete or changed")
-        );
-        copy.rollback().await?;
-        Ok(())
-    }
-
-    /// Only a fork's opening wallets predate the first replayed block.
-    /// They are checked against the retained branch in replay_position.
-    async fn coverage_gap(
-        &mut self,
-        saved: Option<ScanCheckpoint>,
-        replay_from: Option<u32>,
-    ) -> anyhow::Result<Option<u32>> {
-        let replay_from = replay_from.map(i64::from);
+    /// Compare every payment and wallet with the ledger written when its block was scanned.
+    /// Without a checkpoint, the store must be empty.
+    pub async fn check_history(&mut self, saved: Option<ScanCheckpoint>) -> anyhow::Result<()> {
         let row = sqlx::query!(
             r#"
             WITH coverage AS (
@@ -77,7 +17,7 @@ impl ViaIndexerDal<'_, '_> {
                          sha256(int8send(e.height) || int8send(e.required_height) || e.required_hash || coalesce(a.effect_hash, ''::bytea))
                      END) IS DISTINCT FROM (e.deposits, e.withdrawals, e.wallets, e.effect_hash)
                 ), FALSE) AS mismatch
-                FROM (SELECT * FROM history_effects WHERE height >= $1) a
+                FROM history_effects a
                 FULL JOIN (
                     SELECT * FROM history_blocks
                     WHERE deposits > 0 OR withdrawals > 0 OR wallets > 0 OR effect_hash IS NOT NULL OR required_height IS NOT NULL
@@ -86,8 +26,8 @@ impl ViaIndexerDal<'_, '_> {
                 SELECT *, lag(hash) OVER (ORDER BY height ROWS UNBOUNDED PRECEDING) AS prev FROM history_blocks
             )
             SELECT
-                -- A completed repair can survive a restore that lost every active row.
-                (EXISTS(SELECT 1 FROM indexer_metadata) OR EXISTS(SELECT 1 FROM public.history_repairs)) AS "metadata!",
+                -- A finished repair can survive a restore that lost every active row.
+                (EXISTS(SELECT 1 FROM indexer_metadata) OR EXISTS(SELECT 1 FROM history_repairs)) AS "metadata!",
                 EXISTS(SELECT 1 FROM via_wallets WHERE l1_block_number <= 0) AS "undated!",
                 (SELECT newest FROM coverage) AS newest,
                 (SELECT mismatch FROM coverage) AS "mismatch!",
@@ -101,8 +41,7 @@ impl ViaIndexerDal<'_, '_> {
                            WHERE (r.height, r.hash) = (b.required_height, b.required_hash)
                        ))) AS "broken!"
             FROM path
-            "#,
-            replay_from.unwrap_or(i64::MIN)
+            "#
         )
         .instrument("history_coverage")
         .fetch_one(self.storage)
@@ -116,49 +55,52 @@ impl ViaIndexerDal<'_, '_> {
                 !row.metadata && row.headers == 0 && row.newest.is_none(),
                 "Missing or zero history checkpoint. History preserved."
             );
-            return Ok(None);
+            return Ok(());
         };
         let height = i64::from(saved.block.height);
-        let through = i64::from(saved.through().height);
-        ensure!(!row.broken, IncompleteHistory("Missing or disconnected Bitcoin ancestry"));
-        let span = row.first.zip(row.last);
-        if let Some(first) = replay_from {
-            ensure!(
-                row.headers == through - first + 1
-                    && (row.headers == 0 || span == Some((first, through))),
-                IncompleteHistory("Missing or disconnected replay ancestry")
-            );
-            if height == first - 1 {
-                ensure!(
-                    row.processed == 0 && row.newest.is_none() && !row.mismatch,
-                    IncompleteHistory("Unexpected effects before the first replayed block")
-                );
-                if let Some(required) = saved.required {
-                    let path = self.stored_path(required, 0).await?;
-                    ensure!(
-                        path.first().is_some_and(|(_, hash, _)| *hash == required.hash),
-                        IncompleteHistory("Replay opening lost its wallet dependency")
-                    );
-                }
-                return Ok(None);
-            }
-        } else if let Some((first, last)) = span {
-            ensure!(
-                row.headers == last - first + 1,
-                IncompleteHistory("Missing or disconnected Bitcoin ancestry")
-            );
-        }
-        let target = height.max(row.newest.max(row.scanned).unwrap_or_default());
-        if target == height
-            && row.scanned == Some(height)
-            && row.first.is_some_and(|first| row.processed == height - first + 1)
-            && row.last == Some(through)
+        let complete = !row.broken
             && !row.mismatch
-        {
-            self.check_position(saved).await?;
-            return Ok(None);
-        }
-        // A checkpoint without a ledger still needs a rebuild from the configured bootstrap.
-        Ok(Some(target.try_into()?))
+            && row.first.is_some_and(|first| {
+                row.processed == height - first + 1
+                    && row.headers == i64::from(saved.through().height) - first + 1
+            })
+            && row.scanned == Some(height)
+            && row.last == Some(saved.through().height.into())
+            && row.newest.map_or(true, |newest| newest <= height);
+        ensure!(complete, "Payment history differs from its stored blocks. History preserved.");
+        self.check_position(saved).await
+    }
+
+    async fn check_position(&mut self, saved: ScanCheckpoint) -> anyhow::Result<()> {
+        let found = sqlx::query!(
+            "SELECT height FROM history_blocks
+             WHERE height = $1 AND hash = $2 AND deposits IS NOT NULL
+               AND (required_height, required_hash) IS NOT DISTINCT FROM ($3::bigint, $4::bytea)
+               AND ($3 IS NULL OR EXISTS (SELECT 1 FROM history_blocks WHERE height = $3 AND hash = $4))",
+            i64::from(saved.block.height), hash_bytes(&saved.block),
+            saved.required.map(|b| i64::from(b.height)), saved.required.as_ref().map(hash_bytes)
+        )
+        .instrument("check_history_position")
+        .fetch_optional(self.storage)
+        .await?;
+        ensure!(
+            found.is_some(),
+            "Saved Bitcoin position differs from the stored path. History preserved."
+        );
+        Ok(())
+    }
+
+    pub async fn check_bootstrap(&mut self, txid: &str, height: u32) -> anyhow::Result<()> {
+        let matches = sqlx::query_scalar!(
+            "SELECT bool_and(tx_hash = lower($1)) FROM via_wallets
+             WHERE l1_block_number = $2 AND $2 = (SELECT min(height) FROM history_blocks)",
+            txid,
+            i64::from(height)
+        )
+        .instrument("check_history_bootstrap")
+        .fetch_one(self.storage)
+        .await?;
+        ensure!(matches == Some(true), "History bootstrap transaction changed. History preserved.");
+        Ok(())
     }
 }

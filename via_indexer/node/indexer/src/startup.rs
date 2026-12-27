@@ -1,196 +1,61 @@
-use std::{future::pending, time::Duration};
-
 use anyhow::{ensure, Context};
 use via_btc_client::{bootstrap::ViaBootstrap, client::CheckpointStatus};
 use via_indexer_dal::{
-    via_indexer_dal::{
-        History, HistoryStop, IncompleteHistory, PaymentCounts, Repair, ViaIndexerDal,
-        HISTORY_OWNER,
-    },
+    via_indexer_dal::{PaymentCounts, HISTORY_OWNER},
     Connection, ConnectionPool, Indexer, IndexerDal,
 };
-use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWalletsDetails};
+use zksync_types::btc_block::ScanCheckpoint;
 
-use crate::{recovery::staged_checkpoint, MODULE};
+use crate::MODULE;
 
-enum Seed<'a> {
-    Fresh,
-    Reset,
-    Rebuild(&'a Repair),
-}
-
-/// A pending repair can start only the history task. Its first poll resumes the separate copy.
+/// Refuse to resume a store that differs from its own ledger or from the configured bootstrap.
+/// A replaced Bitcoin block is not an error here. The first poll rewinds to the shared branch.
 pub(super) async fn initialize(
     pool: &ConnectionPool<Indexer>,
     bootstrap: &ViaBootstrap,
     restart_indexing: bool,
 ) -> anyhow::Result<()> {
-    // Drop the original connection before a retry needs to acquire one.
-    match open(pool.connection().await?, bootstrap, restart_indexing).await {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            tracing::error!("Cannot start Bitcoin history reader: {err:#}");
-            Err(HistoryStop::retry(pool, err, Duration::from_secs(5), pending::<()>()).await)
-        }
-    }
-}
-
-async fn open(
-    mut storage: Connection<'_, Indexer>,
-    bootstrap: &ViaBootstrap,
-    restart_indexing: bool,
-) -> anyhow::Result<()> {
+    let mut storage = pool.connection().await?;
     let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
+    let mut dal = transaction.via_indexer_dal();
     if restart_indexing {
-        return bootstrap_history(bootstrap, transaction, Seed::Reset).await;
+        tracing::warn!("Explicit history reset requested. Replacing indexed payments and wallets");
+        dal.reset_history().await?;
+        return seed(bootstrap, transaction).await;
     }
-    let mut dal = transaction.via_indexer_dal();
-    let saved = match dal.history(MODULE).await? {
-        Some(History::Ready(saved)) => saved,
-        Some(History::Repair(repair)) => return resume(bootstrap, transaction, repair).await,
-        None => {
-            dal.rebuild_target(None).await?;
-            return bootstrap_history(bootstrap, transaction, Seed::Fresh).await;
-        }
-    };
-
-    // A confirmed replacement must survive even if the wallets cannot be read.
-    let status = bootstrap.client.check_history_checkpoint(saved).await;
-    if let Ok(CheckpointStatus::Replaced(block)) = status {
-        tracing::warn!(?block, "Bitcoin block replaced. Scheduling repair");
-        HistoryStop::Replaced(block).commit(transaction, MODULE, saved).await?;
-    } else {
-        // A mixed restore needs a stop even if Bitcoin could not check the saved tip.
-        let audit = async {
-            let target = dal.rebuild_target(Some(saved)).await?;
-            if target.is_none() {
-                status?;
-                // The bootstrap can move after the saved tip was checked.
-                check_bootstrap(bootstrap, &mut dal, None).await?;
-            }
-            anyhow::Ok(target)
-        };
-        match audit.await {
-            Ok(None) => {
-                dal.wallets_at(saved.block.height).await?;
-                return Ok(transaction.commit().await?);
-            }
-            Ok(target) => {
-                dal.pause_history(MODULE, target).await?;
-                transaction.commit().await?;
-            }
-            Err(error) => {
-                let reason = error.downcast::<IncompleteHistory>()?;
-                HistoryStop::Disputed(reason.0).commit(transaction, MODULE, saved).await?;
-                return Err(reason.into());
-            }
-        }
+    let saved = dal.read_checkpoint(MODULE).await?;
+    dal.check_history(saved).await?;
+    if saved.is_none() {
+        return seed(bootstrap, transaction).await;
     }
 
-    // Committing the stop released the lock. Reacquire it before reading the plan.
-    let mut transaction = HISTORY_OWNER.begin(&mut storage).await?;
-    let Some(History::Repair(repair)) = transaction.via_indexer_dal().history(MODULE).await? else {
-        anyhow::bail!("History changed before starting repair");
-    };
-    resume(bootstrap, transaction, repair).await
+    // The ledger already links the start height to the block that mined the bootstrap.
+    let state = bootstrap.mined_state().await?;
+    let height = state.starting_block_number;
+    // Wallet rows use the normalized ID without input scripts.
+    dal.check_bootstrap(&state.bootstrap_tx_id.to_string(), height).await?;
+    ensure!(dal.wallets_at(height).await? == state.wallets, "History bootstrap wallets changed");
+    transaction.commit().await.map_err(Into::into)
 }
 
-async fn check_bootstrap(
-    bootstrap: &ViaBootstrap,
-    dal: &mut ViaIndexerDal<'_, '_>,
-    replay_from: Option<u32>,
-) -> anyhow::Result<()> {
-    // Bitcoin looks up the configured txid, but wallet rows use the normalized ID without input scripts.
-    let (state, start) = bootstrap.process_bootstrap_messages().await?;
-    if let Some(first) = replay_from {
-        ensure!(first == state.starting_block_number, "History rebuild bootstrap height changed");
-    }
-    // A different configured transaction alone is not evidence that the stored branch changed.
-    dal.check_bootstrap(&state.bootstrap_tx_id.to_string()).await?;
-    dal.check_position(start).await?;
-    ensure!(
-        dal.wallets_at(state.starting_block_number).await? == state.wallets,
-        "History bootstrap wallets changed"
-    );
-    Ok(())
-}
-
-async fn resume(
+async fn seed(
     bootstrap: &ViaBootstrap,
     mut transaction: Connection<'_, Indexer>,
-    repair: Repair,
-) -> anyhow::Result<()> {
-    let mut dal = transaction.via_indexer_dal();
-    if !repair.rebuild {
-        dal.check_original(&repair).await?;
-        check_bootstrap(bootstrap, &mut dal, None).await?;
-    }
-    let saved = match staged_checkpoint(&mut dal, &repair).await? {
-        Some(saved) => {
-            dal.check_replay(&repair, saved).await?;
-            dal.use_rebuild().await?;
-            if repair.rebuild {
-                check_bootstrap(bootstrap, &mut dal, repair.replay_from).await?;
-            }
-            saved
-        }
-        None if repair.rebuild => {
-            return bootstrap_history(bootstrap, transaction, Seed::Rebuild(&repair)).await
-        }
-        None => {
-            let status = bootstrap.client.check_history_checkpoint(repair.original).await?;
-            ensure!(
-                matches!(status, CheckpointStatus::Replaced(_)),
-                "Bitcoin history stopped after a replaced block. The original branch returned. \
-                 Preserve history and reconcile."
-            );
-            repair.original
-        }
-    };
-    dal.wallets_at(saved.block.height).await?;
-    transaction.commit().await?;
-    Ok(())
-}
-
-async fn bootstrap_history(
-    bootstrap: &ViaBootstrap,
-    mut transaction: Connection<'_, Indexer>,
-    seed: Seed<'_>,
 ) -> anyhow::Result<()> {
     let mut dal = transaction.via_indexer_dal();
     let (state, checkpoint) = bootstrap.process_bootstrap_messages().await?;
-    let start = state.starting_block_number;
-    let CheckpointStatus::Active(active) =
-        bootstrap.client.check_history_checkpoint(checkpoint).await?
-    else {
-        anyhow::bail!("Bitcoin bootstrap changed before history initialization");
-    };
-    let path = active.opening_path()?;
-    let (parent, blocks) = path.split_first().context("Missing bootstrap ancestry")?;
-    if let Seed::Rebuild(repair) = seed {
-        ensure!(start == checkpoint.block.height, "Bootstrap height mismatch");
-        dal.seed_replay(repair, checkpoint).await?;
-        dal.use_rebuild().await?;
-        dal.insert_wallets(&SystemWalletsDetails::try_from(&state)?, start.into()).await?;
-    } else {
-        if let Seed::Reset = seed {
-            tracing::warn!(
-                start,
-                "Explicit history reset requested. Replacing indexed payments and wallets"
-            );
-            dal.reset_history().await?;
+    let path = match bootstrap.client.check_history_checkpoint(checkpoint).await? {
+        CheckpointStatus::Active(active) => active.opening_path()?,
+        CheckpointStatus::Replaced(_) => {
+            anyhow::bail!("Bitcoin bootstrap changed before history initialization")
         }
-        dal.init_from_bootstrap(MODULE, &state, checkpoint).await?;
-    }
-    dal.record_path(
-        ScanCheckpoint::at(parent.height, parent.hash),
-        checkpoint,
-        blocks,
-        &[PaymentCounts::default()],
-    )
-    .await?;
+    };
+    let (parent, blocks) = path.split_first().context("Missing bootstrap ancestry")?;
+    dal.init_from_bootstrap(MODULE, &state, checkpoint).await?;
+    let opening = ScanCheckpoint::at(parent.height, parent.hash);
+    dal.record_path(opening, checkpoint, blocks, &[PaymentCounts::default()]).await?;
     bootstrap.client.confirm_checkpoint(checkpoint).await?;
     transaction.commit().await?;
-    tracing::info!("Indexer replays the blocks after bootstrap block {start}");
+    tracing::info!("Indexer replays the blocks after {}", state.starting_block_number);
     Ok(())
 }

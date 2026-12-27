@@ -70,7 +70,6 @@ async fn a_later_approval_extends_the_stored_path_without_rewriting_the_middle(
     assert_eq!(fixture.position().await?.through().hash, canonical[&12]);
     fixture.scan(&[12]).await?;
     assert_eq!(fixture.reopen_wallets().await?, old);
-    assert!(!fixture.stopped().await?);
     Ok(())
 }
 
@@ -79,26 +78,49 @@ async fn a_replay_opening_keeps_its_later_wallet_dependency() -> anyhow::Result<
     let (chain, genesis) = Chain::late_approvals(&fixture_wallets());
     let (fixture, source) = Fixture::switchable(chain, genesis).await?;
     fixture.scan(&[2, 3, 12]).await?;
-    // Replacing the proposal at 12 replays approval 3, retaining approval 2 and its path to 9.
-    source.lock().unwrap().block(12, 1, vec![]);
-    fixture.open(false).await?;
+    // Replacing the proposal at 12 rescans approval 3, retaining approval 2 and its path to 9.
+    {
+        let mut chain = source.lock().unwrap();
+        let proposal = chain.block_by_hash(chain.canonical[&12]).txdata[1].clone();
+        chain.block(12, 1, vec![]);
+        chain.block(13, 1, vec![proposal]);
+    }
+    // The rescan of 3 ends that batch, and the same poll goes on to the visible height.
+    fixture.recover().await?;
+    let sql = "SELECT required_height, (SELECT min(height) FROM archived_blocks), anchor_height
+               FROM history_blocks, history_repairs WHERE height = 2";
+    assert_eq!(fixture.row::<(i64, i64, i64)>(sql).await?, (9, 3, 2));
+    assert_eq!(fixture.checkpoint().await?, 12);
+    fixture.open(false).await
+}
+
+/// The reader is still at 3, so blocks 4 to 9 are only evidence for the approval at 2.
+#[tokio::test]
+async fn a_repair_keeps_unread_headers_that_an_earlier_approval_needs() -> anyhow::Result<()> {
+    let (chain, genesis) = Chain::late_approvals(&fixture_wallets());
+    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
+    fixture.scan(&[2, 3]).await?;
+    let late = fixture.position().await?.through();
+    remine_proposal(&mut source.lock().unwrap(), late, 1);
     fixture.poll().await?;
+    assert_eq!(fixture.checkpoint().await?, 3);
+    // Startup compares every header up to the later proposal with the ledger.
     fixture.open(false).await?;
-    // No successor in the copy can expose a change to the last header.
-    let damage =
-        "UPDATE via_history_rebuild.history_blocks SET hash = parent_hash WHERE height = 9";
-    assert_eq!(fixture.execute(damage).await?, 1);
-    fixture.assert_paused("Replay opening lost its wallet dependency", Hold::Retry).await
+    fixture.scan(&[12]).await?;
+    fixture.open(false).await
 }
 
 #[tokio::test]
 async fn replacing_only_a_late_proposal_rechecks_the_earlier_approval() -> anyhow::Result<()> {
     let (fixture, source) = Fixture::late_proposal(4).await?;
     let saved = fixture.position().await?;
+    source.lock().unwrap().block(4, 1, vec![]);
+    // Nobody can decide the approval again until the new branch mines the proposal.
+    assert_retry(fixture.poll().await, "Transaction has no block inclusion");
+    assert_eq!(fixture.position().await?, saved);
     let required = {
         let mut chain = source.lock().unwrap();
         let proposal = chain.block_by_hash(saved.through().hash).txdata[1].clone();
-        chain.block(4, 1, vec![]);
         chain.block(5, 1, vec![proposal])
     };
     fixture.recover().await?;
@@ -106,129 +128,75 @@ async fn replacing_only_a_late_proposal_rechecks_the_earlier_approval() -> anyho
     assert_eq!(next.block, saved.block);
     assert_eq!(next.required, Some(BitcoinBlock { height: 5, hash: required }));
     assert_eq!(fixture.wallets_after(2).await?, fixture_wallets());
-    let archived: Vec<i64> =
-        sqlx::query_scalar("SELECT height FROM archived_blocks ORDER BY height")
-            .fetch_all(fixture.pool.connection().await?.conn())
-            .await?;
-    assert_eq!(archived, [2, 3, 4]);
+    let archived = "SELECT ARRAY(SELECT height FROM archived_blocks ORDER BY height)";
+    assert_eq!(fixture.row::<(Vec<i64>,)>(archived).await?.0, [2, 3, 4]);
     fixture.scan(&[5]).await?;
     assert!(fixture.deposits().await?.is_empty());
     Ok(())
 }
 
+/// The new branch also has a block people have not seen, with an approval nobody can verify yet.
 #[tokio::test]
-async fn a_second_fork_cannot_exceed_the_limit_during_a_long_wallet_replay() -> anyhow::Result<()> {
-    for displaced in [100, 101] {
-        let (fixture, source) = Fixture::late_proposal(104).await?;
-        fixture.scan(&[102, 104]).await?;
-        let old = fixture.position().await?;
-        assert!(old.required.is_none());
-        let original = fixture.deposits().await?;
-        assert_eq!(original.len(), 1);
-        let proposal = {
-            let mut chain = source.lock().unwrap();
-            let proposal = chain.block_by_hash(old.block.hash).txdata[1].clone();
-            chain.block(104, 1, vec![proposal.clone()]);
-            proposal
-        };
-        fixture.open(false).await?;
-        fixture.poll().await?;
-        // Only 104 changed, but the approval at 2 depends on it.
-        // The replay therefore starts at 2 and needs more than one batch.
-        let plan = "SELECT replay_from FROM history_repairs";
-        assert_eq!(fixture.row::<(i64,)>(plan).await?, (2,));
-        // The second fork can replace many more blocks while leaving that starting point intact.
-        let replacement = {
-            let mut chain = source.lock().unwrap();
-            for height in (105 - displaced)..104 {
-                chain.block(height, 2, vec![]);
-            }
-            chain.block(104, 2, vec![proposal])
-        };
-        // Restart with the approval replayed but the payments still in the original history.
-        fixture.poll().await?;
-        let progress = "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata";
-        assert_eq!(fixture.row::<(i64,)>(progress).await?, (2,));
-        assert_eq!(fixture.deposits().await?, original);
-        if displaced == 100 {
-            fixture.recover().await?;
-            assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, replacement));
-            let range = "SELECT min(height), max(height) FROM archived_blocks";
-            assert_eq!(fixture.row::<(i64, i64)>(range).await?, (2, 104));
-            assert!(fixture.deposits().await?.is_empty());
-        } else {
-            fixture.assert_paused("exceeds the history repair limit", Hold::Dispute).await?;
-            assert_eq!(fixture.deposits().await?, original);
-            assert_eq!(fixture.saved_block().await?, old.block);
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_displaced_proposal_rolls_back_the_replay_batch() -> anyhow::Result<()> {
-    let (fixture, source) = Fixture::late_proposal(3).await?;
-    let saved = fixture.position().await?;
+async fn an_unverified_approval_above_the_visible_height_cannot_hold_back_a_repair(
+) -> anyhow::Result<()> {
+    let old = fixture_wallets();
+    let (mut chain, genesis, _, approval) = bridge_proposal(&old);
+    chain.block(2, 0, vec![]);
+    chain.block(3, 0, vec![deposit(&old.bridge, 11)]);
+    let (fixture, source) = Fixture::switchable(chain, genesis).await?;
     fixture.scan(&[3]).await?;
-    let old = fixture.deposits().await?;
-    fixture.rewind_position(saved).await?;
-    fixture.open(false).await?;
-    fixture.poll().await?;
-    // Only the final check sees the different block.
-    let server = reply_to(source, "getblockhash", json!(3), move |chain, _| {
-        let replacement = chain.block(3, 1, vec![]);
-        chain.canonical.insert(3, saved.through().hash);
-        json!(replacement)
-    })?;
-    assert_replay_pending(fixture.poll_at(&server.url("replay")).await, saved.through());
-    let progress = "SELECT last_indexer_l1_block FROM via_history_rebuild.indexer_metadata";
-    assert_eq!(fixture.row::<(i64,)>(progress).await?, (2,));
-    assert!(fixture.deposit_ids("via_history_rebuild.deposits").await?.is_empty());
-    assert!(fixture.stopped().await?);
-    assert_eq!(fixture.deposits().await?, old);
-    fixture.recover().await?;
-    assert_eq!(fixture.deposits().await?, old);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_later_header_only_blocks_publication_if_it_was_processed() -> anyhow::Result<()> {
-    for processed in [false, true] {
-        let (fixture, _) = Fixture::late_proposal(5).await?;
-        let saved = fixture.position().await?;
-        let mut store = fixture.pool.connection().await?;
-        sqlx::raw_sql(
-            "CREATE TEMP TABLE headers AS SELECT * FROM history_blocks;
-             DELETE FROM history_blocks;",
-        )
-        .execute(store.conn())
-        .await?;
-        fixture.open(false).await?;
-        sqlx::query("INSERT INTO history_blocks SELECT * FROM headers")
-            .execute(store.conn())
-            .await?;
-        if processed {
-            // Even a scan of an empty block would put the restored ledger ahead of this plan.
-            sqlx::query("UPDATE history_blocks SET deposits = 0, withdrawals = 0, wallets = 0 WHERE height = 3")
-                .execute(store.conn())
-                .await?;
-            fixture.assert_paused("history beyond the replay target", Hold::Dispute).await?;
-        } else {
-            fixture.recover().await?;
-            assert_eq!(fixture.position().await?, saved);
-        }
+    assert_eq!(fixture.deposits().await?.len(), 1);
+    {
+        let mut chain = source.lock().unwrap();
+        chain.block(3, 1, vec![]);
+        chain.block(4, 1, vec![approval]);
     }
+    fixture.scan(&[3]).await?;
+    assert!(fixture.deposits().await?.is_empty());
+    assert_retry(fixture.poll().await, "Cannot verify bridge proposal");
+    assert_eq!(fixture.checkpoint().await?, 3);
     Ok(())
 }
 
 #[tokio::test]
-async fn restoring_a_checkpoint_also_compares_its_later_wallet_evidence() -> anyhow::Result<()> {
-    let (fixture, _) = Fixture::late_proposal(5).await?;
+async fn a_shorter_replacement_waits_until_it_reaches_the_saved_proposal() -> anyhow::Result<()> {
+    let (fixture, source) = Fixture::late_proposal(5).await?;
     let saved = fixture.position().await?;
-    fixture.scan(&[5]).await?;
-    fixture.rewind_position(saved).await?;
-    fixture.open(false).await?;
-    assert!(fixture.stopped().await?);
-    fixture.execute("UPDATE history_blocks SET parent_hash = hash WHERE height = 4").await?;
-    fixture.assert_paused("stored Bitcoin ancestry", Hold::Dispute).await
+    let required = {
+        let mut chain = source.lock().unwrap();
+        let proposal = chain.block_by_hash(saved.through().hash).txdata[1].clone();
+        chain.canonical.remove(&5);
+        chain.block(3, 1, vec![]);
+        BitcoinBlock { height: 4, hash: chain.block(4, 1, vec![proposal]) }
+    };
+    // The new tip is above the scan position but cannot show what replaced block 5.
+    assert_retry(fixture.poll().await, "Bitcoin tip 4 is below 5");
+    assert_eq!(fixture.position().await?, saved);
+    source.lock().unwrap().block(5, 1, vec![]);
+    fixture.poll().await?;
+    assert_eq!(fixture.position().await?.required, Some(required));
+    Ok(())
+}
+
+/// The limit counts displaced blocks, however far back the approval that depends on them is.
+#[tokio::test]
+async fn one_poll_replaces_100_blocks_and_rescans_103() -> anyhow::Result<()> {
+    let (fixture, source) = Fixture::late_proposal(104).await?;
+    fixture.scan(&[102, 104]).await?;
+    let old = fixture.position().await?;
+    assert_eq!(fixture.deposits().await?.len(), 1);
+    // The approval at 2 depends on 104, so the rescan needs more than one batch.
+    let replacement = {
+        let mut chain = source.lock().unwrap();
+        for height in 5..104 {
+            chain.block(height, 2, vec![]);
+        }
+        remine_proposal(&mut chain, old.block, 2)
+    };
+    fixture.poll().await?;
+    assert_eq!(fixture.position().await?, ScanCheckpoint::at(104, replacement));
+    let range = "SELECT min(height), max(height) FROM archived_blocks";
+    assert_eq!(fixture.row::<(i64, i64)>(range).await?, (2, 104));
+    assert!(fixture.deposits().await?.is_empty());
+    Ok(())
 }

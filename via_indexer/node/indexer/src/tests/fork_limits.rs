@@ -8,24 +8,19 @@ const COMMON: u32 = 2;
 impl Fixture {
     /// Poll until `tip` is saved, however many blocks one poll reads.
     async fn scan_to(&self, tip: BitcoinBlock) -> anyhow::Result<()> {
-        let reader = reader(&self.pool, &self.server.url("catch-up"));
+        let reader = self.reader(&self.server.url("catch-up"));
         for _ in 0..10 {
-            reader.loop_iteration(self.pool.connection().await?).await?;
-            if self.saved_block().await? == tip {
+            let more = reader.loop_iteration(self.pool.connection().await?).await?;
+            let saved = self.position().await?.block;
+            assert_eq!(more, saved.height < tip.height, "saved {saved:?}, tip {tip:?}");
+            if saved == tip {
                 return Ok(());
             }
         }
         anyhow::bail!("History did not reach Bitcoin block {}", tip.height)
     }
 
-    // The reader rejects stopped checkpoints, but a refusal must preserve both fields.
-    pub(super) async fn saved_block(&self) -> anyhow::Result<BitcoinBlock> {
-        let sql = "SELECT last_indexer_l1_block, last_indexer_l1_hash FROM indexer_metadata";
-        let (height, hash): (i64, String) = self.row(sql).await?;
-        Ok(BitcoinBlock { height: height.try_into()?, hash: hash.parse()? })
-    }
-
-    async fn payments(&self, table: &str) -> anyhow::Result<Vec<(i64, String)>> {
+    pub(super) async fn payments(&self, table: &str) -> anyhow::Result<Vec<(i64, String)>> {
         let query =
             format!("SELECT block_number, encode(tx_id, 'hex') FROM {table} ORDER BY block_number");
         let mut storage = self.pool.connection().await?;
@@ -36,7 +31,6 @@ impl Fixture {
 /// Saved history after Bitcoin replaced its newest blocks.
 struct Fork {
     fixture: Fixture,
-    old_tip: BitcoinBlock,
     new_tip: BitcoinBlock,
     original: Vec<(i64, String)>,
     replacement: Vec<(i64, String)>,
@@ -59,7 +53,7 @@ impl Fork {
 
         let (original, replacement) = (recorded(&original), recorded(&replacement));
         assert_eq!(fixture.payments("deposits").await?, original);
-        Ok(Self { fixture, old_tip, new_tip, original, replacement })
+        Ok(Self { fixture, new_tip, original, replacement })
     }
 
     async fn assert_replaced(&self) -> anyhow::Result<()> {
@@ -68,19 +62,6 @@ impl Fork {
         assert_eq!(self.fixture.payments("deposits").await?, self.replacement);
         // The payment in the common block was never displaced.
         assert_eq!(self.fixture.payments("archived_deposits").await?, self.original[1..]);
-        Ok(())
-    }
-
-    async fn assert_refused(&self, reason: &str, hold: Hold) -> anyhow::Result<()> {
-        assert_replay_pending(self.fixture.poll().await, self.old_tip);
-        // Exercise the running reader's fork walk before startup can reject a gap on its own.
-        assert_error(self.fixture.poll().await, reason);
-        // A restart must not get past the refusal.
-        for _ in 0..2 {
-            self.fixture.assert_paused(reason, hold).await?;
-            assert_eq!(self.fixture.saved_block().await?, self.old_tip);
-            assert_eq!(self.fixture.payments("deposits").await?, self.original);
-        }
         Ok(())
     }
 }
@@ -111,7 +92,9 @@ async fn a_fork_of_100_saved_blocks_is_replaced() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_fork_of_101_saved_blocks_keeps_the_original() -> anyhow::Result<()> {
-    Fork::new(101, 0).await?.assert_refused("exceeds the history repair limit", Hold::Dispute).await
+    let fixture = Fork::new(101, 0).await?.fixture;
+    let original = fixture.deposits().await?;
+    fixture.assert_kept(&original, "exceeds the history repair limit").await
 }
 
 #[tokio::test]
@@ -119,11 +102,31 @@ async fn blocks_added_by_a_longer_branch_do_not_count_as_displaced() -> anyhow::
     Fork::new(3, 120).await?.assert_replaced().await
 }
 
+/// The first fork replaces one block, but its approval at 2 depends on it and is scanned again.
 #[tokio::test]
-async fn a_missing_saved_parent_keeps_the_original() -> anyhow::Result<()> {
-    // The previous test recovers from this fork when every saved block is present.
-    let fork = Fork::new(3, 120).await?;
-    let parent = format!("DELETE FROM history_blocks WHERE height = {}", COMMON + 2);
-    assert_eq!(fork.fixture.execute(&parent).await?, 1);
-    fork.assert_refused("disconnected Bitcoin ancestry", Hold::Retry).await
+async fn a_second_fork_during_the_scan_counts_against_the_same_limit() -> anyhow::Result<()> {
+    for (first, refused) in [(2, true), (3, false)] {
+        let (fixture, source) = Fixture::late_proposal(102).await?;
+        fixture.scan(&[102]).await?;
+        let (old, original) = (fixture.position().await?.block, fixture.deposits().await?);
+        let shallow = remine_proposal(&mut source.lock().unwrap(), old, 1);
+        let server = reply_to(source, "getblockheader", json!(shallow), move |chain, req| {
+            let reply = chain.answer(req);
+            for height in first..102 {
+                chain.block(height, 2, vec![]);
+            }
+            remine_proposal(chain, old, 2);
+            reply
+        })?;
+        let result = fixture.poll_at(&server.url("deeper")).await;
+        if refused {
+            assert_error(result, "exceeds the history repair limit");
+            assert_eq!(fixture.position().await?.block, old);
+            assert_eq!(fixture.deposits().await?, original);
+        } else {
+            result?;
+            assert!(fixture.deposits().await?.is_empty());
+        }
+    }
+    Ok(())
 }
