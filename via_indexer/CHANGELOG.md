@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.0.0](https://github.com/vianetwork/via-core/compare/via_indexer-v1.1.0...via_indexer-v2.0.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **via-btc:** preserve payment history and retry saved inscriptions ([#478](https://github.com/vianetwork/via-core/issues/478))
+
+### Features
+
+* **via-verifier:** implement the durable withdrawal lifecycle ([666dc9e](https://github.com/vianetwork/via-core/commit/666dc9e8124502dbbbd109ea3a18712d51db68a8))
+
+
+### Bug Fixes
+
+* **via-btc:** preserve payment history and retry saved inscriptions ([#478](https://github.com/vianetwork/via-core/issues/478)) ([123d77d](https://github.com/vianetwork/via-core/commit/123d77d7d34ac69ac4c43d06080fb87f164b2f47))
+* **via-indexer:** repair payment history after verified Bitcoin forks ([#493](https://github.com/vianetwork/via-core/issues/493)) ([949e0b9](https://github.com/vianetwork/via-core/commit/949e0b9cf63926ded71aff4c911c1112b8541367))
+
 ## [1.1.0](https://github.com/vianetwork/via-core/compare/via_indexer-v1.0.0...via_indexer-v1.1.0) (2025-12-05)
 
 
