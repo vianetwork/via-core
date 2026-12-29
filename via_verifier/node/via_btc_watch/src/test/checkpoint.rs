@@ -173,9 +173,9 @@ async fn unknown_vote_does_not_block_the_verifier() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn vote_eligibility_follows_proof_order_in_the_same_block_across_restart(
-) -> anyhow::Result<()> {
-    for proof_first in [false, true] {
+async fn a_vote_counts_in_either_order_within_one_block() -> anyhow::Result<()> {
+    // One scan reads all blocks, and a vote mined in an earlier block than its proof must not count.
+    for (proof_first, split) in [(false, false), (true, false), (false, true)] {
         let fixture = BitcoinFixture::new()?;
         let txid = {
             let mut chain = fixture.chain.lock().unwrap();
@@ -184,13 +184,21 @@ async fn vote_eligibility_follows_proof_order_in_the_same_block_across_restart(
             chain.transactions.insert(txid.to_string(), proof.clone());
             let vote = bitcoin_chain::vote_for(txid);
             let messages = if proof_first { vec![proof, vote] } else { vec![vote, proof] };
-            chain.block(2, 0, messages);
+            if split {
+                for (height, tx) in (2..).zip(messages) {
+                    chain.block(height, 0, vec![tx]);
+                }
+            } else {
+                chain.block(2, 0, messages);
+                chain.block(3, 0, vec![]);
+            }
             txid
         };
         let (pool, mut storage) = fixture.seeded_store(1).await?;
-        for height in [2, 3] {
-            if height == 3 {
-                fixture.add_block(3, None);
+        // A restart after the next empty block must keep the single vote.
+        for height in [3, 4] {
+            if height == 4 {
+                fixture.add_block(4, None);
                 fixture.sync_headers(&mut storage).await?;
             }
             fixture.watcher(pool.clone())?.loop_iteration(&mut storage).await?;
@@ -198,7 +206,7 @@ async fn vote_eligibility_follows_proof_order_in_the_same_block_across_restart(
             let mut votes = storage.via_votes_dal();
             let proof = via_verifier_types::utils::convert_txid_to_h256(txid);
             let id = votes.get_votable_transaction_id(proof.as_bytes()).await?.unwrap();
-            let expected = i64::from(proof_first);
+            let expected = i64::from(!split);
             assert_eq!(votes.get_vote_count(id).await?, (0, expected, expected));
         }
     }

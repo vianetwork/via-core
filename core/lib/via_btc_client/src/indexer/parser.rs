@@ -908,18 +908,12 @@ impl MessageParser {
         // Governance reads only the first OP_RETURN and skips one byte after the tag.
         // Proposal IDs occupy the next 32 bytes. Addresses use the entire remainder.
         let output = tx.output.iter().find(|out| out.script_pubkey.is_op_return())?;
-        // A P2WSH governance address makes the payload long enough to need OP_PUSHDATA1.
-        let mut instructions = output.script_pubkey.instructions_minimal();
-        let push = instructions.nth(1)?.ok()?;
-        let data = push.push_bytes()?.as_bytes();
+        // Via's tools push the tag and its value separately.
+        // In the raw script the skipped byte is the length of the second push.
+        let data = output.script_pubkey.as_bytes().get(2..)?;
         let payload = |tag: &[u8]| data.strip_prefix(tag)?.get(1..);
         let proposal = |tag| Txid::from_slice(payload(tag)?.get(..32)?).ok();
-        let address = |tag| {
-            if instructions.clone().next().is_some() {
-                return None;
-            }
-            Address::from_str(std::str::from_utf8(payload(tag)?).ok()?).ok()
-        };
+        let address = |tag| Address::from_str(std::str::from_utf8(payload(tag)?).ok()?).ok();
         let inputs = || tx.input.iter().map(|input| input.previous_output).collect();
         let common = || {
             Some(CommonFields {
@@ -1086,6 +1080,36 @@ pub(super) mod tests {
             truncated.output.push(valid.clone());
             assert!(parser.parse_protocol_upgrade_transactions(&truncated, 42).is_empty());
         }
+    }
+
+    #[test]
+    fn governance_values_in_their_own_push_are_read_from_mined_scripts() {
+        let parser = MessageParser::new(Network::Testnet);
+        let parse = |script| {
+            let mut tx = bridge_transaction(&[]);
+            tx.output[1].script_pubkey = ScriptBuf::from_hex(script).unwrap();
+            parser.parse_protocol_upgrade_transactions(&tx, 42)
+        };
+        // Bitcoin testnet4 transaction a5142270154c058dca432ffe5daa857d0ebd425632696c15bb06fd357861d00c.
+        let messages = parse("6a105649415f50524f544f434f4c3a474f563e746231717436777a7238337a37326a76766d716776363672746130383867633630376c343377773070346d7a7a3030723273376630666e71716b39616871");
+        let [FullInscriptionMessage::UpdateGovernance(update)] = messages.as_slice() else {
+            panic!("expected the governance change, got {messages:?}");
+        };
+        assert_eq!(
+            update.input.address,
+            Address::from_str("tb1qt6wzr83z72jvvmqgv66rta088gc607l43ww0p4mzz00r2s7f0fnqqk9ahq")
+                .unwrap()
+        );
+        // Bitcoin testnet4 transaction d85f51a53e6fe4499809c10adf0e439bfab7d3d10b3eb4916c1d8b8778a3686f.
+        let messages = parse("6a145649415f50524f544f434f4c3a555047524144452077b9d8b611194a5480fb58795626f1067dea9a807add2633c1c3fa0844de22f7");
+        let [FullInscriptionMessage::SystemContractUpgrade(upgrade)] = messages.as_slice() else {
+            panic!("expected the protocol upgrade, got {messages:?}");
+        };
+        assert_eq!(
+            upgrade.input.proposal_tx_id,
+            Txid::from_str("f722de4408fac3c13326dd7a809aea7d06f126567958fb80544a1911b6d8b977")
+                .unwrap()
+        );
     }
 
     fn assert_deposit(

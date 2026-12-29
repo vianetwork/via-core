@@ -24,8 +24,11 @@ the proposal was mined. A permanently missing proposal can therefore stop the re
 ## One decision for each block
 
 Check each proposed address against the configured Bitcoin network and the role it would take. Governance accepts P2WPKH
-or P2WSH, a sequencer or verifier must use P2WPKH, and a bridge must use Taproot. Decode the first OP_RETURN push with
-its length prefix, including the longer push needed for a P2WSH governance address.
+or P2WSH, a sequencer or verifier must use P2WPKH, and a bridge must use Taproot.
+
+Governance tools push the tag and its value separately. Read the raw script of the first OP_RETURN output after its
+opcode and length byte. Skip one byte after the tag, which is the length of the second push. Released readers use the
+same rule, so mixed versions agree on every message.
 
 A bridge proposal must include a nonempty list of distinct verifiers. Reject the entire instruction if even one member
 is missing, malformed, duplicated or ineligible. Dropping that member would install a set governance never approved. An
@@ -81,9 +84,9 @@ reader's scan position or with an unknown Bitcoin height. Either blocks cleanup.
 establish which block supplied a deposit executed independently through L2 sync. This follows the
 [recovery decision](0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
 
-Older readers could count wrong-network addresses, skip malformed members and overlook long governance pushes. A replay
-can therefore choose different wallets. Stop older writers before migration. Reconcile earlier approvals and verify
-agreement across the four roles before allowing a bridge change.
+Older readers could count wrong-network addresses and skip malformed members. A replay can therefore choose different
+wallets. Stop older writers before migration. Reconcile earlier approvals and verify agreement across the four roles
+before allowing a bridge change.
 [ADR 0015](0015-verifier-set-at-proof-inclusion-decides-finalization.md) fixes the verifier set at proof inclusion and
 rejects a rotation while an earlier proof remains open. Enforcing both rules from the same Bitcoin history remains
 separate work. Until then, keep approvals out of Bitcoin while any earlier proof is open. A code upgrade cannot repair

@@ -260,8 +260,9 @@ impl Chain {
         hash
     }
 
-    /// A governance OP_RETURN `payload` spending a historical output of `governance`.
-    pub fn approval(&mut self, governance: &Address, payload: &[u8]) -> Transaction {
+    /// Spends a historical output of `governance`.
+    /// Via's tools push the tag and its value separately.
+    pub fn approval(&mut self, governance: &Address, tag: &[u8], value: &[u8]) -> Transaction {
         let mut funding = transaction(vec![TxOut {
             value: Amount::from_sat(100_000),
             script_pubkey: governance.script_pubkey(),
@@ -269,7 +270,14 @@ impl Chain {
         funding.lock_time = absolute::LockTime::from_consensus(self.transactions.len() as u32);
         let mut approval = transaction(vec![
             TxOut { value: Amount::from_sat(90_000), script_pubkey: governance.script_pubkey() },
-            TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(push(payload)) },
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::builder()
+                    .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+                    .push_slice(push(tag))
+                    .push_slice(push(value))
+                    .into_script(),
+            },
         ]);
         approval.input[0].previous_output = OutPoint { txid: funding.compute_txid(), vout: 0 };
         self.transactions.insert(funding.compute_txid().to_string(), funding);
@@ -294,17 +302,13 @@ impl Chain {
 
     pub fn approve_upgrade(&mut self, governance: &Address, proposal: &Transaction) -> Transaction {
         let id = proposal.compute_txid();
-        let mut payload = b"VIA_PROTOCOL:UPGRADE\0".to_vec();
-        payload.extend(id.to_byte_array());
         self.transactions.insert(id.to_string(), proposal.clone());
-        self.approval(governance, &payload)
+        self.approval(governance, b"VIA_PROTOCOL:UPGRADE", &id.to_byte_array())
     }
 
     /// `governance` hands governance to `new`.
     pub fn governance_update(&mut self, governance: &Address, new: &Address) -> Transaction {
-        let mut payload = b"VIA_PROTOCOL:GOV\0".to_vec();
-        payload.extend(new.to_string().as_bytes());
-        self.approval(governance, &payload)
+        self.approval(governance, b"VIA_PROTOCOL:GOV", new.to_string().as_bytes())
     }
 
     /// Returns the proposal and its approval so tests can mine them independently.
@@ -326,10 +330,9 @@ impl Chain {
     }
 
     pub fn approve_bridge(&mut self, governance: &Address, proposal: &Transaction) -> Transaction {
-        let mut payload = b"VIA_PROTOCOL:BRI\0".to_vec();
-        payload.extend(proposal.compute_txid().to_byte_array());
-        self.transactions.insert(proposal.compute_txid().to_string(), proposal.clone());
-        self.approval(governance, &payload)
+        let id = proposal.compute_txid();
+        self.transactions.insert(id.to_string(), proposal.clone());
+        self.approval(governance, b"VIA_PROTOCOL:BRI", &id.to_byte_array())
     }
 
     /// Approve the same proposal on either side of a return to the original bridge.
@@ -411,8 +414,6 @@ async fn one_opening_governance_wallet_can_rotate_all_roles_in_either_order() ->
         let mut chain = Chain::default();
         chain.block(1, 0, vec![]);
         let saved = chain.checkpoint(1);
-        let mut payload = b"VIA_PROTOCOL:SEQ\0".to_vec();
-        payload.extend(sequencer.to_string().as_bytes());
         let proposal = get_mock_inscriber_and_conditions(MockBitcoinOpsConfig {
             network: Some(Network::Regtest),
             ..MockBitcoinOpsConfig::default()
@@ -434,7 +435,11 @@ async fn one_opening_governance_wallet_can_rotate_all_roles_in_either_order() ->
         let id = bitcoin::Txid::from(approval.compute_ntxid());
         let mut updates = vec![
             chain.governance_update(&opening.governance, &governance),
-            chain.approval(&opening.governance, &payload),
+            chain.approval(
+                &opening.governance,
+                b"VIA_PROTOCOL:SEQ",
+                sequencer.to_string().as_bytes(),
+            ),
             approval,
             proposal,
         ];

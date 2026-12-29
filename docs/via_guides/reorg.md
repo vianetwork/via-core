@@ -73,8 +73,8 @@ the error, Bitcoin RPC availability and the transaction index on the reader's Bi
 An unknown proof or a transaction of the wrong kind still gets skipped. The main and external nodes check local
 confirmation after the Bitcoin lookups. A confirmation that arrives during the lookup can count. A confirmation after
 the scan commits cannot recover that vote, even after restart. A vote for a different batch than the one recorded
-locally also gets skipped. The verifier processes proofs and votes in Bitcoin transaction order. A vote before its proof
-is skipped even if the proof appears later in the same block.
+locally also gets skipped. The verifier counts a vote if its proof is already stored or appears anywhere in the same
+Bitcoin block. A vote mined in an earlier block than its proof is skipped.
 
 Check outstanding proof inscriptions before retiring a sequencer. A main sender still configured with the retired
 address stops updating confirmations, even for inscriptions it already sent. The reader can keep advancing past votes

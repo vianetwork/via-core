@@ -433,8 +433,9 @@ back the scan and pause.
 #### Notification by Proof Commitment Inscription
 
 A `ProofDAReference` inscription identifies a new proof. The verifier's `process_verifier_messages` function processes
-proof references and votes in scan order, so a vote can refer to a proof found earlier in the same scan. The
-[verifier guide](../../via_verifier/README.md) describes the verification and withdrawal components.
+proof references and votes in block order, then looks at each block's votes again so that a vote can come before its
+proof in the same block. The [verifier guide](../../via_verifier/README.md) describes the verification and withdrawal
+components.
 
 #### Parsing Inscription Data
 

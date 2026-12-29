@@ -362,8 +362,7 @@ async fn invalid_wallets_do_not_cancel_valid_changes_in_the_same_block() -> anyh
             block.push(chain.governance_update(gov, address));
         }
         for address in [&next.sequencer, &foreign, &next.governance] {
-            let payload = format!("VIA_PROTOCOL:SEQ\0{address}");
-            block.push(chain.approval(gov, payload.as_bytes()));
+            block.push(chain.approval(gov, b"VIA_PROTOCOL:SEQ", address.to_string().as_bytes()));
         }
         for (bridge, members) in [
             (p2wpkh(9), vec![p2wpkh(8)]),

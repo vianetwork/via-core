@@ -17,8 +17,25 @@ pub(crate) async fn process_verifier_messages(
     indexer: &mut BitcoinInscriptionIndexer,
     progress: &mut ScanProgress,
 ) -> Result<(), MessageProcessorError> {
-    // A vote can refer to a proof seen earlier in this scan.
+    // Bitcoin can place a vote before its proof, so each block's votes get a second look after it.
+    // Staying within one block gives the same votes for every scan length.
+    // The first look keeps Bitcoin order because a vote can decide how a later proof is treated.
+    // Storing a vote twice has no effect.
+    let mut ordered = Vec::new();
     for msg in msgs {
+        match msg {
+            FullInscriptionMessage::ProofDAReference(proof) => {
+                ordered.push((proof.common.block_height, false, msg));
+            }
+            FullInscriptionMessage::ValidatorAttestation(vote) => {
+                let height = vote.common.block_height;
+                ordered.extend([(height, false, msg), (height, true, msg)]);
+            }
+            _ => {}
+        }
+    }
+    ordered.sort_by_key(|&(height, again, _)| (height, again));
+    for (_, _, msg) in ordered {
         match msg {
             FullInscriptionMessage::ProofDAReference(proof) => {
                 process_proof(storage, indexer, proof, progress).await?;
