@@ -56,23 +56,6 @@ impl ViaTransactionsDal<'_, '_> {
         Ok(())
     }
 
-    pub async fn deposit_exists(&mut self, tx_id: &[u8]) -> DalResult<bool> {
-        let exists = sqlx::query_scalar!(
-            r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM deposits WHERE tx_id = $1
-                )
-                "#,
-            tx_id,
-        )
-        .instrument("deposit_exists")
-        .fetch_one(self.storage)
-        .await?
-        .unwrap_or(false);
-
-        Ok(exists)
-    }
-
     async fn delete_all_deposits(&mut self, block_number: i64) -> DalResult<()> {
         sqlx::query!(
             r#"
@@ -85,19 +68,6 @@ impl ViaTransactionsDal<'_, '_> {
         .await?;
 
         Ok(())
-    }
-
-    pub async fn get_last_priority_id(&mut self) -> DalResult<i64> {
-        let priority_id = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(priority_id) as priority_id FROM deposits;
-            "#
-        )
-        .instrument("get_last_priority_id")
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(priority_id.unwrap_or(0))
     }
 
     pub async fn insert_withdraw(&mut self, withdrawal: Withdrawal) -> DalResult<()> {

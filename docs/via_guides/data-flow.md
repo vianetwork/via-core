@@ -250,31 +250,11 @@ onto the Bitcoin blockchain. This component:
 
 check [DEV.md](../../core/lib/via_btc_client/DEV.md) for more detail about the inscription data structure.
 
-The inscription process is handled by the
-[`btc_inscription_manager.rs`](../../core/node/via_btc_sender/src/btc_inscription_manager.rs), which implements the core
-logic for creating and managing inscriptions.
-
-**Implementation Details**:
-
-The Bitcoin sender implementation includes several sophisticated components not mentioned in the high-level overview:
-
-- **Inscription Components**: The system actually uses multiple components for inscription handling:
-
-  - `ViaBtcInscriptionAggregator` - Aggregates related batches for inscription
-  - `ViaBtcInscriptionManager` - Manages the actual inscription process
-
-- **Fee Estimation and Tracking**: The system carefully calculates and tracks fees:
-
-  ```rust
-  let actual_fees = inscribe_info.reveal_tx_output_info._reveal_fee + inscribe_info.commit_tx_output_info.commit_tx_fee;
-  ```
-
-- **Blockchain Synchronization**: Before creating inscriptions, the system synchronizes its state with the Bitcoin
-  blockchain:
-
-  ```rust
-  self.sync_context_with_blockchain().await?;
-  ```
+The [main sender](../../core/node/via_btc_sender/src/btc_inscription_manager.rs) and the verifier use the
+[same admission and retry logic](../../core/lib/via_btc_client/src/inscriber/manager.rs). They save the signed commit
+and reveal together before sending either transaction. After a lost reply they check authorization again and can resend
+only the saved pair. [ADR 0029](../adr/0029-save-inscriptions-before-broadcast.md) explains how an unresolved pair
+affects later requests.
 
 #### Inscription Process
 
@@ -445,50 +425,17 @@ finalized.
 
 #### Bitcoin Inscription Indexing
 
-The verification process begins with the [`via_btc_watch`](../../via_verifier/node/via_btc_watch) component of the
-verifier network. This component:
-
-- Continuously monitors the Bitcoin blockchain for new inscriptions
-- Utilizes the `BitcoinInscriptionIndexer` to track and process relevant inscriptions
-- Filters for inscriptions that match the protocol's requirements for proof commitments
-- Maintains state about the last processed Bitcoin block to ensure no inscriptions are missed
-
-The `via_btc_watch` component implements a polling loop that regularly checks for new Bitcoin blocks and processes any
-relevant inscriptions found within them.
-
-**Implementation Details**:
-
-The `via_btc_watch` component contains specialized message processors for different types of inscriptions:
-
-- `VerifierMessageProcessor` - Handles proof verifications and votes
-- `L1ToL2MessageProcessor` - Processes messages from L1 to L2
-
-The message processing system is designed to handle various inscription types:
-
-```rust
-match msg {
-    ref f @ FullInscriptionMessage::ProofDAReference(ref proof_msg) => {
-        // Handle proof reference inscriptions
-    },
-    ref f @ FullInscriptionMessage::ValidatorAttestation(ref attestation_msg) => {
-        // Handle validator attestations
-    },
-    // Handle other message types
-}
-```
-
-> Please check the verifier network [README](../../via_verifier/README.md) for architecture details and related
-> diagrams.
+The verifier's `via_btc_watch` reads Bitcoin blocks in order. The shared `BitcoinInscriptionIndexer` checks each block
+against the saved chain and uses the wallets active at the start of the block. The verifier stores deposits, proof
+references, votes and withdrawal observations with its scan position. A missing parent batch causes the verifier to roll
+back the scan and pause.
 
 #### Notification by Proof Commitment Inscription
 
-When a new proof commitment inscription is detected on the Bitcoin blockchain, the verifier network is implicitly
-notified through its monitoring infrastructure:
-
-- The `VerifierMessageProcessor` component processes incoming inscriptions from Bitcoin
-- It specifically identifies `ProofDAReference` inscriptions, which contain references to proof data
-- These inscriptions serve as notifications that a new batch and its proof are available for verification
-- The processor extracts essential metadata from the inscription, including batch numbers and data references
+A `ProofDAReference` inscription identifies a new proof. The verifier's `process_verifier_messages` function processes
+proof references and votes in block order, then looks at each block's votes again so that a vote can come before its
+proof in the same block. The [verifier guide](../../via_verifier/README.md) describes the verification and withdrawal
+components.
 
 #### Parsing Inscription Data
 

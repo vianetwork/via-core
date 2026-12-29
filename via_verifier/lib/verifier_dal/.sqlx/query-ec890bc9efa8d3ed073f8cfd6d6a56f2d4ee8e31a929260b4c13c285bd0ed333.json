@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT DISTINCT\n            ON (ROLE)\n                ROLE,\n                ADDRESS\n            FROM\n                VIA_WALLETS\n            WHERE\n                L1_BLOCK_NUMBER <= $1\n            ORDER BY\n                ROLE,\n                L1_BLOCK_NUMBER DESC,\n                ID DESC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "address",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ec890bc9efa8d3ed073f8cfd6d6a56f2d4ee8e31a929260b4c13c285bd0ed333"
+}

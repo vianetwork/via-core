@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bitcoin::{
@@ -8,8 +8,8 @@ use bitcoin::{
         ecdsa::Signature as ECDSASignature, schnorr::Signature as SchnorrSignature, All, Keypair,
         Message, PublicKey, Secp256k1,
     },
-    Address, Amount, Block, BlockHash, CompressedPublicKey, Network, OutPoint, PrivateKey,
-    ScriptBuf, Transaction, TxOut, Txid,
+    Address, Amount, BlockHash, CompressedPublicKey, Network, OutPoint, PrivateKey, ScriptBuf,
+    Transaction, TxOut, Txid,
 };
 use bitcoincore_rpc::json::{FeeRatePercentiles, GetBlockStatsResult};
 
@@ -21,14 +21,26 @@ use crate::{
 
 #[derive(Debug, Default, Clone)]
 pub struct MockBitcoinOpsConfig {
+    pub network: Option<Network>,
     pub balance: u128,
     pub utxos: Vec<(OutPoint, TxOut)>,
     pub fee_rate: u64,
     pub block_height: u64,
     pub tx_confirmation: bool,
     pub transaction: Option<Transaction>,
-    pub block: Option<Block>,
     pub fee_history: Vec<u64>,
+    pub broadcasts: Option<Arc<MockBroadcasts>>,
+    pub reveal_missing: bool,
+    /// Tests can inspect the database between Bitcoin accepting a transaction and replying.
+    pub reply_gate: Option<Arc<tokio::sync::Barrier>>,
+}
+
+/// Keep the mock wallet and Bitcoin's receipts across sender restarts.
+#[derive(Debug, Default)]
+pub struct MockBroadcasts {
+    pub signer: MockBitcoinSigner,
+    pub sent: Mutex<Vec<Transaction>>,
+    pub lost_replies: Vec<usize>,
 }
 
 impl MockBitcoinOpsConfig {
@@ -51,42 +63,40 @@ impl MockBitcoinOpsConfig {
 
 #[derive(Debug, Default, Clone)]
 pub struct MockBitcoinOps {
-    pub balance: u128,
-    pub utxos: Vec<(OutPoint, TxOut)>,
-    pub fee_rate: u64,
-    pub block_height: u64,
-    pub tx_confirmation: bool,
-    pub transaction: Option<Transaction>,
-    pub block: Option<Block>,
-    pub fee_history: Vec<u64>,
+    config: MockBitcoinOpsConfig,
 }
 
 impl MockBitcoinOps {
     pub fn new(config: MockBitcoinOpsConfig) -> Self {
-        Self {
-            balance: config.balance,
-            utxos: config.utxos,
-            fee_rate: config.fee_rate,
-            block_height: config.block_height,
-            tx_confirmation: config.tx_confirmation,
-            transaction: config.transaction,
-            block: config.block,
-            fee_history: config.fee_history,
-        }
+        Self { config }
     }
 }
 
 #[async_trait]
 impl BitcoinOps for MockBitcoinOps {
     async fn get_balance(&self, _address: &Address) -> BitcoinClientResult<u128> {
-        BitcoinClientResult::Ok(self.balance)
+        BitcoinClientResult::Ok(self.config.balance)
     }
 
     async fn broadcast_signed_transaction(
         &self,
-        _signed_transaction: &str,
+        signed_transaction: &str,
     ) -> BitcoinClientResult<Txid> {
-        BitcoinClientResult::Ok(Txid::from_slice(&[0u8; 32]).unwrap())
+        let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(signed_transaction)
+            .map_err(|e| types::BitcoinError::InvalidTransaction(e.to_string()))?;
+        let txid = tx.compute_txid();
+        if let Some(broadcasts) = &self.config.broadcasts {
+            let mut sent = broadcasts.sent.lock().unwrap();
+            sent.push(tx);
+            if broadcasts.lost_replies.contains(&sent.len()) {
+                return Err(types::BitcoinError::Rpc("Bitcoin reply lost".into()));
+            }
+        }
+        if let Some(gate) = &self.config.reply_gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        Ok(txid)
     }
 
     async fn fetch_utxos(&self, _address: &Address) -> BitcoinClientResult<Vec<(OutPoint, TxOut)>> {
@@ -100,10 +110,10 @@ impl BitcoinOps for MockBitcoinOps {
                 script_pubkey: _address.script_pubkey(),
             },
         )];
-        if self.utxos.is_empty() {
+        if self.config.utxos.is_empty() {
             return BitcoinClientResult::Ok(default_utxos);
         }
-        BitcoinClientResult::Ok(self.utxos.clone())
+        BitcoinClientResult::Ok(self.config.utxos.clone())
     }
 
     async fn check_tx_confirmation(
@@ -111,35 +121,41 @@ impl BitcoinOps for MockBitcoinOps {
         _txid: &Txid,
         _conf_num: u32,
     ) -> BitcoinClientResult<bool> {
-        BitcoinClientResult::Ok(self.tx_confirmation)
+        if self.config.reveal_missing {
+            return Err(types::BitcoinError::Rpc("Unknown transaction".into()));
+        }
+        Ok(self.config.tx_confirmation)
+    }
+
+    async fn verified_tip(
+        &self,
+        checkpoint: zksync_types::btc_block::ScanCheckpoint,
+    ) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.config.block_height >= u64::from(checkpoint.through().height),
+            "Bitcoin tip below saved checkpoint"
+        );
+        Ok(self.config.block_height)
     }
 
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
-        BitcoinClientResult::Ok(self.block_height)
+        BitcoinClientResult::Ok(self.config.block_height)
     }
 
     async fn get_fee_rate(&self, _conf_target: u16) -> BitcoinClientResult<u64> {
-        BitcoinClientResult::Ok(self.fee_rate)
+        BitcoinClientResult::Ok(self.config.fee_rate)
     }
 
     fn get_network(&self) -> Network {
-        Network::Bitcoin
-    }
-
-    async fn fetch_block(&self, _block_height: u128) -> BitcoinClientResult<Block> {
-        BitcoinClientResult::Ok(self.block.clone().expect("Block not set"))
+        self.config.network.unwrap_or(Network::Bitcoin)
     }
 
     async fn get_transaction(&self, _txid: &Txid) -> BitcoinClientResult<Transaction> {
-        BitcoinClientResult::Ok(self.transaction.clone().expect("No transaction found"))
-    }
-
-    async fn fetch_block_by_hash(&self, _block_hash: &BlockHash) -> BitcoinClientResult<Block> {
-        BitcoinClientResult::Ok(self.block.clone().expect("No block found"))
+        BitcoinClientResult::Ok(self.config.transaction.clone().expect("No transaction found"))
     }
 
     async fn get_fee_history(&self, _: usize, _: usize) -> BitcoinClientResult<Vec<u64>> {
-        BitcoinClientResult::Ok(self.fee_history.clone())
+        BitcoinClientResult::Ok(self.config.fee_history.clone())
     }
 
     async fn get_block_stats(&self, height: u64) -> BitcoinClientResult<GetBlockStatsResult> {
@@ -272,8 +288,8 @@ impl BitcoinSigner for MockBitcoinSigner {
 }
 
 pub fn get_mock_inscriber_and_conditions(config: MockBitcoinOpsConfig) -> Inscriber {
+    let signer = config.broadcasts.as_ref().map(|state| state.signer.clone()).unwrap_or_default();
     let client = MockBitcoinOps::new(config);
-    let signer = MockBitcoinSigner::new();
     let context = InscriberContext::default();
 
     Inscriber {

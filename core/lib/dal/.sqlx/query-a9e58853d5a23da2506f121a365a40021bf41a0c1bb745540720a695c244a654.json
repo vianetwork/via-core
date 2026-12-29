@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT r.id, r.request_type, r.inscription_message, r.predicted_fee,\n                       r.confirmed_inscriptions_request_history_id, r.created_at, r.updated_at\n                FROM via_btc_inscriptions_request r \n                WHERE r.confirmed_inscriptions_request_history_id IS NULL\n                ORDER BY EXISTS (\n                    SELECT 1 FROM via_btc_inscriptions_request_history h WHERE h.inscription_request_id = r.id\n                ) DESC, r.id\n                LIMIT $1\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "request_type",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "inscription_message",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "predicted_fee",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "confirmed_inscriptions_request_history_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamp"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "a9e58853d5a23da2506f121a365a40021bf41a0c1bb745540720a695c244a654"
+}

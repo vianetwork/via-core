@@ -133,9 +133,9 @@ explains it.
    the hash equals the stored tip, nothing has changed. If it differs, the reader continues.
 2. **Check that the stored tip is still current.** The reader asks for its stored tip by hash. If
    the node reports `confirmations` of 1 or more, the stored chain is still the current chain and the
-   reader goes forward. If the node reports `confirmations: -1`, the stored tip has left the current
-   chain, and the reader goes to step 7. If the node is unreachable, or reports only a lower height or
-   no header, the result is inconclusive: the reader holds actions that need fresh evidence and asks
+   reader goes forward. For `confirmations: -1`, it asks for the active hash at that height. A
+   different hash takes the reader to step 7. If the height is unavailable, the original hash is
+   active again or a lookup fails, the reader holds actions that need fresh evidence and asks
    again later ([authoritative node](#one-authoritative-bitcoin-node-decides-which-chain-is-current)).
 3. **Fetch the next block outside any transaction.** The reader fetches the header of the next
    height and checks that its parent hash equals the stored tip's hash. A mismatch is a reorg and
@@ -246,9 +246,9 @@ chain with more work, which happens on testnet4 because of its minimum-difficult
 behind or restarting. The two need different responses. Today Via gives neither: it waits, and it
 keeps acting on blocks its own Bitcoin node has already left.
 
-Bitcoin Core gives a precise signal. `getblockheader` for a known block that is not on the active
-chain returns `confirmations: -1`. An unknown hash returns an error. A lower height says nothing about
-which branch the node is on.
+Bitcoin Core returns `confirmations: -1` for a known header outside the active chain, including a
+header above the tip while the node catches up. An unknown hash returns an error. Neither result
+alone proves a replacement.
 
 **Options considered.**
 
@@ -256,14 +256,14 @@ which branch the node is on.
 | --- | --- |
 | Wait for the chain to grow (today, LDK in steady state, Chainlink LogPoller) | Safe against a lagging source, but keeps Via acting on blocks its node has disowned. |
 | Roll back on any lower height (Fulcrum) | Fast, but wrong when the source is only behind. |
-| Roll back when the authoritative node reports the stored tip with `confirmations: -1`, and treat a lower height alone as inconclusive | Acts on positive evidence and holds on ambiguous evidence. Needs one node named as the authority. |
+| Check for a different active hash at the saved height | Distinguishes a replacement from a node still catching up. Requires one authoritative node. |
 | A failover pool of nodes | Needs a handoff rule, because pool members can disagree or lag. |
 
-**Decision.** Each component reads from one authoritative Bitcoin Core node. When that node reports
-the stored tip with `confirmations: -1`, recovery starts at once, even if no replacement block has
-arrived. A lower height alone, an unknown header or an unavailable node is inconclusive. The reader
-then holds actions that need fresh evidence, deletes nothing and does not invent a fork point. A
-failover pool is not assumed.
+**Decision.** Each component reads from one authoritative Bitcoin Core node. A different active
+hash at the saved height starts recovery. On `confirmations: -1`, the reader checks that height
+before deciding. If the height is unavailable, the saved hash is active again or a lookup fails,
+the reader retries. It holds actions that need fresh evidence and preserves all stored work.
+A failover pool is not assumed.
 
 **Who does it this way.** Bitcoin Core computes `-1` in [`ComputeNextBlockAndDepth`][core-membership]
 (MIT). BDK's emitter treats [`confirmations < 0` as stale][bdk-emitter] (MIT or Apache-2.0). Esplora
@@ -273,9 +273,9 @@ chain][alpen-query] (MIT or Apache-2.0). Fulcrum's [height-only rollback][fulcru
 GPL-3.0-or-later and recorded as an idea that Via rejects. LDK's [steady-state poll][ldk-poll] and
 LogPoller's [wait for growth][chainlink-shrink] fit sources they distrust, which Via's own node is not.
 
-**Why it works better.** Via reacts to the one answer that proves the stored block is gone, as soon
-as its node gives it. A node that is merely behind no longer causes a false rollback, and a real
-shrink no longer waits for chain growth. The reader no longer guesses from heights.
+**Why it works better.** A lagging source cannot cause a false rollback. A shorter chain can
+delay recovery until the node supplies an active hash at the saved height. Actions that need
+fresh evidence remain paused in the meantime.
 
 Status: decided in [#448](https://github.com/vianetwork/via-core/issues/448), recorded in
 [ADR 0008](../../adr/0008-one-bitcoin-reader-per-node-owns-reorg-recovery.md).
@@ -299,13 +299,13 @@ chain. Only a matching hash proves that two chains share a block.
 
 | Option | Consequence |
 | --- | --- |
-| Fixed window, wait for growth (today) | Loses the `-1` signal and treats an unproved window edge as the fork point. |
+| Fixed window, wait for growth (today) | Treats an unproved window edge as the fork point. |
 | Bounded parent-hash walk with distinct outcomes | Proves the fork point by hash, stops loudly when it cannot. Needs stored ancestry and a header-by-hash call. |
 | Unbounded walk, or restart from genesis | A pruning error or a source fault turns into a replay of the whole history. BDK's emitter does this without a signal. |
 
-**Decision.** The reader asks for the stored tip by hash. On `confirmations: -1` it commits the
-recovery barrier at once. It walks parent hashes back on both branches until they name the same block
-and proves that block before any destructive undo. Three outcomes stay distinct: source unavailable,
+**Decision.** Once the node confirms a replacement at the saved height, the reader commits the
+recovery barrier. It walks parent hashes back on both branches until they name the same block
+and proves that block before any destructive undo. It distinguishes an unavailable source,
 insufficient local history, and beyond the rollback-search limit. The limit is **100 old-branch
 blocks, inclusive**. A fork point exactly 100 blocks below the stored tip is accepted if the other
 repair conditions pass. At 101, or when a needed stored header is missing, the barrier stays and
@@ -320,10 +320,10 @@ typed `PivotNotFound` beyond its history ([query][alpen-query], MIT or Apache-2.
 forever with only a log line, which Via rejects. BDK's [`poll_once`][bdk-poll-once] restarts from
 genesis when it finds no agreement point, which Via also rejects.
 
-**Why it works better.** The fork point is proved by hash instead of assumed at a window edge. A
-shrinking tip is handled at once. A fork that Via cannot handle produces a named stop that an alert
-can report, instead of a silent restart from a wrong height. The limit of 100 keeps today's search
-cost. On testnet4 the deepest reorg in about 25 months was 73 blocks
+**Why it works better.** The reader proves the fork point by hash. A lower tip pauses work that
+needs current evidence. A fork that Via cannot handle produces a named stop that an alert can
+report. The limit of 100 keeps today's search cost. On testnet4 the deepest reorg in about 25 months
+was 73 blocks
 ([#441](https://github.com/vianetwork/via-core/issues/441)).
 
 Status: decided in [#438](https://github.com/vianetwork/via-core/issues/438), recorded in

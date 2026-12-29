@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use zksync_dal::transactions_dal::TransactionSource;
 use zksync_node_sync::{ActionQueue, ExternalIO, SyncState};
 use zksync_state_keeper::seal_criteria::NoopSealer;
 use zksync_types::L2ChainId;
@@ -22,6 +23,7 @@ use crate::{
 #[derive(Debug)]
 pub struct ExternalIOLayer {
     chain_id: L2ChainId,
+    source: TransactionSource,
 }
 
 #[derive(Debug, FromContext)]
@@ -42,8 +44,8 @@ pub struct Output {
 }
 
 impl ExternalIOLayer {
-    pub fn new(chain_id: L2ChainId) -> Self {
-        Self { chain_id }
+    pub fn new(chain_id: L2ChainId, source: TransactionSource) -> Self {
+        Self { chain_id, source }
     }
 }
 
@@ -69,6 +71,11 @@ impl WiringLayer for ExternalIOLayer {
 
         // Create external IO resource.
         let io_pool = input.pool.get().await.context("Get master pool")?;
+        let action_queue_sender = if self.source == TransactionSource::ViaExternal {
+            action_queue_sender.with_bitcoin_reader(io_pool.clone())
+        } else {
+            action_queue_sender
+        };
         let io = ExternalIO::new(
             io_pool,
             action_queue,

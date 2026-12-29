@@ -30,7 +30,7 @@ use crate::{
     via_btc_sender_dal::ViaBtcSenderDal, via_data_availability_dal::ViaDataAvailabilityDal,
     via_indexer_dal::ViaIndexerDal, via_l1_block_dal::ViaL1BlockDal,
     via_transactions_dal::ViaTransactionsDal, via_votes_dal::ViaVotesDal,
-    via_wallet_dal::ViaWalletDal, vm_runner_dal::VmRunnerDal,
+    vm_runner_dal::VmRunnerDal,
 };
 
 pub mod base_token_dal;
@@ -75,7 +75,6 @@ pub mod via_l1_block_dal;
 pub mod via_transactions_dal;
 pub mod via_transactions_web3_dal;
 pub mod via_votes_dal;
-pub mod via_wallet_dal;
 pub mod vm_runner_dal;
 
 #[cfg(test)]
@@ -159,8 +158,6 @@ where
     fn data_availability_dal(&mut self) -> DataAvailabilityDal<'_, 'a>;
 
     fn via_data_availability_dal(&mut self) -> ViaDataAvailabilityDal<'_, 'a>;
-
-    fn via_wallet_dal(&mut self) -> ViaWalletDal<'_, 'a>;
 
     fn via_l1_block_dal(&mut self) -> ViaL1BlockDal<'_, 'a>;
 
@@ -316,10 +313,6 @@ impl<'a> CoreDal<'a> for Connection<'a, Core> {
 
     fn via_data_availability_dal(&mut self) -> ViaDataAvailabilityDal<'_, 'a> {
         ViaDataAvailabilityDal { storage: self }
-    }
-
-    fn via_wallet_dal(&mut self) -> ViaWalletDal<'_, 'a> {
-        ViaWalletDal { storage: self }
     }
 
     fn via_l1_block_dal(&mut self) -> ViaL1BlockDal<'_, 'a> {

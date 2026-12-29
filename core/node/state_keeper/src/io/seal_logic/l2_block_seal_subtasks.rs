@@ -212,7 +212,7 @@ impl L2BlockSealSubtask for MarkTransactionsInL2BlockSubtask {
                 &command.l2_block.executed_transactions,
                 command.base_fee_per_gas.into(),
                 command.l2_block.protocol_version,
-                command.pre_insert_txs,
+                command.transaction_source,
             )
             .await?;
 
@@ -555,7 +555,7 @@ mod tests {
             base_system_contracts_hashes: Default::default(),
             protocol_version: Some(ProtocolVersionId::latest()),
             l2_legacy_shared_bridge_addr: Default::default(),
-            pre_insert_txs: false,
+            transaction_source: zksync_dal::transactions_dal::TransactionSource::Mempool,
             pubdata_params: PubdataParams::default(),
         };
 

@@ -167,6 +167,7 @@ impl Tester {
         if storage.blocks_dal().is_genesis_needed().await.unwrap() {
             create_genesis_l1_batch(
                 &mut storage,
+                L2ChainId::from(270),
                 ProtocolSemanticVersion {
                     minor: ProtocolVersionId::latest(),
                     patch: 0.into(),
@@ -217,7 +218,7 @@ impl Tester {
                 slice::from_ref(&tx_result),
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                zksync_dal::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();

@@ -9,7 +9,6 @@ use bitcoin::{
     Address, Block, BlockHash, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid,
 };
 use bitcoincore_rpc::{
-    bitcoincore_rpc_json::GetBlockchainInfoResult,
     json::{GetBlockStatsResult, GetMempoolInfoResult},
 };
 use secp256k1::{
@@ -19,6 +18,7 @@ use types::BitcoinRpcResult;
 
 use crate::{types, types::BitcoinClientResult};
 
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait BitcoinOps: Send + Sync {
     async fn get_balance(&self, address: &Address) -> BitcoinClientResult<u128>;
@@ -36,12 +36,15 @@ pub trait BitcoinOps: Send + Sync {
         conf_num: u32,
     ) -> types::BitcoinClientResult<bool>;
     async fn fetch_block_height(&self) -> types::BitcoinClientResult<u64>;
+    /// A synchronized height alone cannot authorize an inscription or vote after a branch change.
+    /// Preserve a confirmed replacement as a typed `ReplacedBlock` so the caller can record the stop.
+    async fn verified_tip(
+        &self,
+        checkpoint: zksync_types::btc_block::ScanCheckpoint,
+    ) -> anyhow::Result<u64>;
     async fn get_fee_rate(&self, conf_target: u16) -> types::BitcoinClientResult<u64>;
     fn get_network(&self) -> Network;
-    async fn fetch_block(&self, block_height: u128) -> BitcoinClientResult<Block>;
-
     async fn get_transaction(&self, txid: &Txid) -> BitcoinClientResult<Transaction>;
-    async fn fetch_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinClientResult<Block>;
     async fn get_block_stats(&self, height: u64) -> BitcoinClientResult<GetBlockStatsResult>;
     async fn get_fee_history(
         &self,
@@ -69,10 +72,11 @@ pub trait BitcoinRpc: Send + Sync + Debug {
     async fn get_transaction(&self, tx_id: &Txid) -> BitcoinRpcResult<Transaction>;
     async fn get_block_count(&self) -> BitcoinRpcResult<u64>;
     async fn get_block_hash(&self, height: u64) -> BitcoinRpcResult<BlockHash>;
-    async fn get_block_by_height(&self, block_height: u128) -> BitcoinRpcResult<Block>;
-
+    async fn get_block_header_info(
+        &self,
+        hash: &BlockHash,
+    ) -> BitcoinRpcResult<bitcoincore_rpc::json::GetBlockHeaderResult>;
     async fn get_block_by_hash(&self, block_hash: &BlockHash) -> BitcoinRpcResult<Block>;
-    async fn get_best_block_hash(&self) -> BitcoinRpcResult<bitcoin::BlockHash>;
     async fn get_block_stats(&self, height: u64) -> BitcoinRpcResult<GetBlockStatsResult>;
     async fn get_raw_transaction_info(
         &self,
@@ -83,7 +87,6 @@ pub trait BitcoinRpc: Send + Sync + Debug {
         conf_target: u16,
         estimate_mode: Option<bitcoincore_rpc::json::EstimateMode>,
     ) -> BitcoinRpcResult<bitcoincore_rpc::json::EstimateSmartFeeResult>;
-    async fn get_blockchain_info(&self) -> BitcoinRpcResult<GetBlockchainInfoResult>;
     async fn get_mempool_info(&self) -> BitcoinRpcResult<GetMempoolInfoResult>;
 }
 

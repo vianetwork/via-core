@@ -1,20 +1,18 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use chrono::NaiveDateTime;
-use vise::{
-    Buckets, Counter, EncodeLabelSet, EncodeLabelValue, Family, Gauge, Histogram, LabeledFamily, Metrics, Unit,
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use zksync_dal::{Connection, Core, CoreDal};
+
+use vise::{Buckets, Counter, EncodeLabelSet, EncodeLabelValue, Histogram, Metrics, Unit};
+use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use zksync_shared_metrics::{BlockL1Stage, BlockStage, APP_METRICS};
 use zksync_types::{
     aggregated_operations::AggregatedActionType, btc_inscription_operations::ViaBtcInscriptionRequestType,
-    L1BatchNumber,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EncodeLabelSet, EncodeLabelValue)]
 #[metrics(label = "block_number_variant", rename_all = "snake_case")]
-#[allow(clippy::enum_variant_names)]
-pub(super) enum BlockNumberVariant {
+enum BlockNumberVariant {
     Latest,
     Finalized,
 }
@@ -22,7 +20,7 @@ pub(super) enum BlockNumberVariant {
 #[derive(Debug, Metrics)]
 #[metrics(prefix = "via_btc_sender")]
 pub struct ViaBtcSenderMetrics {
-    /// Latency of collecting Ethereum sender metrics.
+    /// Time spent reading inscription metrics from the database.
     #[metrics(buckets = Buckets::LATENCIES, unit = Unit::Seconds)]
     metrics_latency: Histogram<Duration>,
 
@@ -38,15 +36,6 @@ pub struct ViaBtcSenderMetrics {
     #[metrics(buckets = Buckets::exponential(60.0..=86400.0, 5.0), unit = vise::Unit::Seconds)]
     pub inscription_confirmation_time: Histogram<Duration>,
 
-    /// Number of pending inscription requests (not yet submitted)
-    pub pending_inscription_requests: Gauge<usize>,
-
-    /// Number of inflight inscriptions (submitted but not confirmed)
-    pub inflight_inscriptions: Gauge<usize>,
-
-    /// The first l1_batch number blocked inscription.
-    pub report_blocked_l1_batch_inscription: Gauge<usize>,
-
     /// Error when broadcast a transaction.
     pub l1_transient_errors: Counter,
 
@@ -55,74 +44,60 @@ pub struct ViaBtcSenderMetrics {
 
     /// Manager errors.
     pub manager_errors: Counter,
-
-    /// Last L1 block observed by the Ethereum sender.
-    pub last_known_l1_block: Family<BlockNumberVariant, Gauge<usize>>,
-
-    /// The BTC balance of the account used to created inscriptions.
-    #[metrics(labels = ["address"])]
-    pub btc_sender_account_balance: LabeledFamily<String, Gauge<usize>>,
 }
 
-impl ViaBtcSenderMetrics {
-    pub async fn track_block_numbers(&self, connection: &mut Connection<'_, Core>) {
-        let metrics_latency = self.metrics_latency.start();
+via_btc_client::inscription_gauges!(
+    "via_btc_sender",
+    BlockNumberVariant,
+    Core,
+    via_blocks_dal,
+    pending_inscription_requests
+);
 
-        let finalized_l1_batch_numnber = connection.via_blocks_dal().get_last_finalized_l1_batch().await.unwrap_or(0);
-        let last_l1_batch_numnber = connection
-            .blocks_dal()
-            .get_sealed_l1_batch_number()
-            .await
-            .unwrap_or(Some(L1BatchNumber::from(0)))
-            .unwrap()
-            .0;
-        self.last_known_l1_block[&BlockNumberVariant::Latest].set(last_l1_batch_numnber as usize);
-        self.last_known_l1_block[&BlockNumberVariant::Finalized].set(finalized_l1_batch_numnber as usize);
-
-        metrics_latency.observe();
-    }
-
-    pub async fn track_btc_tx_metrics(
-        &self, connection: &mut Connection<'_, Core>, l1_stage: BlockL1Stage,
-        inscriptions: Vec<(u32, ViaBtcInscriptionRequestType)>,
-    ) {
-        let metrics_latency = self.metrics_latency.start();
-        for inscription in inscriptions {
-            let stage = BlockStage::L1 { l1_stage, tx_type: AggregatedActionType::from(inscription.1) };
-
-            let l1_batches_statistics = connection
-                .via_blocks_dal()
-                .get_l1_batches_statistics_for_inscription_tx_id(inscription.0)
-                .await
-                .unwrap();
-
-            // This should be only the case when some blocks were reverted.
-            if l1_batches_statistics.is_empty() {
-                tracing::warn!("No L1 batches were found for btc_tx with id = {}", inscription.0);
-                return;
-            }
-
-            for statistics in l1_batches_statistics {
-                APP_METRICS.block_latency[&stage]
-                    .observe(Duration::from_secs(seconds_since_epoch() - statistics.timestamp));
-                APP_METRICS.processed_txs[&stage.into()]
-                    .inc_by(statistics.l2_tx_count as u64 + statistics.l1_tx_count as u64);
-                APP_METRICS.processed_l1_txs[&stage.into()].inc_by(statistics.l1_tx_count as u64);
+impl SenderGauges {
+    async fn read_batch_numbers(&self, tx: &mut Connection<'_, Core>) -> anyhow::Result<()> {
+        self.last_known_l1_block[&BlockNumberVariant::Latest]
+            .set(tx.blocks_dal().get_sealed_l1_batch_number().await?.map_or(0, |b| b.0 as usize));
+        self.last_known_l1_block[&BlockNumberVariant::Finalized]
+            .set(tx.via_blocks_dal().get_last_finalized_l1_batch().await? as usize);
+        let events = BATCH_EVENTS
+            .try_lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default();
+        if !events.is_empty() {
+            let ids: Vec<_> = events.iter().map(|event| event.id).collect();
+            for (index, batch) in tx.via_blocks_dal().inscription_batch_statistics(&ids).await? {
+                let event = &events[index];
+                APP_METRICS.block_latency[&event.stage]
+                    .observe(Duration::from_secs(event.time.saturating_sub(batch.timestamp)));
+                let l1 = u64::from(batch.l1_tx_count);
+                APP_METRICS.processed_txs[&event.stage.into()]
+                    .inc_by(l1 + u64::from(batch.l2_tx_count));
+                APP_METRICS.processed_l1_txs[&event.stage.into()].inc_by(l1);
             }
         }
-        metrics_latency.observe();
+        Ok(())
     }
+}
 
-    pub fn track_inscription_confirmation(&self, created_at: NaiveDateTime) {
-        let confirmation_delay = seconds_since_epoch() - created_at.and_utc().timestamp() as u64;
+struct BatchEvent {
+    id: i32,
+    stage: BlockStage,
+    time: u64,
+}
 
-        self.inscription_confirmation_time.observe(Duration::from_secs(confirmation_delay));
+// These app counters are best effort. A stuck observer must never backpressure producers.
+// Keep only a bounded sample of committed events, with no retries on missing statistics.
+static BATCH_EVENTS: Mutex<Vec<BatchEvent>> = Mutex::new(Vec::new());
+
+pub(super) fn record_batch(id: i64, l1_stage: BlockL1Stage, kind: ViaBtcInscriptionRequestType) {
+    let (Ok(id), Ok(mut events)) = (i32::try_from(id), BATCH_EVENTS.try_lock()) else { return };
+    if events.len() < 64 {
+        let stage = BlockStage::L1 { l1_stage, tx_type: AggregatedActionType::from(kind) };
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        events.push(BatchEvent { id, stage, time });
     }
 }
 
 #[vise::register]
 pub static METRICS: vise::Global<ViaBtcSenderMetrics> = vise::Global::new();
-
-fn seconds_since_epoch() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("Incorrect system time").as_secs()
-}

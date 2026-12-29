@@ -10,6 +10,8 @@ pub enum InscriptionStage {
     Vote,
 }
 
+pub(crate) type ScanProgress = std::collections::HashMap<InscriptionStage, usize>;
+
 #[derive(Debug, Metrics)]
 #[metrics(prefix = "via_verifier_btc_watch")]
 pub struct ViaVerifierBtcWatcherMetrics {
@@ -28,8 +30,7 @@ pub struct ViaVerifierBtcWatcherMetrics {
     /// Errors
     pub errors: Counter,
 
-    /// 1 while the verifier has stopped reading Bitcoin because a proof's parent batch is missing, otherwise 0.
-    /// A restart does not help until an operator restores the missing proof history.
+    /// 1 while the payment position is ahead of proofs, including during replay, otherwise 0.
     pub proof_continuity_blocked: Gauge,
 }
 

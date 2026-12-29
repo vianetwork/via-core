@@ -20,7 +20,7 @@ pub struct ViaTransactionsDal<'a, 'c> {
 }
 
 impl ViaTransactionsDal<'_, '_> {
-    pub async fn insert_transaction(&mut self, tx: L1ToL2Transaction) -> DalResult<()> {
+    pub async fn insert_transaction(&mut self, tx: L1ToL2Transaction) -> DalResult<u64> {
         let L1ToL2Transaction {
             priority_id,
             tx_id,
@@ -30,7 +30,7 @@ impl ViaTransactionsDal<'_, '_> {
             canonical_tx_hash,
             l1_block_number,
         } = tx;
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             INSERT INTO
             via_transactions (
@@ -55,23 +55,10 @@ impl ViaTransactionsDal<'_, '_> {
             l1_block_number,
         )
         .instrument("insert_transaction")
-        .fetch_optional(self.storage)
+        .execute(self.storage)
         .await?;
 
-        Ok(())
-    }
-
-    pub async fn get_last_priority_id(&mut self) -> DalResult<i64> {
-        let priority_id = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(priority_id) as priority_id FROM via_transactions;
-            "#
-        )
-        .instrument("get_last_priority_id")
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(priority_id.unwrap_or(0))
+        Ok(result.rows_affected())
     }
 
     pub async fn list_transactions_not_processed(&mut self, limit: i64) -> DalResult<Vec<Vec<u8>>> {
@@ -125,27 +112,6 @@ impl ViaTransactionsDal<'_, '_> {
         Ok(())
     }
 
-    pub async fn transaction_exists_with_txid(&mut self, tx_id: &H256) -> DalResult<bool> {
-        let exists = sqlx::query!(
-            r#"
-            SELECT
-                1 AS cnt
-            FROM
-                via_transactions
-            WHERE
-                tx_id = $1
-            LIMIT
-                1
-            "#,
-            tx_id.as_bytes(),
-        )
-        .instrument("transaction_exists_with_txid")
-        .fetch_optional(self.storage)
-        .await?;
-
-        Ok(exists.is_some())
-    }
-
     /// First batch containing a deposit / priority transaction removed by a reorg.
     /// `l1_block_number` is the last retained Bitcoin height, not the first removed height.
     pub async fn get_l1_batch_number_affected_by_reorg(
@@ -186,22 +152,6 @@ impl ViaTransactionsDal<'_, '_> {
         .await?;
 
         Ok(record.count)
-    }
-
-    pub async fn delete_transactions(&mut self, l1_block_number: i64) -> DalResult<()> {
-        sqlx::query!(
-            r#"
-            DELETE FROM via_transactions
-            WHERE
-                l1_block_number > $1
-            "#,
-            l1_block_number,
-        )
-        .instrument("delete_transactions")
-        .execute(self.storage)
-        .await?;
-
-        Ok(())
     }
 
     pub async fn reset_transactions(&mut self, l1_batch_number: i64) -> DalResult<()> {

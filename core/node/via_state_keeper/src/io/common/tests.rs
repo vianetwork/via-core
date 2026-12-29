@@ -24,7 +24,7 @@ use zksync_vm_executor::storage::L1BatchParamsProvider;
 use super::*;
 
 #[test]
-#[rustfmt::skip] // One-line formatting looks better here.
+#[rustfmt::skip]
 fn test_poll_iters() {
     assert_eq!(poll_iters(Duration::from_millis(100), Duration::from_millis(0)), 1);
     assert_eq!(poll_iters(Duration::from_millis(100), Duration::from_millis(100)), 1);
@@ -380,7 +380,7 @@ async fn store_pending_l2_blocks(
                 &[tx_result],
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                zksync_dal::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();

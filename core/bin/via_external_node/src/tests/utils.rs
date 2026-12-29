@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use tokio::sync::oneshot;
-use via_test_utils::{bitcoin_rpc::BitcoinRpcServer, utils::test_wallets};
+use via_test_utils::{bitcoin_chain::Chain, bitcoin_rpc::BitcoinRpcServer, utils::test_wallets};
 use zksync_config::{
     configs::{
         via_bridge::ViaBridgeConfig, via_btc_client::ViaBtcClientConfig,
@@ -82,32 +82,24 @@ impl TestEnvironment {
             .expect("No genesis L2 block");
         let wallets = test_wallets();
         storage
-            .via_wallet_dal()
-            .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 0)
+            .via_indexer_dal()
+            .insert_wallets(&SystemWalletsDetails::try_from(wallets.clone()).unwrap(), 1)
             .await
             .unwrap();
-        storage.via_indexer_dal().init_indexer_metadata("via_btc_watch", 1).await.unwrap();
+        let mut chain = Chain::default();
+        chain.block(1, 0, vec![]);
+        storage
+            .via_indexer_dal()
+            .init_checkpoint("via_btc_watch", chain.checkpoint(1))
+            .await
+            .unwrap();
         drop(storage);
 
         let components: ComponentsToRun = components_str.parse().unwrap();
         let mut config = ExternalNodeConfig::mock(&temp_dir, &connection_pool);
-        let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-        let block_hash = block.block_hash().to_string();
-        let block_hex = bitcoin::consensus::encode::serialize_hex(&block);
         let bitcoin_rpc =
             BitcoinRpcServer::new(Some(Duration::from_secs(5)), false, move |_, request| {
-                match request["method"].as_str().unwrap() {
-                    "getblockcount" => serde_json::json!(1),
-                    "getblockhash" => {
-                        assert_eq!(request["params"][0], 1);
-                        serde_json::json!(block_hash)
-                    }
-                    "getblock" => {
-                        assert_eq!(request["params"][0], block_hash);
-                        serde_json::json!(block_hex)
-                    }
-                    method => panic!("Unexpected Bitcoin RPC: {method}"),
-                }
+                chain.answer(&request)
             })
             .unwrap();
         config.via_secrets = Some(ViaL1Secrets {

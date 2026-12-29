@@ -1,7 +1,7 @@
 use crate::{
     connection::{Connection, DbMarker},
     error::DalResult,
-    instrument::InstrumentExt,
+    instrument::{InstrumentExt, Instrumented},
 };
 
 /// PostgreSQL advisory-lock identities in its two independent key spaces.
@@ -37,18 +37,27 @@ impl TransactionAdvisoryLock {
         self
     }
 
-    /// Waits for the lock on `storage`. The caller must pass a transaction.
-    /// Outside a transaction, PostgreSQL releases the lock when this statement ends.
+    /// The first read after waiting must see the previous owner's commit.
+    /// A repeatable snapshot can predate the wait, including inside a savepoint.
     pub async fn acquire<DB: DbMarker>(&self, storage: &mut Connection<'_, DB>) -> DalResult<()> {
+        let check = Instrumented::new(self.query_name);
+        if !storage.in_transaction() {
+            return Err(check.constraint_error(anyhow::anyhow!(
+                "Transaction advisory lock requires a transaction"
+            )));
+        }
         let query = match self.key {
-            AdvisoryLockKey::BigInt(key) => {
-                sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key)
-            }
-            AdvisoryLockKey::Pair(namespace, resource) => {
-                sqlx::query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)")
-                    .bind(namespace)
-                    .bind(resource)
-            }
+            AdvisoryLockKey::BigInt(key) => sqlx::query(
+                "SELECT pg_advisory_xact_lock($1)
+                 WHERE current_setting('transaction_isolation') = 'read committed'",
+            )
+            .bind(key),
+            AdvisoryLockKey::Pair(namespace, resource) => sqlx::query(
+                "SELECT pg_advisory_xact_lock($1::integer, $2::integer)
+                 WHERE current_setting('transaction_isolation') = 'read committed'",
+            )
+            .bind(namespace)
+            .bind(resource),
         }
         .instrument(self.query_name);
         let query = if self.report_latency {
@@ -56,7 +65,11 @@ impl TransactionAdvisoryLock {
         } else {
             query
         };
-        query.execute(storage).await?;
+        if query.fetch_optional(storage).await?.is_none() {
+            return Err(check.constraint_error(anyhow::anyhow!(
+                "Transaction advisory lock requires READ COMMITTED"
+            )));
+        }
         Ok(())
     }
 

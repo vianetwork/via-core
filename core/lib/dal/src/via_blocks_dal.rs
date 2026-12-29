@@ -305,40 +305,31 @@ impl ViaBlocksDal<'_, '_> {
         Ok(None)
     }
 
-    /// Checks if a proof transaction exists for a given L1 batch number.
-    pub async fn l1_batch_proof_tx_exists(
+    pub async fn confirmed_batch_for_proof(
         &mut self,
-        l1_batch_number: i64,
         proof_reveal_tx_id: &[u8],
-    ) -> DalResult<bool> {
-        let row = sqlx::query!(
+    ) -> DalResult<Option<i64>> {
+        sqlx::query_scalar!(
             r#"
             SELECT
-                EXISTS(
-                    SELECT
-                        1
-                    FROM
-                        via_l1_batch_inscription_request ir
-                    LEFT JOIN
-                        via_btc_inscriptions_request a
-                        ON ir.commit_proof_inscription_id = a.id
-                    LEFT JOIN
-                        via_btc_inscriptions_request_history irh
-                        ON irh.id = a.confirmed_inscriptions_request_history_id
-                    WHERE
-                        ir.l1_batch_number = $1
-                        AND irh.reveal_tx_id = $2
-                )
+                batch.l1_batch_number
+            FROM
+                via_l1_batch_inscription_request batch
+            JOIN
+                via_btc_inscriptions_request proof
+                ON batch.commit_proof_inscription_id = proof.id
+            JOIN
+                via_btc_inscriptions_request_history history
+                ON history.id = proof.confirmed_inscriptions_request_history_id
+            WHERE
+                history.reveal_tx_id = $1
             "#,
-            l1_batch_number,
             proof_reveal_tx_id
         )
-        .instrument("l1_batch_proof_tx_exists")
+        .instrument("confirmed_batch_for_proof")
         .report_latency()
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(row.exists.unwrap())
+        .fetch_optional(self.storage)
+        .await
     }
 
     pub async fn prev_used_protocol_version_id_to_commit_l1_batch(
@@ -445,40 +436,34 @@ impl ViaBlocksDal<'_, '_> {
         Ok(batch.map(|details| details.into()))
     }
 
-    pub async fn get_l1_batches_statistics_for_inscription_tx_id(
+    /// One query for the observed stage transitions. A request can be both saved and mined.
+    pub async fn inscription_batch_statistics(
         &mut self,
-        inscription_id: u32,
-    ) -> DalResult<Vec<L1BatchStatistics>> {
-        Ok(sqlx::query!(
+        requests: &[i32],
+    ) -> DalResult<Vec<(usize, L1BatchStatistics)>> {
+        let rows = sqlx::query!(
             r#"
             SELECT
-                number,
-                l1_tx_count,
-                l2_tx_count,
-                timestamp
-            FROM
-                l1_batches
-            LEFT JOIN
-                via_l1_batch_inscription_request
-                ON l1_batches.number = via_l1_batch_inscription_request.l1_batch_number
-            WHERE
-                commit_l1_batch_inscription_id = $1
-                OR commit_proof_inscription_id = $1
+                event.pos AS "pos!", b.number, b.l1_tx_count, b.l2_tx_count, b.timestamp
+            FROM UNNEST($1::INT[]) WITH ORDINALITY AS event(id, pos)
+            JOIN via_l1_batch_inscription_request r
+                ON r.commit_l1_batch_inscription_id = event.id OR r.commit_proof_inscription_id = event.id
+            JOIN l1_batches b ON b.number = r.l1_batch_number
             "#,
-            inscription_id as i32
+            requests,
         )
-        .instrument("get_l1_batches_statistics_for_inscription_tx_id")
-        .with_arg("inscription_id", &inscription_id)
+        .instrument("inscription_batch_statistics")
         .fetch_all(self.storage)
-        .await?
-        .into_iter()
-        .map(|row| L1BatchStatistics {
-            number: L1BatchNumber(row.number as u32),
-            timestamp: row.timestamp as u64,
-            l2_tx_count: row.l2_tx_count as u32,
-            l1_tx_count: row.l1_tx_count as u32,
-        })
-        .collect())
+        .await?;
+        Ok(rows.into_iter().map(|row| {
+            let stats = L1BatchStatistics {
+                number: L1BatchNumber(row.number as u32),
+                timestamp: row.timestamp as u64,
+                l2_tx_count: row.l2_tx_count as u32,
+                l1_tx_count: row.l1_tx_count as u32,
+            };
+            ((row.pos - 1) as usize, stats)
+        }).collect())
     }
 
     pub async fn get_last_finalized_l1_batch(&mut self) -> DalResult<u32> {
@@ -500,31 +485,5 @@ impl ViaBlocksDal<'_, '_> {
         Ok(row.l1_batch_number.unwrap_or(0) as u32)
     }
 
-    pub async fn get_first_stuck_l1_batch_number_inscription_request(
-        &mut self,
-        delay_btc_blocks: u32,
-        current_btc_blocks: u64,
-    ) -> DalResult<u32> {
-        let record = sqlx::query_scalar!(
-            r#"
-            SELECT 
-                MIN(l1_batch_number) as l1_batch_number
-            FROM
-                via_btc_inscriptions_request
-            LEFT JOIN
-                via_btc_inscriptions_request_history
-            ON
-                via_btc_inscriptions_request.id = via_btc_inscriptions_request_history.inscription_request_id
-            WHERE
-                sent_at_block + $1 < $2 
-            "#,
-            i64::from(delay_btc_blocks),
-            current_btc_blocks as i64
-        )
-        .instrument("get_first_stuck_l1_batch_number_inscription_request")
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(record.unwrap_or(0) as u32)
-    }
+    zksync_db_connection::bitcoin_inscription_queries!("r.l1_batch_number", "");
 }

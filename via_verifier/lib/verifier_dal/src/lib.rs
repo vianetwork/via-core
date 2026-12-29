@@ -16,7 +16,7 @@ pub use zksync_db_connection::{
 use crate::{
     via_blocks_dal::ViaBlocksDal, via_btc_sender_dal::ViaBtcSenderDal,
     via_indexer_dal::ViaIndexerDal, via_l1_block_dal::ViaL1BlockDal,
-    via_store_mode_dal::ViaStoreModeDal, via_votes_dal::ViaVotesDal, via_wallet_dal::ViaWalletDal,
+    via_store_mode_dal::ViaStoreModeDal, via_votes_dal::ViaVotesDal,
     withdrawals_dal::ViaWithdrawalDal,
 };
 
@@ -36,7 +36,6 @@ pub mod via_protocol_versions_dal;
 pub mod via_store_mode_dal;
 pub mod via_transactions_dal;
 pub mod via_votes_dal;
-pub mod via_wallet_dal;
 pub mod withdrawals_dal;
 
 #[cfg(test)]
@@ -59,7 +58,6 @@ where
     fn via_transactions_dal(&mut self) -> ViaTransactionsDal<'_, 'a>;
     fn via_protocol_versions_dal(&mut self) -> ViaProtocolVersionsDal<'_, 'a>;
     fn via_indexer_dal(&mut self) -> ViaIndexerDal<'_, 'a>;
-    fn via_wallet_dal(&mut self) -> ViaWalletDal<'_, 'a>;
     fn via_l1_block_dal(&mut self) -> ViaL1BlockDal<'_, 'a>;
     fn via_withdrawal_dal(&mut self) -> ViaWithdrawalDal<'_, 'a>;
     fn via_store_mode_dal(&mut self) -> ViaStoreModeDal<'_, 'a>;
@@ -96,10 +94,6 @@ impl<'a> VerifierDal<'a> for Connection<'a, Verifier> {
 
     fn via_indexer_dal(&mut self) -> ViaIndexerDal<'_, 'a> {
         ViaIndexerDal { storage: self }
-    }
-
-    fn via_wallet_dal(&mut self) -> ViaWalletDal<'_, 'a> {
-        ViaWalletDal { storage: self }
     }
 
     fn via_l1_block_dal(&mut self) -> ViaL1BlockDal<'_, 'a> {

@@ -164,7 +164,7 @@ impl Tester {
                 slice::from_ref(&tx_result),
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                zksync_dal::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();

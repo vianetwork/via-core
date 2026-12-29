@@ -299,7 +299,7 @@ async fn store_l1_batches(
                 &[tx_result.clone()],
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                zksync_dal::transactions_dal::TransactionSource::Mempool,
             )
             .await?;
 

@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Context as _;
 use itertools::Itertools;
-use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
+use zksync_dal::{transactions_dal::TransactionSource, Connection, ConnectionPool, Core, CoreDal};
 use zksync_multivm::{
     interface::{DeduplicatedWritesMetrics, TransactionExecutionResult, VmEvent},
     utils::{
@@ -58,10 +58,8 @@ impl UpdatesManager {
 
         let progress = L1_BATCH_METRICS.start(L1BatchSealStage::FictiveL2Block);
         // Seal fictive L2 block with last events and storage logs.
-        let l2_block_command = self.seal_l2_block_command(
-            l2_legacy_shared_bridge_addr,
-            false, // fictive L2 blocks don't have txs, so it's fine to pass `false` here.
-        );
+        let l2_block_command =
+            self.seal_l2_block_command(l2_legacy_shared_bridge_addr, TransactionSource::Mempool);
 
         let mut connection = pool.connection_tagged("state_keeper").await?;
         let transaction = connection.start_transaction().await?;
@@ -238,6 +236,7 @@ impl UpdatesManager {
         let progress = L1_BATCH_METRICS.start(L1BatchSealStage::CommitL1Batch);
         transaction.commit().await?;
         progress.observe(None);
+        l2_block_command.report_l2_block_metrics(started_at, true);
 
         let writes_metrics = self.storage_writes_deduplicator.metrics();
         // Sanity check metrics.
@@ -320,11 +319,34 @@ impl<'pool> SealStrategy<'pool> {
 }
 
 impl L2BlockSealCommand {
+    pub(super) fn has_via_deposits(&self) -> bool {
+        self.transaction_source == TransactionSource::ViaExternal
+            && self
+                .l2_block
+                .executed_transactions
+                .iter()
+                .any(|tx| tx.transaction.is_l1())
+    }
+
     pub(super) async fn seal(&self, pool: ConnectionPool<Core>) -> anyhow::Result<()> {
         let l2_block_number = self.l2_block.number;
-        self.seal_inner(&mut SealStrategy::Parallel(&pool), false)
+        // The deposit check and every block effect must commit under the same reader lock.
+        let mut connection;
+        let mut strategy = if self.has_via_deposits() {
+            connection = pool.connection_tagged("state_keeper").await?;
+            SealStrategy::Sequential(connection.start_transaction().await?)
+        } else {
+            SealStrategy::Parallel(&pool)
+        };
+        let started_at = Instant::now();
+        self.seal_inner(&mut strategy, false)
             .await
-            .with_context(|| format!("failed sealing L2 block #{l2_block_number}"))
+            .with_context(|| format!("failed sealing L2 block #{l2_block_number}"))?;
+        if let SealStrategy::Sequential(tx) = strategy {
+            tx.commit().await?;
+        }
+        self.report_l2_block_metrics(started_at, false);
+        Ok(())
     }
 
     /// Seals an L2 block with the given number.
@@ -339,7 +361,6 @@ impl L2BlockSealCommand {
         strategy: &mut SealStrategy<'_>,
         is_fictive: bool,
     ) -> anyhow::Result<()> {
-        let started_at = Instant::now();
         self.ensure_valid_l2_block(is_fictive)
             .context("L2 block is invalid")?;
 
@@ -354,7 +375,6 @@ impl L2BlockSealCommand {
             event_count = self.l2_block.events.len()
         );
 
-        // Run sub-tasks in parallel.
         L2BlockSealProcess::run_subtasks(self, strategy).await?;
 
         let progress = L2_BLOCK_METRICS.start(L2BlockSealStage::CalculateLogsBloom, is_fictive);
@@ -400,12 +420,6 @@ impl L2BlockSealCommand {
             .await?;
         progress.observe(None);
 
-        // Report metrics.
-        let progress = L2_BLOCK_METRICS.start(L2BlockSealStage::ReportTxMetrics, is_fictive);
-        self.report_transaction_metrics();
-        progress.observe(Some(self.l2_block.executed_transactions.len()));
-
-        self.report_l2_block_metrics(started_at);
         Ok(())
     }
 
@@ -504,7 +518,7 @@ impl L2BlockSealCommand {
     fn report_transaction_metrics(&self) {
         const SLOW_INCLUSION_DELAY: Duration = Duration::from_secs(600);
 
-        if self.pre_insert_txs {
+        if self.transaction_source != TransactionSource::Mempool {
             // This I/O logic is running on the EN. The reported metrics / logs would be meaningless:
             //
             // - If `received_timestamp_ms` are copied from the main node, they can be far in the past (especially during the initial EN sync).
@@ -532,7 +546,11 @@ impl L2BlockSealCommand {
         }
     }
 
-    fn report_l2_block_metrics(&self, started_at: Instant) {
+    fn report_l2_block_metrics(&self, started_at: Instant, is_fictive: bool) {
+        let progress = L2_BLOCK_METRICS.start(L2BlockSealStage::ReportTxMetrics, is_fictive);
+        self.report_transaction_metrics();
+        progress.observe(Some(self.l2_block.executed_transactions.len()));
+
         let l2_block_number = self.l2_block.number;
 
         L2_BLOCK_METRICS

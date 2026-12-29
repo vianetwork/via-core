@@ -67,7 +67,7 @@ could check the rule in
 
    | Case | What it does and checks |
    | --- | --- |
-   | R1, disconnect-only shrink | `invalidateblock` without mining a replacement. The stored tip gets `confirmations: -1`, the recovery barrier stays until recovery completes, and no scan position moves past unread blocks. |
+   | R1, disconnect-only shrink | `invalidateblock` without mining a replacement. The stored tip gets `confirmations: -1`. Until the node can supply an active hash at that height, the reader pauses without moving its scan position or declaring a replacement. |
    | R2, natural competing fork | Build a valid branch from a known ancestor, extend the current branch, then submit the longer branch. The node switches through its own chain selection, and the reader undoes and applies the right blocks. |
    | R3, fork beyond the limit | Submit a branch whose real fork point is deeper than the rollback-search limit. The reader stops loudly and does not invent a partial fork point. |
    | R4, re-mined message and restart | Replace the branch that holds a Via message with a branch that holds the same message in another block, restart the reader on the same disposable database, and check the new inclusion and scan positions. |

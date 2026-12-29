@@ -9,3 +9,5 @@ pub mod metrics;
 #[macro_use]
 pub mod macro_utils;
 pub mod utils;
+#[doc(hidden)]
+pub mod via_btc;

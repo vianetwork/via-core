@@ -100,7 +100,7 @@ async fn hash_window_runs_in_parallel_while_health_and_metrics_stay_responsive()
     )
     .unwrap();
     let started = Instant::now();
-    let fetch = tokio::spawn(async move { client.fetch_block_window(100, 101, 2).await });
+    let fetch = tokio::spawn(async move { client.fetch_hashes(100..=101, 2, |_, _| {}).await });
     let first = server.next().await;
     let second = server.next().await;
     for (_, headers, request) in [&first, &second] {
@@ -135,32 +135,55 @@ async fn hash_window_runs_in_parallel_while_health_and_metrics_stay_responsive()
 }
 
 #[tokio::test]
-async fn full_block_retry_rechecks_height_and_times_each_rpc_method() {
+async fn block_by_hash_retries_invalid_or_trailing_bytes() {
     let mut server = RpcServer::new().await;
-    let client = BitcoinRpcClient::new(&server.url, NodeAuth::None, "full_block_test").unwrap();
-    let call = tokio::spawn(async move { client.get_block_by_height(0).await });
-    let mut block = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
-    for attempt in 0..2 {
-        let request = server.next().await;
-        assert_eq!(request.2["method"], "getblockhash");
-        assert_eq!(request.2["params"][0], 0);
-        block.header.nonce = attempt;
-        respond(request, json!(block.block_hash()), Value::Null).await;
+    let client = BitcoinRpcClient::new(&server.url, NodeAuth::None, "block_by_hash").unwrap();
+    let block = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    let hash = block.block_hash();
+    let encoded = bitcoin::consensus::encode::serialize_hex(&block);
+    let call = tokio::spawn(async move { client.get_block_by_hash(&hash).await });
+    for reply in ["zz".to_string(), format!("{encoded}00"), encoded] {
         let request = server.next().await;
         assert_eq!(request.2["method"], "getblock");
-        assert_eq!(request.2["params"][0], json!(block.block_hash()));
-        if attempt == 0 {
-            respond(request, Value::Null, json!({"code": -28, "message": "fixture retry"})).await;
-        } else {
-            respond(request, json!(bitcoin::consensus::encode::serialize_hex(&block)), Value::Null)
-                .await;
-        }
+        assert_eq!(request.2["params"], json!([hash, 0]));
+        respond(request, json!(reply), Value::Null).await;
     }
     assert_eq!(call.await.unwrap().unwrap(), block);
-    let metrics = exported_metrics();
-    for method in ["getblockhash", "getblock"] {
-        assert!(metrics.contains(&format!("via_btc_client_rpc_duration_seconds_count{{method=\"{method}\",component=\"full_block_test\"}} 2")));
+    assert!(exported_metrics().contains("via_btc_client_rpc_duration_seconds_count{method=\"getblock\",component=\"block_by_hash\"} 3"));
+}
+
+#[tokio::test]
+async fn genesis_check_retries_the_hash_and_rejects_another_network_without_a_body() {
+    use bitcoin::blockdata::constants::genesis_block;
+    use zksync_types::btc_block::ScanCheckpoint;
+
+    let mut server = RpcServer::new().await;
+    let client = BitcoinClient::new_with_component(
+        &server.url,
+        NodeAuth::None,
+        ViaBtcClientConfig::for_tests(),
+        "genesis_test",
+    )
+    .unwrap();
+    let hash = genesis_block(Network::Regtest).block_hash();
+    let checkpoint = ScanCheckpoint::at(0, hash);
+    let call = tokio::spawn(async move {
+        client.confirm_checkpoint(checkpoint).await.unwrap_err();
+        client.confirm_checkpoint(checkpoint).await
+    });
+    let other = genesis_block(Network::Bitcoin).block_hash();
+    for reply in [None, Some(other), Some(hash)] {
+        let request = server.next().await;
+        assert_eq!(request.2["method"], "getblockhash");
+        assert_eq!(request.2["params"], json!([0]));
+        if let Some(reply) = reply {
+            respond(request, json!(reply), Value::Null).await;
+        } else {
+            respond(request, Value::Null, json!({"code": -28, "message": "fixture retry"})).await;
+        }
     }
+    call.await.unwrap().unwrap();
+    assert!(exported_metrics().contains("via_btc_client_rpc_duration_seconds_count{method=\"getblockhash\",component=\"genesis_test\"} 3"));
 }
 
 #[tokio::test]
@@ -182,7 +205,7 @@ async fn cancellation_keeps_running_calls_bounded_across_clones() {
         let client = client.clone();
         tokio::spawn(async move { client.get_block_hash(10).await })
     };
-    let cancelled_waiter = tokio::spawn(async move { client.get_best_block_hash().await });
+    let cancelled_waiter = tokio::spawn(async move { client.get_block_count().await });
     assert!(timeout(Duration::from_millis(100), server.requests.recv()).await.is_err());
     cancelled_waiter.abort();
     assert!(cancelled_waiter.await.unwrap_err().is_cancelled());

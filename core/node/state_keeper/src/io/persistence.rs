@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
-use zksync_dal::{ConnectionPool, Core, CoreDal};
+use zksync_dal::{transactions_dal::TransactionSource, ConnectionPool, Core, CoreDal};
 use zksync_shared_metrics::{BlockStage, APP_METRICS};
 use zksync_types::{u256_to_h256, writes::TreeWrite, Address, ProtocolVersionId};
 
@@ -21,7 +21,7 @@ use crate::{
 #[derive(Debug)]
 struct Completable<T> {
     command: T,
-    completion_sender: oneshot::Sender<()>,
+    completion_sender: oneshot::Sender<anyhow::Result<()>>,
 }
 
 /// Canonical [`HandleStateKeeperOutput`] implementation that stores processed L2 blocks and L1 batches to Postgres.
@@ -29,10 +29,10 @@ struct Completable<T> {
 pub struct StateKeeperPersistence {
     pool: ConnectionPool<Core>,
     l2_legacy_shared_bridge_addr: Option<Address>,
-    pre_insert_txs: bool,
+    transaction_source: TransactionSource,
     insert_protective_reads: bool,
     commands_sender: mpsc::Sender<Completable<L2BlockSealCommand>>,
-    latest_completion_receiver: Option<oneshot::Receiver<()>>,
+    latest_completion_receiver: Option<oneshot::Receiver<anyhow::Result<()>>>,
     // If true, `submit_l2_block()` will wait for the operation to complete.
     is_sync: bool,
 }
@@ -92,7 +92,7 @@ impl StateKeeperPersistence {
         let this = Self {
             pool,
             l2_legacy_shared_bridge_addr,
-            pre_insert_txs: false,
+            transaction_source: TransactionSource::Mempool,
             insert_protective_reads: true,
             commands_sender,
             latest_completion_receiver: None,
@@ -101,8 +101,8 @@ impl StateKeeperPersistence {
         Ok((this, sealer))
     }
 
-    pub fn with_tx_insertion(mut self) -> Self {
-        self.pre_insert_txs = true;
+    pub fn with_transaction_source(mut self, source: TransactionSource) -> Self {
+        self.transaction_source = source;
         self
     }
 
@@ -117,7 +117,9 @@ impl StateKeeperPersistence {
     ///
     /// If there are currently too many unprocessed commands, this method will wait until
     /// enough of them are processed (i.e., there is back pressure).
-    async fn submit_l2_block(&mut self, command: L2BlockSealCommand) {
+    async fn submit_l2_block(&mut self, command: L2BlockSealCommand) -> anyhow::Result<()> {
+        // Use the ordinary FIFO, but report a Via deposit to sync observers only after its seal commits.
+        let wait_for_commit = self.is_sync || command.has_via_deposits();
         let l2_block_number = command.l2_block.number;
         tracing::debug!(
             "Enqueuing sealing command for L2 block #{l2_block_number} with #{} txs (L1 batch #{})",
@@ -144,16 +146,17 @@ impl StateKeeperPersistence {
              available queue capacity: {queue_capacity})"
         );
 
-        if self.is_sync {
-            self.wait_for_all_commands().await;
+        if wait_for_commit {
+            self.wait_for_all_commands().await?;
         } else {
             L2_BLOCK_METRICS.seal_queue_capacity.set(queue_capacity);
             L2_BLOCK_METRICS.seal_queue_latency[&L2BlockQueueStage::Submit].observe(elapsed);
         }
+        Ok(())
     }
 
     /// Waits until all previously submitted commands are fully processed by the sealer.
-    async fn wait_for_all_commands(&mut self) {
+    async fn wait_for_all_commands(&mut self) -> anyhow::Result<()> {
         tracing::debug!(
             "Requested waiting for L2 block seal queue to empty; current available capacity: {}",
             self.commands_sender.capacity()
@@ -162,7 +165,7 @@ impl StateKeeperPersistence {
         let start = Instant::now();
         let completion_receiver = self.latest_completion_receiver.take();
         if let Some(completion_receiver) = completion_receiver {
-            completion_receiver.await.expect(Self::SHUTDOWN_MSG);
+            completion_receiver.await.context(Self::SHUTDOWN_MSG)??;
         }
 
         let elapsed = start.elapsed();
@@ -177,6 +180,7 @@ impl StateKeeperPersistence {
             L2_BLOCK_METRICS.seal_queue_latency[&L2BlockQueueStage::WaitForAllCommands]
                 .observe(elapsed);
         }
+        Ok(())
     }
 }
 
@@ -189,9 +193,8 @@ impl StateKeeperOutputHandler for StateKeeperPersistence {
 
     async fn handle_l2_block(&mut self, updates_manager: &UpdatesManager) -> anyhow::Result<()> {
         let command = updates_manager
-            .seal_l2_block_command(self.l2_legacy_shared_bridge_addr, self.pre_insert_txs);
-        self.submit_l2_block(command).await;
-        Ok(())
+            .seal_l2_block_command(self.l2_legacy_shared_bridge_addr, self.transaction_source);
+        self.submit_l2_block(command).await
     }
 
     async fn handle_l1_batch(
@@ -199,7 +202,7 @@ impl StateKeeperOutputHandler for StateKeeperPersistence {
         updates_manager: Arc<UpdatesManager>,
     ) -> anyhow::Result<()> {
         // We cannot start sealing an L1 batch until we've sealed all L2 blocks included in it.
-        self.wait_for_all_commands().await;
+        self.wait_for_all_commands().await?;
 
         let batch_number = updates_manager.l1_batch.number;
         updates_manager
@@ -244,13 +247,16 @@ impl L2BlockSealerTask {
         // Commands must be processed sequentially: a later L2 block cannot be saved before
         // an earlier one.
         while let Some(completable) = self.next_command().await {
-            completable.command.seal(self.pool.clone()).await?;
+            if let Err(err) = completable.command.seal(self.pool.clone()).await {
+                let _ = completable.completion_sender.send(Err(anyhow::anyhow!("{err:#}")));
+                return Err(err);
+            }
             if let Some(delta) = l2_block_seal_delta {
                 L2_BLOCK_METRICS.seal_delta.observe(delta.elapsed());
             }
             l2_block_seal_delta = Some(Instant::now());
 
-            completable.completion_sender.send(()).ok();
+            completable.completion_sender.send(Ok(())).ok();
             // ^ We don't care whether anyone listens to the processing progress
         }
         Ok(())
@@ -575,7 +581,9 @@ mod tests {
             StateKeeperPersistence::new(pool.clone(), Some(Address::default()), 1)
                 .await
                 .unwrap();
-        persistence = persistence.with_tx_insertion().without_protective_reads();
+        persistence = persistence
+            .with_transaction_source(TransactionSource::External)
+            .without_protective_reads();
         let mut output_handler = OutputHandler::new(Box::new(persistence));
         tokio::spawn(l2_block_sealer.run());
 
@@ -619,15 +627,17 @@ mod tests {
 
         // The first command should be successfully submitted immediately.
         let mut updates_manager = create_updates_manager();
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
-        persistence.submit_l2_block(seal_command).await;
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
+        persistence.submit_l2_block(seal_command).await.unwrap();
 
         // The second command should lead to blocking
         updates_manager.push_l2_block(L2BlockParams {
             timestamp: 2,
             virtual_blocks: 1,
         });
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
         {
             let submit_future = persistence.submit_l2_block(seal_command);
             futures::pin_mut!(submit_future);
@@ -635,8 +645,8 @@ mod tests {
             assert!((&mut submit_future).now_or_never().is_none());
             // ...until L2 block #1 is processed
             let command = sealer.commands_receiver.recv().await.unwrap();
-            command.completion_sender.send(()).unwrap_err(); // completion receiver should be dropped
-            submit_future.await;
+            assert!(command.completion_sender.send(Ok(())).is_err());
+            submit_future.await.unwrap();
         }
 
         {
@@ -644,22 +654,23 @@ mod tests {
             futures::pin_mut!(wait_future);
             assert!((&mut wait_future).now_or_never().is_none());
             let command = sealer.commands_receiver.recv().await.unwrap();
-            command.completion_sender.send(()).unwrap();
-            wait_future.await;
+            command.completion_sender.send(Ok(())).unwrap();
+            wait_future.await.unwrap();
         }
 
         // Check that `wait_for_all_commands()` state is reset after use.
-        persistence.wait_for_all_commands().await;
+        persistence.wait_for_all_commands().await.unwrap();
 
         updates_manager.push_l2_block(L2BlockParams {
             timestamp: 3,
             virtual_blocks: 1,
         });
-        let seal_command = updates_manager.seal_l2_block_command(Some(Address::default()), false);
-        persistence.submit_l2_block(seal_command).await;
+        let seal_command = updates_manager
+            .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
+        persistence.submit_l2_block(seal_command).await.unwrap();
         let command = sealer.commands_receiver.recv().await.unwrap();
-        command.completion_sender.send(()).unwrap();
-        persistence.wait_for_all_commands().await;
+        command.completion_sender.send(Ok(())).unwrap();
+        persistence.wait_for_all_commands().await.unwrap();
     }
 
     #[tokio::test]
@@ -673,21 +684,21 @@ mod tests {
         // 5 L2 block sealing commands can be submitted without blocking.
         let mut updates_manager = create_updates_manager();
         for i in 1..=5 {
-            let seal_command =
-                updates_manager.seal_l2_block_command(Some(Address::default()), false);
+            let seal_command = updates_manager
+                .seal_l2_block_command(Some(Address::default()), TransactionSource::Mempool);
             updates_manager.push_l2_block(L2BlockParams {
                 timestamp: i,
                 virtual_blocks: 1,
             });
-            persistence.submit_l2_block(seal_command).await;
+            persistence.submit_l2_block(seal_command).await.unwrap();
         }
 
         for i in 1..=5 {
             let command = sealer.commands_receiver.recv().await.unwrap();
             assert_eq!(command.command.l2_block.number, L2BlockNumber(i));
-            command.completion_sender.send(()).ok();
+            command.completion_sender.send(Ok(())).ok();
         }
 
-        persistence.wait_for_all_commands().await;
+        persistence.wait_for_all_commands().await.unwrap();
     }
 }

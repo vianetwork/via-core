@@ -23,8 +23,6 @@ zksync_node_fee_model.workspace = true
 
 tokio.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
-async-trait.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
 

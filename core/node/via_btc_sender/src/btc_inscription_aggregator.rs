@@ -5,7 +5,10 @@ use zksync_config::ViaBtcSenderConfig;
 use zksync_dal::{Connection, ConnectionPool, Core, CoreDal};
 use zksync_shared_metrics::BlockL1Stage;
 
-use crate::{aggregator::ViaAggregator, metrics::METRICS};
+use crate::{
+    aggregator::ViaAggregator,
+    metrics::{record_batch, METRICS},
+};
 
 #[derive(Debug)]
 pub struct ViaBtcInscriptionAggregator {
@@ -49,7 +52,10 @@ impl ViaBtcInscriptionAggregator {
         Ok(())
     }
 
-    async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> Result<(), anyhow::Error> {
+    async fn loop_iteration(
+        &mut self,
+        storage: &mut Connection<'_, Core>,
+    ) -> Result<(), anyhow::Error> {
         if storage.via_l1_block_dal().has_reorg_in_progress().await?.is_some() {
             return Ok(());
         }
@@ -91,13 +97,14 @@ impl ViaBtcInscriptionAggregator {
                     )
                     .await?;
 
-                processed_inscriptions.push((inscription_request_id as u32, operation.get_inscription_request_type()));
+                processed_inscriptions.push(inscription_request_id);
             }
             transaction.commit().await?;
 
-            METRICS.track_btc_tx_metrics(storage, BlockL1Stage::Mined, processed_inscriptions).await;
+            for id in processed_inscriptions {
+                record_batch(id, BlockL1Stage::Saved, operation.get_inscription_request_type());
+            }
             latency.observe();
-            METRICS.pending_inscription_requests.inc_by(1);
         }
         Ok(())
     }

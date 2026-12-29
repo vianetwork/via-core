@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use anyhow::Context;
 use bincode::{deserialize, serialize};
 pub use bitcoin::{
     address::NetworkUnchecked, secp256k1 as BitcoinSecp256k1, Address as BitcoinAddress,
@@ -8,7 +9,7 @@ pub use bitcoin::{
 };
 use bitcoin::{
     hashes::FromSliceError, script::PushBytesBuf, taproot::Signature as TaprootSignature, Amount,
-    OutPoint, Transaction, TxIn, TxOut, Txid,
+    OutPoint, TxIn, Txid,
 };
 pub use bitcoincore_rpc::Auth as NodeAuth;
 use lazy_static::lazy_static;
@@ -17,7 +18,8 @@ use thiserror::Error;
 use zksync_basic_types::H256;
 use zksync_object_store::{serialize_using_bincode, Bucket, StoredObject};
 use zksync_types::{
-    protocol_version::ProtocolSemanticVersion, Address as EVMAddress, L1BatchNumber,
+    l1::via_l1::ViaL1Deposit, protocol_version::ProtocolSemanticVersion, Address as EVMAddress,
+    L1BatchNumber,
 };
 
 use crate::{
@@ -230,7 +232,21 @@ pub struct L1ToL2Message {
     pub common: CommonFields,
     pub amount: Amount,
     pub input: L1ToL2MessageInput,
-    pub tx_outputs: Vec<TxOut>,
+}
+
+impl TryFrom<&L1ToL2Message> for ViaL1Deposit {
+    type Error = anyhow::Error;
+
+    fn try_from(msg: &L1ToL2Message) -> anyhow::Result<Self> {
+        Ok(Self {
+            l1_block_number: msg.common.block_height.into(),
+            tx_index: msg.common.tx_index.context("deposit missing tx_index")?,
+            output_vout: msg.common.output_vout.context("deposit missing output_vout")?,
+            l2_receiver_address: msg.input.receiver_l2_address,
+            amount: msg.amount.to_sat(),
+            calldata: msg.input.call_data.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,33 +299,6 @@ pub enum FullInscriptionMessage {
     UpdateSequencer(UpdateSequencer),
     SystemContractUpgrade(SystemContractUpgrade),
     UpdateBridge(UpdateBridge),
-}
-
-impl FullInscriptionMessage {
-    /// Return a numeric sort key that reflects the enum declaration order
-    fn order_key(&self) -> usize {
-        match self {
-            FullInscriptionMessage::L1BatchDAReference(_) => 0,
-            FullInscriptionMessage::ProofDAReference(_) => 1,
-            FullInscriptionMessage::ValidatorAttestation(_) => 2,
-            FullInscriptionMessage::SystemBootstrapping(_) => 3,
-            FullInscriptionMessage::L1ToL2Message(_) => 4,
-            FullInscriptionMessage::SystemContractUpgradeProposal(_) => 5,
-            FullInscriptionMessage::BridgeWithdrawal(_) => 6,
-            FullInscriptionMessage::UpdateBridgeProposal(_) => 7,
-
-            // System inscriptions must be ordered to ensure the indexer always uses the latest wallet state.
-            FullInscriptionMessage::UpdateGovernance(_) => 8,
-            FullInscriptionMessage::UpdateSequencer(_) => 9,
-            FullInscriptionMessage::SystemContractUpgrade(_) => 10,
-            FullInscriptionMessage::UpdateBridge(_) => 11,
-        }
-    }
-
-    pub fn sort_messages(mut msgs: Vec<FullInscriptionMessage>) -> Vec<FullInscriptionMessage> {
-        msgs.sort_by_key(|msg| msg.order_key());
-        msgs
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -475,36 +464,8 @@ pub enum IndexerError {
     TxIdParsingError(#[from] FromSliceError),
 }
 
-#[derive(Debug, Clone)]
-pub struct TransactionWithMetadata {
-    pub tx: Transaction,
-    pub tx_index: usize,
-    pub output_vout: Option<usize>,
-}
-
-impl TransactionWithMetadata {
-    pub fn new(tx: Transaction, tx_index: usize) -> Self {
-        Self {
-            tx,
-            tx_index,
-            output_vout: None,
-        }
-    }
-
-    pub fn set_output_vout(&mut self, output_vout: usize) {
-        self.output_vout = Some(output_vout);
-    }
-}
-
 pub type BitcoinIndexerResult<T> = std::result::Result<T, IndexerError>;
 pub type BitcoinSignerResult<T> = Result<T>;
 pub type BitcoinInscriberResult<T> = Result<T>;
 
 pub type BitcoinTransactionBuilderResult<T> = Result<T>;
-
-#[derive(Debug, Clone)]
-pub struct SystemTransactions {
-    pub system_txs: Vec<TransactionWithMetadata>,
-    pub bridge_txs: Vec<TransactionWithMetadata>,
-    pub governance_txs: Vec<TransactionWithMetadata>,
-}

@@ -94,10 +94,17 @@ acknowledgment retries the identical batch and verifies durable equality; it doe
 complete public transcript before marking possible signing, then commit `may_have_signed` before consuming secret
 nonces. Persist the complete public signature result before export.
 
+Before sending saved shares,
+[recheck the withdrawal sources](../adr/0028-recheck-withdrawal-sources-before-sharing-signatures.md). This includes the
+first send and every retry. A coordinator restoring an unfinished signed attempt publishes its public nonce transcript
+and waits for the local signer to pass the same check. If a request cannot be verified, withhold the shares and keep the
+original attempt and reservations.
+
 On restart, incomplete attempts retire without reconstructing secret nonces. Only locally unsigned, unexposed attempts
 may release their reservations. Exposed or possibly signed attempts remain held. Signed recovery uses durable public
-results; finalized recovery rebroadcasts identical transaction bytes until accepted canonical inclusion. A local
-inclusion-less observation is not a reason to suppress that exact rebroadcast.
+results. Finalized recovery retries the identical transaction bytes until accepted canonical inclusion, subject to the
+same reader, ownership and wallet checks as the first broadcast. A local observation without inclusion blocks a new
+round but still permits exact rebroadcast. A pause preserves the original transaction and all holds.
 
 An unfinished live round does not expire by age. This prevents slow peers from causing repeated exposure of fresh
 requests and inputs. N-of-N progress can stop after a participant loses its nonce, even if it returns. Restoring a
@@ -133,7 +140,7 @@ guarantees, not instantaneous knowledge of the global Bitcoin tip.
 Extend existing Via owners rather than maintaining a second withdrawal implementation:
 
 - Shared Bitcoin scanning owns inclusion metadata and explicit scan modes. The main watcher ignores withdrawal
-  observations, the public indexer uses best-effort recognition, and the verifier requires complete payment provenance.
+  observations, and the public indexer and the verifier require complete payment provenance.
 - Shared withdrawal and MuSig2 owners perform complete import and fixed monetary construction.
 - The verifier DAL owns durable facts, attempts, reservations and transactional invalidation.
 - Node adapters own HTTP, polling, signer lifetime and reorg scheduling.

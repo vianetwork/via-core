@@ -37,7 +37,13 @@ ProtocolUpgradeProposal inscription.
 
 ## How to execute an upgrade proposal
 
-Use the VIA CLI to create a multisig transaction that execute the proposal stored in `txid`.
+Use the Via CLI to create a multisig transaction that approves the proposal identified by `txid`.
+
+For a protocol upgrade, wait for the proposal to be mined on the active Bitcoin chain. Both transactions can appear in
+the same block. A proposal visible only in the mempool leaves the reader waiting for evidence. If the proposal is mined
+after the approval, governance must approve it again. Before signing, check the
+[registered version](../adr/0026-pause-new-patches-of-registered-protocol-versions.md). A new patch of an existing minor
+version stops the reader.
 
 For this example we will use those wallets on regtest:
 
@@ -188,7 +194,7 @@ For this example we will use those wallets on regtest:
     ```
 
 11. Copy the `tx_id` of the proposal created in the previous step and follow this doc to create a multisig
-    [GOV transaction](#How-to-execute-an-upgrade-proposal).
+    [GOV transaction](#how-to-execute-an-upgrade-proposal).
 
 12. When the Gov tx is created and minted in a block, execute another deposit 1 BTC, this because a batch can not
     include only an upgrade transaction.
@@ -230,7 +236,7 @@ For this example we will use those wallets on regtest:
 ### update the sequencer on localhost
 
 1. Create an update sequencer proposal. Follow the doc on how to sign a multisig tx (update just the 2 with the
-   following cmd) [here](#How-to-execute-an-upgrade-proposal)
+   following cmd) [here](#how-to-execute-an-upgrade-proposal)
 
    ```sh
    via multisig create-update-sequencer \
@@ -262,6 +268,17 @@ For this example we will use those wallets on regtest:
 
 ### Update the bridge address on localhost
 
+Wait for Bitcoin to mine the proposal before submitting the approval. The main and external nodes, verifier and history
+indexer accept either order within one block. The old wallet covers the entire approval block. A proposal mined later
+requires a fresh approval. A reader that cannot verify inclusion retries from its scan position. It needs the
+transaction index and the full proposal block, including witness data.
+
+The verifier can save the approval block and still stop before the next block. Check for a fulfillment wallet mismatch
+or `withdrawal wallet changed: explicit offline reconciliation required`. A bridge approval alone cannot release
+existing withdrawal holds. Before proceeding, [compare the readers](reorg.md#read-only-checks) and follow the
+[withdrawal cutover guide](../../via_verifier/README.md#withdrawal-processing-and-coordinated-cutover). Keep the holds
+in place during reconciliation.
+
 1. Create a new bridge address, follow this [doc](musig2.md). You should have a json file on your local `my_wallet.json`
 2. Create a proposal update bridge.
 
@@ -277,7 +294,7 @@ For this example we will use those wallets on regtest:
    ```
 
 3. Copy the txid of the upgrade proposal and create an upgrade using the governance wallet. Follow the doc on how to
-   sign a multisig tx (update just the 2 with the following cmd) [here](#How-to-execute-an-upgrade-proposal)
+   sign a multisig tx (update just the 2 with the following cmd) [here](#how-to-execute-an-upgrade-proposal)
 
    ```sh
    via multisig create-update-bridge \

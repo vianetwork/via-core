@@ -403,7 +403,7 @@ async fn store_custom_l2_block(
             transaction_results,
             1.into(),
             ProtocolVersionId::latest(),
-            false,
+            zksync_dal::transactions_dal::TransactionSource::Mempool,
         )
         .await?;
     Ok(())

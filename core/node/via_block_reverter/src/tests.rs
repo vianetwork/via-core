@@ -12,6 +12,7 @@ use zksync_object_store::{Bucket, MockObjectStore};
 use zksync_state::interface::ReadStorage;
 use zksync_types::{
     block::{L1BatchHeader, L2BlockHeader},
+    btc_block::ScanCheckpoint,
     btc_inscription_operations::ViaBtcInscriptionRequestType,
     snapshots::SnapshotVersion,
     AccountTreeId, Address, L2BlockNumber, ProtocolVersion, ProtocolVersionId, StorageKey,
@@ -294,22 +295,16 @@ async fn block_reverter_basics(sync_merkle_tree: bool) {
     }
 }
 
-#[test_casing(4, [(Some(5), Some(5)), (Some(12), Some(8)), (Some(0), Some(0)), (None, None)])]
+fn checkpoint(height: u32) -> ScanCheckpoint {
+    ScanCheckpoint::at(height, format!("{height:064x}").parse().unwrap())
+}
+
 #[tokio::test]
-async fn bitcoin_recovery_caps_completed_progress_with_one_connection(
-    progress: Option<u32>,
-    expected: Option<i64>,
-) {
+async fn bitcoin_recovery_preserves_progress_headers_and_deposits_with_one_connection() {
     let pool = ConnectionPool::<Core>::constrained_test_pool(1).await;
     let mut storage = pool.connection().await.unwrap();
     setup_storage(&mut storage, &gen_storage_logs()).await;
-    if let Some(progress) = progress {
-        storage
-            .via_indexer_dal()
-            .init_indexer_metadata("via_btc_watch", progress)
-            .await
-            .unwrap();
-    }
+    storage.via_indexer_dal().init_checkpoint("via_btc_watch", checkpoint(11)).await.unwrap();
     for height in 8..=11 {
         storage
             .via_l1_block_dal()
@@ -340,26 +335,21 @@ async fn bitcoin_recovery_caps_completed_progress_with_one_connection(
         .await
         .unwrap();
     drop(storage);
-    ViaBlockReverter::new(NodeRole::Main, pool.clone())
+    let error = ViaBlockReverter::new(NodeRole::Main, pool.clone())
         .enable_rolling_back_postgres()
         .roll_back(L1BatchNumber(5))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("Bitcoin recovery stopped"));
     let mut storage = pool.connection().await.unwrap();
-    let progress: Option<i64> = sqlx::query_scalar(
-        "SELECT last_indexer_l1_block FROM via_indexer_metadata WHERE module='via_btc_watch'",
-    )
-    .fetch_optional(storage.conn())
-    .await
-    .unwrap();
-    assert_eq!(progress, expected);
+    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await.unwrap(), checkpoint(11));
     assert_eq!(
         storage
             .via_l1_block_dal()
             .get_last_l1_block()
             .await
             .unwrap(),
-        Some((9, format!("{:064x}", 9)))
+        Some((11, format!("{:064x}", 11)))
     );
     assert_eq!(
         storage
@@ -367,7 +357,7 @@ async fn bitcoin_recovery_caps_completed_progress_with_one_connection(
             .has_reorg_in_progress()
             .await
             .unwrap(),
-        None
+        Some((10, 6))
     );
     let deposits: Vec<i32> = sqlx::query_scalar(
         "SELECT l1_block_number FROM transactions WHERE is_priority ORDER BY l1_block_number",
@@ -375,14 +365,14 @@ async fn bitcoin_recovery_caps_completed_progress_with_one_connection(
     .fetch_all(storage.conn())
     .await
     .unwrap();
-    assert_eq!(deposits, vec![8]);
+    assert_eq!(deposits, vec![8, 10]);
     assert_eq!(
         storage
             .blocks_dal()
             .get_sealed_l1_batch_number()
             .await
             .unwrap(),
-        Some(L1BatchNumber(5))
+        Some(L1BatchNumber(9))
     );
 }
 
@@ -393,21 +383,17 @@ async fn bitcoin_recovery_waits_for_owner_and_reads_committed_progress() {
     setup_storage(&mut storage, &gen_storage_logs()).await;
     storage
         .via_indexer_dal()
-        .init_indexer_metadata("via_btc_watch", 5)
-        .await
-        .unwrap();
-    storage
-        .via_l1_block_dal()
-        .insert_reorg_metadata(10, 6)
+        .init_checkpoint("via_btc_watch", checkpoint(5))
         .await
         .unwrap();
     let mut owner = storage.start_transaction().await.unwrap();
     owner.via_indexer_dal().lock_btc_watch().await.unwrap();
     owner
         .via_indexer_dal()
-        .update_last_processed_l1_block("via_btc_watch", 12)
+        .advance_checkpoint("via_btc_watch", checkpoint(12), &Default::default())
         .await
         .unwrap();
+    owner.via_l1_block_dal().insert_reorg_metadata(10, 6).await.unwrap();
     let reverter_pool = pool.clone();
     let recovery = tokio::spawn(async move {
         ViaBlockReverter::new(NodeRole::Main, reverter_pool)
@@ -432,14 +418,12 @@ async fn bitcoin_recovery_waits_for_owner_and_reads_committed_progress() {
         Some(L1BatchNumber(9))
     );
     owner.commit().await.unwrap();
-    recovery.await.unwrap().unwrap();
+    assert!(recovery.await.unwrap().unwrap_err().to_string().contains("Bitcoin recovery stopped"));
     assert_eq!(
         observer
             .via_indexer_dal()
-            .get_last_processed_l1_block("via_btc_watch")
-            .await
-            .unwrap(),
-        8
+            .watch_checkpoint().await.unwrap().block.height,
+        12
     );
     assert_eq!(
         observer
@@ -447,7 +431,7 @@ async fn bitcoin_recovery_waits_for_owner_and_reads_committed_progress() {
             .get_sealed_l1_batch_number()
             .await
             .unwrap(),
-        Some(L1BatchNumber(5))
+        Some(L1BatchNumber(9))
     );
 }
 

@@ -44,6 +44,7 @@ mod tests {
                 Ok(true)
             }
 
+            async fn verified_tip(&self, checkpoint: zksync_types::btc_block::ScanCheckpoint) -> anyhow::Result<u64>;
             async fn fetch_block_height(&self) -> Result<u64, BitcoinError> {
                 Ok(100000)
             }
@@ -55,16 +56,8 @@ mod tests {
                 Network::Regtest
             }
 
-            async fn fetch_block(&self, _height: u128) -> Result<bitcoin::Block, BitcoinError> {
-                Ok(bitcoin::Block::default())
-            }
-
             async fn get_transaction(&self, _txid: &Txid) -> Result<Transaction, BitcoinError> {
                 Ok(Transaction::default())
-            }
-
-            async fn fetch_block_by_hash(&self, _hash: &bitcoin::BlockHash) -> Result<bitcoin::Block, BitcoinError> {
-                Ok(bitcoin::Block::default())
             }
 
             async fn get_block_stats(&self, _height: u64) -> Result<GetBlockStatsResult, BitcoinError> {

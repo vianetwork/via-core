@@ -1,7 +1,7 @@
 use bitcoin::Txid;
 use zksync_basic_types::{protocol_version::ProtocolSemanticVersion, H256};
 
-use crate::via_wallet::SystemWallets;
+use crate::via_wallet::{SystemWallets, WalletRole};
 
 #[derive(Debug, Clone)]
 pub struct BootstrapState {
@@ -17,26 +17,19 @@ pub struct BootstrapState {
 
 impl BootstrapState {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !self.wallets.sequencer.script_pubkey().is_p2wpkh() {
+        if !WalletRole::Sequencer.accepts(&self.wallets.sequencer) {
             anyhow::bail!("Sequencer must be P2WPKH");
         }
 
-        if !self.wallets.bridge.script_pubkey().is_p2tr() {
+        if !WalletRole::Bridge.accepts(&self.wallets.bridge) {
             anyhow::bail!("Bridge must be Taproot");
         }
 
-        if !self.wallets.governance.script_pubkey().is_p2wsh()
-            && !self.wallets.governance.script_pubkey().is_p2wpkh()
-        {
+        if !WalletRole::Gov.accepts(&self.wallets.governance) {
             anyhow::bail!("Governance must be P2WSH or P2WPKH");
         }
 
-        if !self
-            .wallets
-            .verifiers
-            .iter()
-            .all(|a| a.script_pubkey().is_p2wpkh())
-        {
+        if !self.wallets.verifiers.iter().all(|address| WalletRole::Verifier.accepts(address)) {
             anyhow::bail!("All verifiers must be P2WPKH");
         }
 

@@ -83,16 +83,16 @@ The same split shows up elsewhere:
    is the history it uses to prove a fork point. `via_l1_blocks` cannot serve,
    because it is sparse.
 4. **One authoritative Bitcoin node per component.** Each component reads from
-   one Bitcoin Core node. When that node reports the stored tip with
-   `confirmations: -1`, recovery starts immediately, even if no replacement
-   block has arrived. A lower reported height alone, an unknown header or an
-   unavailable node means the source is behind or the result is inconclusive.
+   one Bitcoin Core node. When that node reports `confirmations: -1` for a
+   saved header, check the active hash at that height. A different hash proves
+   replacement. If the height is out of range, the original hash is active
+   again or either lookup fails, retry from the same position.
    The reader then holds actions that need fresh evidence, deletes nothing and
    does not invent a fork point. A failover pool of Bitcoin nodes is not
    assumed. A pool would need its own handoff rule.
-5. **A bounded hash walk finds the fork point.** The reader asks for the stored
-   tip by hash, not by height. On `confirmations: -1` it commits the recovery
-   barrier at once, which withholds new authority. It then walks parent hashes
+5. **A bounded hash walk finds the fork point.** The reader checks the stored
+   tip by hash. On confirmed replacement it commits the recovery barrier,
+   which withholds new authority. It then walks parent hashes
    back on both branches until they share a block, and it proves that block
    before any destructive undo. The walk replaces the fixed window.
 6. **Three failure outcomes stay distinct.** "Source unavailable" means the
@@ -147,10 +147,11 @@ turn into a replay of the whole history, without any signal.
 
 Every studied system with stateful consumers keeps reorg recovery in the
 process that holds the state: Bitcoin Core `BaseIndex`, LDK
-`lightning-block-sync`, Graph Node and Reth ExEx. The `-1` rule follows
-Bitcoin Core's own chain membership calculation, `ComputeNextBlockAndDepth`,
-the shrink handling in esplora-electrs and bindex, and the `confirmations < 0`
-check in BDK's `Emitter`. The walk is LDK's `find_difference_from_header`,
+`lightning-block-sync`, Graph Node and Reth ExEx. Bitcoin Core's
+`ComputeNextBlockAndDepth` returns `-1` both for a displaced block and for a
+known header above the active tip. Checking for a replacement at that height
+keeps a temporary delay from creating a permanent recovery barrier.
+The walk is LDK's `find_difference_from_header`,
 which moves back the higher side, or both sides at equal height, until the
 hashes match. A matching hash proves the shared block. A matching height does
 not. The explicit stop follows ord's `Unrecoverable` outcome.
@@ -169,8 +170,8 @@ history, not a bound.
 - The reader is the only code that moves a scan position. Recovery can no
   longer run on a schedule of its own.
 - Each node stores one ancestry row for every Bitcoin block it reads.
-- A shorter chain that the authoritative node has moved to is handled at once.
-  It no longer waits until the chain grows past the stored height.
+- A shorter chain pauses new work immediately. The reader can confirm
+  displacement once it sees a different active block at a saved height.
 - A component whose Bitcoin node falls behind pauses actions that need fresh
   evidence. It does not roll back.
 - A fork deeper than 100 blocks, or a gap in stored ancestry, pauses the node

@@ -212,7 +212,11 @@ impl L2BlockSealSubtask for MarkTransactionsInL2BlockSubtask {
                 &command.l2_block.executed_transactions,
                 command.base_fee_per_gas.into(),
                 command.l2_block.protocol_version,
-                command.pre_insert_txs,
+                if command.pre_insert_txs {
+                    zksync_dal::transactions_dal::TransactionSource::External
+                } else {
+                    zksync_dal::transactions_dal::TransactionSource::Mempool
+                },
             )
             .await?;
 

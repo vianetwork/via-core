@@ -205,16 +205,17 @@ impl ExternalNodeBuilder {
             Some(l2_shared_bridge_addr)
         };
 
+        let source = zksync_dal::transactions_dal::TransactionSource::ViaExternal;
         let persistence_layer = OutputHandlerLayer::new(
             l2_legacy_shared_bridge_addr,
             self.config.optional.l2_block_seal_queue_capacity,
         )
-        .with_pre_insert_txs(true) // EN requires txs to be pre-inserted.
+        .with_transaction_source(source)
         .with_protective_reads_persistence_enabled(
             self.config.optional.protective_reads_persistence_enabled,
         );
 
-        let io_layer = ExternalIOLayer::new(self.config.required.l2_chain_id);
+        let io_layer = ExternalIOLayer::new(self.config.required.l2_chain_id, source);
 
         // We only need call traces on the external node if the `debug_` namespace is enabled.
         let save_call_traces = self
@@ -580,7 +581,7 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_btc_watch_config is required"))?;
 
         self.node.add_layer(ViaNodeStorageInitializerLayer {
-            via_genesis_config,
+            via_genesis_config: Some(via_genesis_config),
             via_btc_watch_config,
         });
 
@@ -588,12 +589,6 @@ impl ExternalNodeBuilder {
     }
 
     fn add_btc_watcher_layer(mut self) -> anyhow::Result<Self> {
-        let via_bridge_config = self
-            .config
-            .via_bridge_config
-            .clone()
-            .ok_or_else(|| anyhow!("via_bridge_config is required"))?;
-
         let via_btc_watch_config = self
             .config
             .via_btc_watch_config
@@ -601,7 +596,6 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_btc_watch_config is required"))?;
 
         self.node.add_layer(BtcWatchLayer {
-            via_bridge_config,
             via_btc_watch_config,
             is_main_node: false,
         });
@@ -617,7 +611,7 @@ impl ExternalNodeBuilder {
             .ok_or_else(|| anyhow!("via_reorg_detector_config is required"))?;
 
         self.node
-            .add_layer(ViaNodeReorgDetectorLayer::new(config, false));
+            .add_layer(ViaNodeReorgDetectorLayer::new(config));
         Ok(self)
     }
 

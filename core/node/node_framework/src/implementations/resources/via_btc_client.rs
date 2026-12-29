@@ -8,6 +8,7 @@ use crate::Resource;
 pub struct BtcClientResource {
     pub default: Arc<BitcoinClient>,
     pub btc_sender: Option<Arc<BitcoinClient>>,
+    pub sender_observer: Option<Arc<BitcoinClient>>,
     pub verifier: Option<Arc<BitcoinClient>>,
     pub bridge: Option<Arc<BitcoinClient>>,
 }
@@ -17,6 +18,7 @@ impl BtcClientResource {
         Self {
             default,
             btc_sender: None,
+            sender_observer: None,
             verifier: None,
             bridge: None,
         }
@@ -24,28 +26,22 @@ impl BtcClientResource {
 
     pub fn with_btc_sender(self, btc_client: Arc<BitcoinClient>) -> Self {
         Self {
-            default: self.default,
             btc_sender: Some(btc_client),
-            verifier: self.verifier.clone(),
-            bridge: self.bridge.clone(),
+            ..self
         }
     }
 
     pub fn with_verifier(self, btc_client: Arc<BitcoinClient>) -> Self {
         Self {
-            default: self.default,
-            btc_sender: self.btc_sender.clone(),
             verifier: Some(btc_client),
-            bridge: self.bridge.clone(),
+            ..self
         }
     }
 
     pub fn with_bridge(self, btc_client: Arc<BitcoinClient>) -> Self {
         Self {
-            default: self.default,
-            btc_sender: self.btc_sender.clone(),
-            verifier: self.verifier.clone(),
             bridge: Some(btc_client),
+            ..self
         }
     }
 }

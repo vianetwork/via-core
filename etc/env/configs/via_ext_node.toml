@@ -94,9 +94,9 @@ poll_interval = 5000
 block_confirmations = 0
 # Number of blocks that we should check when restarting the service.
 btc_blocks_lag = 1000
-# The starting L1 block number from which indexing begins.
+# The expected checkpoint height when restart_indexing is enabled.
 start_l1_block_number = 1
-# When set to true, the btc_watch starts indexing L1 blocks from the "start_l1_block_number".
+# A mismatch stops startup. This flag cannot move a saved Bitcoin checkpoint.
 restart_indexing = false
 
 [via_reorg_detector]

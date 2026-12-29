@@ -83,7 +83,7 @@ Four RPCs expose the active chain and its forks:
 | RPC | What it returns at the pinned revision | What it means for a reader |
 | --- | --- | --- |
 | [`getblockhash h`][core-getblockhash] | The hash at height `h` in the active chain at the moment of the call. It fails with "Block height out of range" when `h` is above the active tip. | Two calls can answer from different branches. A query for a stored height fails when the active chain becomes shorter than what the reader stored. |
-| [`getblockheader hash`][core-getblockheader] | For a known block, `confirmations` is computed by [`ComputeNextBlockAndDepth`][core-membership]: `tip height - block height + 1` on the active chain, `1` for the tip, and `-1` for a known block that is not on the active chain. An unknown hash fails with "Block not found". | `confirmations: -1` is positive evidence that the node has left the stored block. A lower height and an unknown hash are different observations and prove less. |
+| [`getblockheader hash`][core-getblockheader] | For a known block, `confirmations` is computed by [`ComputeNextBlockAndDepth`][core-membership]: `tip height - block height + 1` on the active chain, `1` for the tip, and `-1` for a known block that is not on the active chain. An unknown hash fails with "Block not found". | A node catching up also returns `-1` for known headers above its active tip. A different active hash at the saved height distinguishes replacement from lag. |
 | [`getchaintips`][core-getchaintips] | Every known tip, with `branchlen`, the height difference between the tip and its fork point on the active chain, and a `status`. `valid-fork` marks a fully validated branch that is no longer active. `valid-headers` marks a branch whose blocks were never fully validated. | A `valid-fork` tip is a branch the node once had active and then left. Its `branchlen` measures the depth of that reorg against today's active chain. |
 | [`getbestblockhash`][core-getbestblockhash] | The hash of the active tip. | One call is enough to see whether anything changed since the last poll. |
 
@@ -150,7 +150,23 @@ counts are branches, not timed events, and no public dataset records testnet4 re
 The figures are historical evidence. They do not bound future reorgs, and nothing in testnet4's
 rules prevents a reorg of 100 blocks or more.
 
-## How Via reads Bitcoin today
+## Reusing parent links across polls
+
+A stored tip can be active while a lower row names an orphan. For example, the detector can read block 43, Bitcoin can
+switch branches, and a separate height lookup can supply block 44 from the new branch. A later check of 44 alone would
+miss the old row at 43. This also explains why using a local hash to fetch a body can mislead a reader.
+
+[Bitcoin Core's header reply][core-getblockheader] gives the block's parent. For an active block, [Core computes depth
+and successor together][core-membership]. Overlap adjacent replies at one hash to connect the stored rows. Check each
+reused row by height and hash before relying on the links. A fresh positive reply at the end then covers the linked
+ancestors. A gap or a failed proof requires the comparison by height. Those independent height lookups cannot establish
+links for the next poll.
+
+For a forward scan, a fresh active header can locate three consecutive bodies. The scan still checks every body. Working
+backwards from the last body would also reveal parent hashes, but it can download an entire range before discovering a
+wallet change near the start. The forward scan can stop at that change.
+
+## Via at the time of the original study
 
 Each node runs four separate tasks that touch the Bitcoin chain. On the main node and the external
 node they are the reader `core/node/via_btc_watch`, the reorg detector
@@ -301,7 +317,7 @@ Alpen distrust or tolerate a lagging source. Fulcrum, bindex and Esplora trust t
 | --- | --- | --- | --- |
 | LDK fork walk and header checks | Height-aware walk to the common ancestor, parent and chainwork checks per header. | MIT or Apache-2.0 | Copy 1:1 the walk. The proof-of-work checks are a separate choice |
 | `op-node` `AdvanceL1Block` | Parent check before the data fetch, with distinct reset, temporary and end-of-data errors. | MIT | Translate the check and its outcome table |
-| Bitcoin Core `ComputeNextBlockAndDepth` | `-1` for a known block off the active chain. | MIT | Adapt as the stale-tip rule |
+| Bitcoin Core `ComputeNextBlockAndDepth` | `-1` for a known block off the active chain. | MIT | Check for a replacement at the saved height |
 | Esplora electrs, bindex | Act on a lower tip without waiting for a new block. | MIT | Adapt, bounded |
 | Alpen pivot search | Lagging prefix versus divergence, typed `PivotNotFound` beyond history. | MIT or Apache-2.0 | Adapt the classification |
 | Fulcrum | Undo on a lower tip by height alone. | GPL-3.0-or-later | Idea only. Its height-only rule is wrong for a lagging source |
@@ -366,6 +382,55 @@ its identity and gets a new inclusion, so identity and inclusion are separate ke
 | LogPoller `orm.go` | Idempotent insert by conflict identity. | MIT | Adapt to existing Via keys |
 | Clementine kickoff deduplication | Conflicting payload under one identity is an error. | GPL-3.0 | Idea only |
 | ZKsync OS `execute_block_in_vm.rs` | Replay compares a stored [expected block output hash][os-output]. It covers the VM output only. | MIT or Apache-2.0 | Adapt only after a complete Via effect definition exists |
+
+### When can payment history repair itself?
+
+This follow-up compares the [history reader](../../via_indexer/node/indexer/src/lib.rs) with other indexers. The
+[current startup checks](../../via_indexer/README.md#upgrading-the-history-indexer) preserve suspect data. Automatic
+repair is a proposal. It applies only to payment history. It cannot reverse a credit, a signature or a payout.
+
+A Bitcoin fork and a partial database restore need different evidence.
+
+- **A fork changes the source.**
+  [Bitcoin Core](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/src/index/base.cpp#L127-L141)
+  finds the last common block and
+  [rewinds its index](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/src/index/base.cpp#L246-L267).
+  [Arbitrum Nitro](https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/arbnode/inbox_reader.go#L389-L446)
+  compares local message counts and accumulated hashes with the parent chain. Its
+  [tracker](https://github.com/OffchainLabs/nitro/blob/b72783f5a8cccaf59884d78a1b1c1c0a073fa631/arbnode/inbox_tracker.go#L821-L870)
+  rolls back related records together. The OP Stack
+  [refuses a conflicting finalized block or an excessively deep rewind](https://github.com/ethereum-optimism/optimism/blob/107f14f685e73365880828d383bc8918b7d004ce/op-node/rollup/sync/start.go#L242-L257).
+  These limits depend on what each reader can prove and undo.
+- **A partial restore changes the local records.** Suppose a wallet from block 43 remains above a scan position of 41.
+  Removing it and replaying 42 and 43 would still miss a deposit absent from block 39. A matching block hash cannot
+  prove that the local tables contain every payment.
+  [PostgreSQL](https://www.postgresql.org/docs/current/backup-dump.html) takes a consistent snapshot of a database.
+  Restoring selected tables from different snapshots loses that guarantee.
+  [Flink](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/) restores
+  operator state together with its input position. The equivalent for Via includes wallets, deposits, withdrawal outputs
+  and the scan position.
+
+For a routine fork, find a verified common ancestor and retain the original evidence. Recompute affected wallet
+decisions and payments before publishing the replacement view. An approval at 43 can rely on a later proposal in 44. If
+only 44 changes, a replay starting at 44 misses the decision in 43. The new view must agree with a fresh reader under
+[ADR 0023](../adr/0023-check-bridge-proposals-at-the-approval-block.md). A missing lookup calls for a retry. A fork
+beyond retained evidence or an incomplete undo must keep recovery paused under
+[ADR 0014](../adr/0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
+
+For an uncertain restore, rebuild from a trusted starting point in a separate empty database. Compare the full payment
+records, wallet changes and the hashes of the scan position and any later dependency. A rebuild costs extra disk space
+and Bitcoin reads. It also needs a rule for handling differences and an atomic way to switch readers. The
+[ord savepoint tests](https://github.com/ordinals/ord/blob/54cb52c8dd088f995cc81569c673808d37e58e08/src/index.rs#L4930-L5019)
+illustrate recovery with retained snapshots. A whole-store rewind would also roll back unrelated work on a node that
+stores sender history.
+
+People can see a transfer before settlement.
+[Arbitrum's bridge](https://github.com/OffchainLabs/arbitrum-token-bridge/blob/a59ba9f47a9bf916809d199c82a6797934bf19d2/packages/arb-token-bridge-ui/src/components/TransferPanel/TransferPanel.tsx#L1208-L1241)
+adds a pending deposit to its local history before waiting for the source transaction.
+[sBTC](https://docs.stacks.co/learn/sbtc/emily-api) distinguishes pending, accepted and confirmed transfers. A Via
+client can distinguish a submitted request, a Bitcoin observation and a credit or payout. A stopped history reader can
+leave visible records stale. Moving the history reader behind a confirmation threshold delays observations and still
+leaves deeper forks to handle.
 
 ### Observe at the tip, act at maturity
 

@@ -13,6 +13,18 @@ mappings:
   - path: "via_verifier/node/via_reorg_detector/**"
     area: reorg
 
+  - path: "core/node/via_block_reverter/**"
+    area: reorg
+
+  - path: "via_verifier/node/via_block_reverter/**"
+    area: reorg
+
+  - path: "core/node/via_node_storage_init/**"
+    area: btc
+
+  - path: "via_verifier/node/via_verifier_storage_init/**"
+    area: btc
+
   - path: "core/node/via_btc_watch/**"
     area: btc
 
@@ -51,6 +63,12 @@ mappings:
 
   - path: "core/lib/db_connection/src/advisory_lock.rs"
     area: reorg
+
+  - path: "core/lib/db_connection/src/via_btc.rs"
+    area: btc
+
+  - path: "core/lib/db_connection/src/via_btc/**"
+    area: btc
 
   - path: "core/lib/via_btc_client/**"
     area: btc

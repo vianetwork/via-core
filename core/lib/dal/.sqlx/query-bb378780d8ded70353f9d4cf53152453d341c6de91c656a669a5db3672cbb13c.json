@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO via_btc_inscriptions_request_history (\n                    commit_tx_id, reveal_tx_id, inscription_request_id, signed_commit_tx,\n                    signed_reveal_tx, actual_fees, sent_at_block, created_at, updated_at\n                ) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())\n                RETURNING id\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bb378780d8ded70353f9d4cf53152453d341c6de91c656a669a5db3672cbb13c"
+}

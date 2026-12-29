@@ -56,6 +56,14 @@ pub struct TransactionsDal<'c, 'a> {
     pub(crate) storage: &'c mut Connection<'a, Core>,
 }
 
+/// Via external nodes import L2 transactions and upgrades, but the Bitcoin reader owns deposits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionSource {
+    Mempool,
+    External,
+    ViaExternal,
+}
+
 impl TransactionsDal<'_, '_> {
     pub async fn insert_transaction_l1(
         &mut self,
@@ -549,11 +557,16 @@ impl TransactionsDal<'_, '_> {
         transactions: &[TransactionExecutionResult],
         block_base_fee_per_gas: U256,
         protocol_version: ProtocolVersionId,
-        // On the main node, transactions are inserted into the DB by API servers.
-        // However on the EN, they need to be inserted after they are executed by the state keeper.
-        insert_txs: bool,
+        source: TransactionSource,
     ) -> DalResult<()> {
         let mut transaction = self.storage.start_transaction().await?;
+
+        if source == TransactionSource::ViaExternal {
+            transaction
+                .via_transactions_dal()
+                .lock_deposits_for_execution(l2_block_number, transactions)
+                .await?;
+        }
 
         let mut call_traces_tx_hashes = Vec::with_capacity(transactions.len());
         let mut bytea_call_traces = Vec::with_capacity(transactions.len());
@@ -564,16 +577,19 @@ impl TransactionsDal<'_, '_> {
             }
         }
 
-        if insert_txs {
+        if source != TransactionSource::Mempool {
             // There can be transactions in the DB in case of block rollback or if the DB was restored from a dump.
             let tx_hashes: Vec<_> = transactions.iter().map(|tx| tx.hash.as_bytes()).collect();
+            // Protect the reader's row even if the incoming block labels that hash as an L2 transaction.
             sqlx::query!(
                 r#"
                 DELETE FROM transactions
                 WHERE
                     hash = ANY($1)
+                    AND NOT ($2 AND is_priority AND priority_op_id IS NOT NULL)
                 "#,
                 &tx_hashes as &[&[u8]],
+                source == TransactionSource::ViaExternal,
             )
             .instrument("mark_txs_as_executed_in_l2_block#remove_old_txs_with_hashes")
             .execute(&mut transaction)
@@ -608,14 +624,6 @@ impl TransactionsDal<'_, '_> {
                     transactions,
                 )
                 .await?;
-            transaction
-                .transactions_dal()
-                .insert_executed_l1_transactions(l2_block_number, transactions)
-                .await?;
-            transaction
-                .transactions_dal()
-                .insert_executed_upgrade_transactions(l2_block_number, transactions)
-                .await?;
         } else {
             // Different transaction types have different sets of fields to update so we handle them separately.
             transaction
@@ -626,10 +634,27 @@ impl TransactionsDal<'_, '_> {
                     transactions,
                 )
                 .await?;
+        }
+
+        // Keep the full ordered slice so deposits retain their position in mixed blocks.
+        if source == TransactionSource::External {
+            transaction
+                .transactions_dal()
+                .insert_executed_l1_transactions(l2_block_number, transactions)
+                .await?;
+        } else {
             transaction
                 .transactions_dal()
                 .update_executed_l1_transactions(l2_block_number, transactions)
                 .await?;
+        }
+
+        if source != TransactionSource::Mempool {
+            transaction
+                .transactions_dal()
+                .insert_executed_upgrade_transactions(l2_block_number, transactions)
+                .await?;
+        } else {
             transaction
                 .transactions_dal()
                 .update_executed_upgrade_transactions(l2_block_number, transactions)
@@ -1358,7 +1383,12 @@ impl TransactionsDal<'_, '_> {
             &l1_effective_gas_prices,
         );
 
-        instrumentation.with(query).execute(self.storage).await?;
+        let updated = instrumentation.with(query).execute(self.storage).await?;
+        if updated.rows_affected() != l1_txs_len as u64 {
+            return Err(Instrumented::new("update_executed_l1_transactions").constraint_error(
+                anyhow::anyhow!("Expected {l1_txs_len} priority transactions in L2 block {l2_block_number}, updated {}", updated.rows_affected()),
+            ));
+        }
         Ok(())
     }
 
@@ -2310,7 +2340,7 @@ mod tests {
                 &[tx_result],
                 1.into(),
                 ProtocolVersionId::latest(),
-                false,
+                crate::transactions_dal::TransactionSource::Mempool,
             )
             .await
             .unwrap();
@@ -2342,7 +2372,7 @@ mod tests {
                 &[tx_result],
                 1.into(),
                 ProtocolVersionId::latest(),
-                true,
+                crate::transactions_dal::TransactionSource::External,
             )
             .await
             .unwrap();

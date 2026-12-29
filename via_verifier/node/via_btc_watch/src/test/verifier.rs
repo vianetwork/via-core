@@ -1,403 +1,273 @@
-#[cfg(test)]
-mod tests {
-    use bitcoin::{hashes::Hash, BlockHash};
-    use via_btc_client::types::FullInscriptionMessage;
-    use via_test_utils::utils::{
-        create_chained_inscriptions, test_create_indexer, test_verifier_add_1, test_verifier_add_2,
+use via_btc_client::client::CheckpointStatus;
+use via_test_utils::utils::{test_verifier_add_1, test_verifier_add_2};
+
+use super::*;
+use crate::message_processors::{MessageProcessorError, process_verifier_messages};
+
+async fn proof_store() -> anyhow::Result<(BitcoinFixture, Connection<'static, Verifier>)> {
+    let pool = ConnectionPool::<Verifier>::test_pool().await;
+    Ok((BitcoinFixture::new()?, pool.connection().await?))
+}
+
+/// Give the processor proofs with their actual source hashes, including duplicate deliveries.
+async fn proofs(
+    fixture: &BitcoinFixture,
+    storage: &mut Connection<'_, Verifier>,
+    batches: &[(u32, u8, u8)],
+    repeat: bool,
+) -> Result<(), MessageProcessorError> {
+    let saved = {
+        let chain = fixture.chain.lock().unwrap();
+        chain.checkpoint(*chain.canonical.keys().max().unwrap())
     };
-    use via_verifier_dal::{ConnectionPool, Verifier, VerifierDal};
-    use zksync_types::H256;
-
-    use crate::{message_processors::VerifierMessageProcessor, MessageProcessor};
-
-    async fn attach_scanned_sources(
-        pool: &ConnectionPool<Verifier>, mut messages: Vec<FullInscriptionMessage>,
-    ) -> anyhow::Result<Vec<FullInscriptionMessage>> {
-        let mut storage = pool.connection().await?;
-        for message in &mut messages {
-            let common = match message {
-                FullInscriptionMessage::ProofDAReference(message) => &mut message.common,
-                FullInscriptionMessage::ValidatorAttestation(message) => &mut message.common,
-                _ => continue,
-            };
-            // Standalone parser fixtures have no scan context; supply a fixed
-            // accepted local block explicitly, just as the scanner would.
-            common.block_height = 100;
-            let hash = BlockHash::from_byte_array([100; 32]);
-            common.block_hash = Some(hash);
-            storage.via_l1_block_dal().insert_l1_block(100, hash.to_string()).await?;
-        }
-        Ok(messages)
+    for (offset, &(number, hash, parent)) in batches.iter().enumerate() {
+        fixture.add_block(
+            saved.block.height + 1 + offset as u32,
+            Some((number, H256::repeat_byte(hash), H256::repeat_byte(parent))),
+        );
     }
+    fixture.sync_headers(storage).await?;
+    let CheckpointStatus::Active(start) = fixture.client.check_checkpoint(saved).await? else {
+        panic!("Fixture checkpoint lost its branch");
+    };
+    let mut indexer =
+        BitcoinInscriptionIndexer::new(fixture.client.clone(), Arc::new(fixture.wallets.clone()));
+    let scan = indexer
+        .scan(
+            start,
+            saved.block.height + batches.len() as u32,
+            via_btc_client::indexer::UpgradeScanMode::Required,
+        )
+        .await?;
+    assert_eq!(scan.messages.len(), batches.len());
+    let mut progress = crate::metrics::ScanProgress::new();
+    process_verifier_messages(storage, &scan.messages, &mut indexer, &mut progress).await?;
+    if repeat {
+        process_verifier_messages(storage, &scan.messages, &mut indexer, &mut progress).await?;
+    }
+    Ok(())
+}
 
-    #[tokio::test]
-    async fn test_insert_first_batch() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-        let mut indexer = test_create_indexer();
-        let start = 1;
-        let end = 1;
+async fn cast_votes(storage: &mut Connection<'_, Verifier>, accepted: bool) -> anyhow::Result<i64> {
+    let id = storage
+        .via_votes_dal()
+        .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
+        .await?
+        .unwrap();
+    for voter in [test_verifier_add_1(), test_verifier_add_2()] {
+        storage.via_votes_dal().insert_vote(id, &voter.to_string(), accepted, None).await?;
+    }
+    Ok(id)
+}
 
-        let mut processor = VerifierMessageProcessor::default();
-        let (msgs, _) = create_chained_inscriptions(start, end, None).await?;
+async fn record_verdict(
+    storage: &mut Connection<'_, Verifier>,
+    id: i64,
+    approved: bool,
+) -> anyhow::Result<bool> {
+    let (number, proof, _) = storage
+        .via_votes_dal()
+        .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
+        .await?
+        .unwrap();
+    storage
+        .via_votes_dal()
+        .verify_votable_transaction(number, H256::from_slice(&proof), approved)
+        .await?;
+    Ok(storage.via_votes_dal().finalize_transaction_if_needed(id, 0.66, 2).await?)
+}
 
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
+async fn vote(storage: &mut Connection<'_, Verifier>, accepted: bool) -> anyhow::Result<()> {
+    let id = cast_votes(storage, accepted).await?;
+    assert_eq!(record_verdict(storage, id, accepted).await?, accepted);
+    Ok(())
+}
 
-        let expected_batch = 1;
-        let inserted = pool.connection().await?.via_votes_dal().batch_exists(expected_batch).await?;
-        assert!(inserted);
+async fn assert_proofs(
+    storage: &mut Connection<'_, Verifier>,
+    hashes: &[u8],
+) -> anyhow::Result<()> {
+    // A legacy rejection leaves the rejected branch beside its replacement.
+    let stored: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT l1_batch_number, prev_l1_batch_hash, l1_batch_hash
+         FROM via_votable_transactions
+         WHERE l1_batch_number = 1 OR l1_batch_status IS NOT FALSE
+         ORDER BY l1_batch_number",
+    )
+    .fetch_all(storage.conn())
+    .await?;
+    // The first hash is the parent of batch one.
+    let expected: Vec<_> = (1_i64..)
+        .zip(hashes.windows(2))
+        .map(|(number, pair)| (number, vec![pair[0]; 32], vec![pair[1]; 32]))
+        .collect();
+    assert_eq!(stored, expected);
+    Ok(())
+}
 
-        let found_batch = pool
-            .connection()
-            .await?
+#[tokio::test]
+async fn zero_is_skipped_and_replaying_genesis_does_not_duplicate_it() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    proofs(&fixture, &mut storage, &[(0, 0, 0), (1, 1, 0)], true).await?;
+    assert!(!storage.via_votes_dal().batch_exists(0).await?);
+    assert!(storage.via_votes_dal().batch_exists(1).await?);
+    assert_eq!(
+        storage
             .via_votes_dal()
             .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-            .await?;
-        assert_eq!(found_batch, Some(expected_batch as i64));
+            .await?,
+        Some(1)
+    );
+    assert_proofs(&mut storage, &[0, 1]).await
+}
 
-        Ok(())
+#[tokio::test]
+async fn bad_parent_cannot_extend_a_pending_or_finalized_chain() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    let result =
+        proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1), (3, 3, 0), (4, 4, 3)], false).await;
+    assert!(matches!(result, Err(MessageProcessorError::ProofContinuityGap(_))));
+    assert!(!storage.via_votes_dal().batch_exists(3).await?);
+    assert_proofs(&mut storage, &[0, 1, 2]).await?;
+    proofs(&fixture, &mut storage, &[(3, 3, 2), (4, 4, 3), (5, 5, 4)], false).await?;
+    assert_proofs(&mut storage, &[0, 1, 2, 3, 4, 5]).await?;
+    for _ in 1..=5 {
+        vote(&mut storage, true).await?;
     }
-
-    #[tokio::test]
-    async fn test_insert_two_times_first_batch() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-        let mut indexer = test_create_indexer();
-        let start = 1;
-        let end = 1;
-
-        let mut processor = VerifierMessageProcessor::default();
-        let (mut msgs, _) = create_chained_inscriptions(start, end, None).await?;
-
-        // duplicate the first batch message
-        msgs.extend(msgs.clone());
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        let expected_batch = 1;
-        let inserted = pool.connection().await?.via_votes_dal().batch_exists(expected_batch).await?;
-        assert!(inserted);
-
-        let found_batch = pool
-            .connection()
-            .await?
+    assert_eq!(storage.via_votes_dal().get_last_finalized_l1_batch().await?, Some(5));
+    assert_eq!(
+        storage
             .via_votes_dal()
             .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-            .await?;
-        assert_eq!(found_batch, Some(expected_batch as i64));
+            .await?,
+        None
+    );
+    let result = proofs(&fixture, &mut storage, &[(6, 6, 0), (7, 7, 6)], false).await;
+    assert!(matches!(result, Err(MessageProcessorError::ProofContinuityGap(_))));
+    assert!(!storage.via_votes_dal().batch_exists(6).await?);
+    assert_proofs(&mut storage, &[0, 1, 2, 3, 4, 5]).await
+}
 
-        assert_eq!(found_batch, Some(1_i64));
-        Ok(())
+#[tokio::test]
+async fn a_legacy_upgrade_without_a_batch_still_blocks_an_ambiguous_reset() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1)], false).await?;
+    vote(&mut storage, true).await?;
+    vote(&mut storage, true).await?;
+    let version = via_verifier_types::protocol_version::get_sequencer_version();
+    let mut versions = storage.via_protocol_versions_dal();
+    versions.save_protocol_version(version, &[1; 32], &[2; 32], &[3; 32], &[4; 32]).await?;
+    // Older stores recorded execution without a batch number.
+    sqlx::query("UPDATE protocol_versions SET executed = TRUE").execute(storage.conn()).await?;
+    let err = proofs(&fixture, &mut storage, &[(2, 12, 1)], false).await.unwrap_err();
+    assert!(err.to_string().contains("executed protocol upgrade"), "{err:#}");
+    assert_eq!(
+        storage.via_votes_dal().get_last_batch_in_canonical_chain().await?,
+        Some((2, H256::repeat_byte(2).as_bytes().to_vec()))
+    );
+    assert_eq!(storage.via_votes_dal().get_last_finalized_l1_batch().await?, Some(2));
+    // Unverified descendants could not have executed that upgrade.
+    proofs(&fixture, &mut storage, &[(3, 3, 2), (3, 13, 2)], false).await?;
+    assert_proofs(&mut storage, &[0, 1, 2, 13]).await
+}
+
+#[tokio::test]
+async fn replacing_a_batch_rewinds_only_upgrades_in_its_suffix() -> anyhow::Result<()> {
+    let (fixture, mut storage) = proof_store().await?;
+    proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1), (3, 3, 2)], false).await?;
+    for _ in 1..=3 {
+        vote(&mut storage, true).await?;
     }
+    let version = via_verifier_types::protocol_version::get_sequencer_version();
+    let upgrade = H256::repeat_byte(3);
+    let mut versions = storage.via_protocol_versions_dal();
+    versions
+        .save_protocol_version(version, &[1; 32], &[2; 32], upgrade.as_bytes(), &[4; 32])
+        .await?;
+    versions.mark_upgrade_as_executed(upgrade, 2).await?;
+    proofs(&fixture, &mut storage, &[(3, 13, 2)], false).await?;
+    assert_proofs(&mut storage, &[0, 1, 2, 13]).await?;
+    assert_eq!(
+        storage.via_protocol_versions_dal().latest_protocol_semantic_version().await?,
+        Some(version)
+    );
 
-    #[tokio::test]
-    async fn test_insert_multiple_batches() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-        let mut indexer = test_create_indexer();
+    // A discarded scan must restore both the proof and its execution record.
+    let mut tx = storage.start_transaction().await?;
+    proofs(&fixture, &mut tx, &[(2, 12, 1)], false).await?;
+    assert_eq!(
+        tx.via_protocol_versions_dal().get_in_progress_upgrade_tx_hash().await?,
+        Some(upgrade)
+    );
+    tx.rollback().await?;
+    assert_proofs(&mut storage, &[0, 1, 2, 13]).await?;
+    assert_eq!(
+        storage.via_protocol_versions_dal().latest_protocol_semantic_version().await?,
+        Some(version)
+    );
+    proofs(&fixture, &mut storage, &[(2, 22, 1)], false).await?;
+    assert_proofs(&mut storage, &[0, 1, 22]).await?;
+    let mut versions = storage.via_protocol_versions_dal();
+    assert_eq!(versions.get_in_progress_upgrade_tx_hash().await?, Some(upgrade));
+    assert_eq!(versions.latest_protocol_semantic_version().await?, None);
+    Ok(())
+}
 
-        let mut processor = VerifierMessageProcessor::default();
-        let start = 1;
-        let end = 3;
-        let (msgs, _) = create_chained_inscriptions(start, end, None).await?;
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        for i in 0..end {
-            let expected_id = i + 1;
-            let inserted = pool.connection().await?.via_votes_dal().batch_exists(expected_id as u32).await?;
-            assert!(inserted);
-
-            let found_batch = pool
-                .connection()
-                .await?
-                .via_votes_dal()
-                .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-                .await?;
-            assert_eq!(found_batch, Some(1_i64));
+#[tokio::test]
+async fn replacing_a_child_is_independent_of_the_parent_tally() -> anyhow::Result<()> {
+    for verify_first in [true, false] {
+        let (fixture, mut storage) = proof_store().await?;
+        proofs(&fixture, &mut storage, &[(1, 1, 0), (2, 2, 1)], false).await?;
+        let id = cast_votes(&mut storage, false).await?;
+        if verify_first {
+            assert!(!record_verdict(&mut storage, id, true).await?);
         }
-        verify_canonical_chain(pool, end as u32).await?;
-
-        Ok(())
+        proofs(&fixture, &mut storage, &[(2, 12, 1)], false).await?;
+        if !verify_first {
+            assert!(!record_verdict(&mut storage, id, true).await?);
+        }
+        assert_proofs(&mut storage, &[0, 1, 12]).await?;
+        let mut votes = storage.via_votes_dal();
+        assert!(votes
+            .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
+            .await?
+            .is_none());
+        assert!(votes.get_last_finalized_l1_batch().await?.is_none());
     }
+    Ok(())
+}
 
-    #[tokio::test]
-    async fn test_should_fail_to_insert_batch_with_invalid_prev_batch_hash() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-        let mut indexer = test_create_indexer();
-        let mut processor = VerifierMessageProcessor::default();
-        let start = 1;
-        let end = 2;
-        let (mut msgs, prev_l1_batch_hash) = create_chained_inscriptions(start, end, None).await?;
-
-        //--------------------------------------------------------------------------------------------------
-        // Insert invalid list of batches {3, 4, 5}, the batch 3 prev hash is invalid
-        //--------------------------------------------------------------------------------------------------
-        // Insert another batches {3, 4, 5} with invalid prev batch hash.
-        let start = 3;
-        let end = 5;
-        let (msgs2, _) = create_chained_inscriptions(start, end, None).await?;
-        msgs.extend(msgs2);
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        let error = processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await.unwrap_err();
-        assert!(matches!(error, crate::message_processors::MessageProcessorError::ProofContinuityGap(_)));
-
-        // Expect that only the batch {1, 2} are inserted.
-        let expected_batch_len = 2;
-        for i in 0..expected_batch_len {
-            let expected_id = i + 1;
-            let inserted = pool.connection().await?.via_votes_dal().batch_exists(expected_id).await?;
-            assert!(inserted);
-
-            let found_batch = pool
-                .connection()
-                .await?
-                .via_votes_dal()
-                .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-                .await?;
-            assert_eq!(found_batch, Some(1_i64));
+#[tokio::test]
+async fn a_legacy_rejection_leaves_a_gap_for_descendants_but_accepts_a_valid_sibling(
+) -> anyhow::Result<()> {
+    let original = [(1, 1, 0), (2, 2, 1), (3, 3, 2), (4, 4, 3)];
+    for count in [3, 4] {
+        let (fixture, mut storage) = proof_store().await?;
+        proofs(&fixture, &mut storage, &original[..count], false).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 3, 4][..=count]).await?;
+        for accepted in [true, true, false] {
+            vote(&mut storage, accepted).await?;
         }
+        let error = proofs(&fixture, &mut storage, &[(4, 24, 3)], false).await.unwrap_err();
+        let MessageProcessorError::ProofContinuityGap(gap) = error else {
+            panic!("Expected a missing canonical parent, got {error}");
+        };
+        assert_eq!((gap.expected_batch, gap.observed_batch), (3, 4));
+        assert_eq!(gap.observed_parent, H256::repeat_byte(3));
+        assert_eq!(gap.canonical_parent, Some(H256::repeat_byte(2)));
+        assert_proofs(&mut storage, &[0, 1, 2]).await?;
+        proofs(&fixture, &mut storage, &[(3, 13, 2), (4, 14, 13), (5, 15, 14)], false).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 14, 15]).await?;
 
-        // The batch 3 should not be inserted
-        let found_batch = pool.connection().await?.via_votes_dal().batch_exists(3).await?;
-        assert!(!found_batch);
-
-        verify_canonical_chain(pool.clone(), expected_batch_len).await?;
-
-        //--------------------------------------------------------------------------------------------------
-        // Insert valid list of batches {3, 4, 5}
-        //--------------------------------------------------------------------------------------------------
-        // Create a valid batch 3 using the batch 2 hash.
-        let (msgs, _) = create_chained_inscriptions(start, end, Some(prev_l1_batch_hash)).await?;
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        for i in start..end {
-            let found_batch = pool.connection().await?.via_votes_dal().batch_exists(i as u32).await?;
-            assert!(found_batch);
-        }
-
-        // Expected last batch is 5
-        let expected_batch_len = 5;
-        verify_canonical_chain(pool.clone(), expected_batch_len).await?;
-
-        // Vote to mark the batches as finalized
-        loop {
-            if let Some(votable_transaction_id) = pool
-                .connection()
-                .await?
-                .via_votes_dal()
-                .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-                .await?
-            {
-                let Some((l1_batch_number, proof_tx_id)) = pool
-                    .connection()
-                    .await?
-                    .via_votes_dal()
-                    .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
-                    .await?
-                else {
-                    anyhow::bail!("Invalid batch");
-                };
-
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .insert_vote(votable_transaction_id, &test_verifier_add_1().to_string(), true, None)
-                    .await?;
-
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .insert_vote(votable_transaction_id, &test_verifier_add_2().to_string(), true, None)
-                    .await?;
-
-                let proof_reveal_tx_id = H256::from_slice(&proof_tx_id);
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .verify_votable_transaction(l1_batch_number, proof_reveal_tx_id, true)
-                    .await?;
-
-                let is_finalized = pool
-                    .connection()
-                    .await?
-                    .via_votes_dal()
-                    .finalize_transaction_if_needed(votable_transaction_id, 0.5, 2)
-                    .await?;
-
-                assert!(is_finalized);
-
-                continue;
-            }
-            break;
-        }
-
-        assert_eq!(
-            pool.connection()
-                .await?
-                .via_votes_dal()
-                .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-                .await?,
-            None
-        );
-
-        // Check if the last finalized batch
-        assert_eq!(
-            pool.connection().await?.via_votes_dal().get_last_finalized_l1_batch().await?,
-            Some(expected_batch_len)
-        );
-
-        //--------------------------------------------------------------------------------------------------
-        // Try insert an invalid list of batches, should not insert
-        //--------------------------------------------------------------------------------------------------
-        let start = 6;
-        let end = 7;
-        let (msgs3, _) = create_chained_inscriptions(start, end, None).await?;
-
-        let msgs3 = attach_scanned_sources(&pool, msgs3).await?;
-        let error = processor.process_messages(&mut pool.connection().await?, msgs3, &mut indexer).await.unwrap_err();
-        assert!(matches!(error, crate::message_processors::MessageProcessorError::ProofContinuityGap(_)));
-
-        // No batch should be inserted.
-        for i in start..end {
-            let found_batch = pool.connection().await?.via_votes_dal().batch_exists(i as u32).await?;
-            assert!(!found_batch);
-        }
-
-        Ok(())
+        let result = proofs(&fixture, &mut storage, &[(4, 24, 3)], false).await;
+        assert!(matches!(
+            result,
+            Err(MessageProcessorError::ProofContinuityGap(gap))
+                if (gap.expected_batch, gap.observed_batch) == (6, 4)
+        ));
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 14, 15]).await?;
+        proofs(&fixture, &mut storage, &[(4, 24, 13)], false).await?;
+        assert_proofs(&mut storage, &[0, 1, 2, 13, 24]).await?;
     }
-
-    #[tokio::test]
-    async fn test_should_not_insert_batch_zero() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-        let mut indexer = test_create_indexer();
-        let start = 0;
-        let end = 0;
-
-        let mut processor = VerifierMessageProcessor::default();
-        let (msgs, _) = create_chained_inscriptions(start, end, None).await?;
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        let expected_batch = 0;
-        let inserted = pool.connection().await?.via_votes_dal().batch_exists(expected_batch).await?;
-        assert!(!inserted);
-
-        Ok(())
-    }
-
-    // Scenario: the batch 3 was rejected by the verifier network, then the sequencer created a new valid batch 3.
-    #[tokio::test]
-    async fn test_should_insert_new_valid_batch_with_same_block_number_after_it_was_rejected() -> anyhow::Result<()> {
-        let pool = ConnectionPool::<Verifier>::test_pool().await;
-
-        let mut indexer = test_create_indexer();
-        let mut processor = VerifierMessageProcessor::default();
-        let start = 1;
-        let end = 2;
-        let (mut msgs, batch_2_hash) = create_chained_inscriptions(start, end, None).await?;
-
-        let start = 3;
-        let end = 3;
-        let (msgs2, batch_3_hash) = create_chained_inscriptions(start, end, Some(batch_2_hash)).await?;
-        msgs.extend(msgs2);
-
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        verify_canonical_chain(pool.clone(), end as u32).await?;
-
-        // Vote to mark the batches as finalized
-        loop {
-            if let Some(votable_transaction_id) = pool
-                .connection()
-                .await?
-                .via_votes_dal()
-                .get_first_non_finalized_l1_batch_in_canonical_inscription_chain()
-                .await?
-            {
-                let Some((l1_batch_number, proof_tx_id)) = pool
-                    .connection()
-                    .await?
-                    .via_votes_dal()
-                    .get_first_not_verified_l1_batch_in_canonical_inscription_chain()
-                    .await?
-                else {
-                    anyhow::bail!("Invalid batch");
-                };
-                // The verifier network should reject the batch 3.
-                let vote = votable_transaction_id != 3;
-
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .insert_vote(votable_transaction_id, &test_verifier_add_1().to_string(), vote, None)
-                    .await?;
-
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .insert_vote(votable_transaction_id, &test_verifier_add_2().to_string(), vote, None)
-                    .await?;
-
-                let proof_reveal_tx_id = H256::from_slice(&proof_tx_id);
-
-                pool.connection()
-                    .await?
-                    .via_votes_dal()
-                    .verify_votable_transaction(l1_batch_number, proof_reveal_tx_id, vote)
-                    .await?;
-
-                let is_finalized = pool
-                    .connection()
-                    .await?
-                    .via_votes_dal()
-                    .finalize_transaction_if_needed(votable_transaction_id, 0.5, 2)
-                    .await?;
-
-                assert_eq!(is_finalized, vote);
-
-                continue;
-            }
-            break;
-        }
-
-        // Insert a batch 4 which is a child of the rejected batch 3, this batch should be ignored.
-        let start = 4;
-        let end = 4;
-        let (msgs, _) = create_chained_inscriptions(start, end, Some(batch_3_hash)).await?;
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        verify_canonical_chain(pool.clone(), 2).await?;
-
-        // Insert a new batches {3, 4} which is a child of the batch 2, those batches should be inserted.
-        let start = 3;
-        let end = 4;
-        let (msgs, _) = create_chained_inscriptions(start, end, Some(batch_2_hash)).await?;
-        let msgs = attach_scanned_sources(&pool, msgs).await?;
-        processor.process_messages(&mut pool.connection().await?, msgs, &mut indexer).await?;
-
-        verify_canonical_chain(pool.clone(), end as u32).await?;
-
-        Ok(())
-    }
-
-    async fn verify_canonical_chain(pool: ConnectionPool<Verifier>, expected_batch_len: u32) -> anyhow::Result<()> {
-        // Check the canonical chain
-        let chain_status = pool.connection().await?.via_votes_dal().verify_canonical_chain().await?;
-
-        assert!(chain_status.is_valid);
-        assert!(chain_status.has_genesis);
-        assert_eq!(chain_status.max_batch_number, Some(expected_batch_len));
-        assert_eq!(chain_status.total_canonical_batches, expected_batch_len as i64);
-        assert_eq!(chain_status.min_batch_number, Some(1_u32));
-        assert!(chain_status.missing_batches.is_empty());
-
-        Ok(())
-    }
+    Ok(())
 }

@@ -5,18 +5,16 @@ use zksync_db_connection::{
     error::DalResult,
     instrument::{InstrumentExt, Instrumented},
 };
-use zksync_types::H256;
+use zksync_types::{via_wallet::WalletRole, H256};
 
-use crate::{
-    models::storage_vote::CanonicalChainStatus, Verifier, WITHDRAWAL_INVALIDATION_LOCK_KEY,
-};
+use crate::{Verifier, WITHDRAWAL_INVALIDATION_LOCK_KEY};
 
 pub struct ViaVotesDal<'c, 'a> {
     pub(crate) storage: &'c mut Connection<'a, Verifier>,
 }
 
-// Acquire this inside a real transaction, before reading accepted local chain
-// facts. The reverter holds the exclusive counterpart through source deletion.
+// Lock inside the transaction before reading accepted chain data.
+// Recovery holds the exclusive lock until header cleanup commits.
 async fn lock_source(
     storage: &mut Connection<'_, Verifier>,
     inclusion: Option<(u32, BlockHash)>,
@@ -204,71 +202,6 @@ impl ViaVotesDal<'_, '_> {
             .await
     }
 
-    /// First batch whose proof itself lies in the reverted suffix.
-    pub async fn get_l1_batch_number_affected_by_proof_reorg(
-        &mut self,
-        last_retained_l1_block: i64,
-    ) -> DalResult<Option<i64>> {
-        sqlx::query("SELECT MIN(l1_batch_number) AS batch FROM via_votable_transactions WHERE proof_l1_block_number > $1")
-            .bind(last_retained_l1_block)
-            .map(|row: sqlx::postgres::PgRow| row.get::<Option<i64>, _>("batch"))
-            .instrument("get_l1_batch_number_affected_by_proof_reorg")
-            .fetch_one(self.storage)
-            .await
-    }
-
-    /// Prunes only reverted votes, retaining proof verification and canonical votes.
-    /// Caller must hold the exclusive source gate in its reorg transaction.
-    /// Returns retained parent IDs for finalization against the remaining votes.
-    pub async fn revert_votes_after_l1_block(
-        &mut self,
-        last_retained_l1_block: i64,
-    ) -> DalResult<Vec<i64>> {
-        // Data-modifying CTEs share a snapshot: explicitly exclude the deleted
-        // suffix when reading votes to rebuild coverage. NULL coverage is sticky.
-        // Proof-based rejection and competing forks survive vote pruning.
-        sqlx::query(
-            "WITH deleted AS (
-                DELETE FROM via_votes WHERE source_l1_block_number > $1
-                RETURNING votable_transaction_id
-             ), affected AS (
-                SELECT DISTINCT votable_transaction_id AS id FROM deleted
-             ), sources AS (
-                SELECT v.id, v.proof_l1_block_number AS number, v.proof_l1_block_hash AS hash
-                FROM via_votable_transactions v JOIN affected a ON a.id=v.id
-                UNION ALL
-                SELECT vote.votable_transaction_id, vote.source_l1_block_number,
-                       vote.source_l1_block_hash
-                FROM via_votes vote JOIN affected a ON a.id=vote.votable_transaction_id
-                WHERE vote.source_l1_block_number <= $1 OR vote.source_l1_block_number IS NULL
-             ), coverage AS (
-                SELECT s.id, MAX(s.number) AS number,
-                       BOOL_AND(s.number IS NOT NULL AND s.number <= $1 AND EXISTS(
-                           SELECT 1 FROM via_l1_blocks b WHERE b.number=s.number AND b.hash=s.hash
-                       )) AS complete
-                FROM sources s GROUP BY s.id
-             )
-             UPDATE via_votable_transactions v SET
-                is_finalized=CASE WHEN v.is_finalized=FALSE AND (v.l1_batch_status=FALSE OR EXISTS(
-                    SELECT 1 FROM via_votable_transactions sibling
-                    WHERE sibling.l1_batch_number=v.l1_batch_number AND sibling.id<>v.id
-                )) THEN FALSE ELSE NULL END,
-                source_l1_block_number=CASE
-                    WHEN v.source_l1_block_number IS NOT NULL AND c.complete THEN c.number END,
-                source_l1_block_hash=CASE
-                    WHEN v.source_l1_block_number IS NOT NULL AND c.complete THEN (
-                        SELECT b.hash FROM via_l1_blocks b WHERE b.number=c.number
-                    ) END,
-                updated_at=NOW()
-             FROM coverage c WHERE v.id=c.id RETURNING v.id",
-        )
-        .bind(last_retained_l1_block)
-        .map(|row: sqlx::postgres::PgRow| row.get::<i64, _>("id"))
-        .instrument("revert_votes_after_l1_block")
-        .fetch_all(self.storage)
-        .await
-    }
-
     /// Returns (not_ok_votes, ok_votes, total_votes) for the given `votable_transaction_id`.
     pub async fn get_vote_count(&mut self, id: i64) -> DalResult<(i64, i64, i64)> {
         let row = sqlx::query!(
@@ -294,10 +227,29 @@ impl ViaVotesDal<'_, '_> {
         .fetch_one(self.storage)
         .await?;
 
-        let not_ok_votes = row.not_ok_votes.unwrap_or(0);
-        let ok_votes = row.ok_votes.unwrap_or(0);
-        let total_votes = row.total_votes.unwrap_or(0);
-        Ok((not_ok_votes, ok_votes, total_votes))
+        Ok((
+            row.not_ok_votes.unwrap_or_default(),
+            row.ok_votes.unwrap_or_default(),
+            row.total_votes.unwrap_or_default(),
+        ))
+    }
+
+    /// Comparing the endpoints would miss votes cast by a temporary verifier set.
+    pub async fn verifier_set_unchanged(&mut self, opening: u32, through: u32) -> DalResult<bool> {
+        sqlx::query_scalar(
+            "SELECT count(DISTINCT address) = 1
+             FROM via_wallets
+             WHERE role = $1 AND l1_block_number <= $3 AND l1_block_number >= (
+                 SELECT max(l1_block_number) FROM via_wallets
+                 WHERE role = $1 AND l1_block_number <= $2
+             )",
+        )
+        .bind(WalletRole::Verifier.to_string())
+        .bind(i64::from(opening))
+        .bind(i64::from(through))
+        .instrument("verifier_set_unchanged")
+        .fetch_one(self.storage)
+        .await
     }
 
     /// Marks the transaction as finalized if #ok_votes / #total_votes >= threshold.
@@ -311,7 +263,9 @@ impl ViaVotesDal<'_, '_> {
             r#"
             SELECT
                 is_finalized,
-                l1_batch_status
+                l1_batch_status,
+                proof_l1_block_number,
+                source_l1_block_number
             FROM
                 via_votable_transactions
             WHERE
@@ -330,6 +284,20 @@ impl ViaVotesDal<'_, '_> {
         // The verifier cannot finalize the block unless the zk verification has been successfully completed.
         if row.l1_batch_status.is_none() {
             return Ok(false);
+        }
+
+        // A later vote can reach quorum after the local verdict is already stored.
+        // The opening wallets authorize all messages in the same block.
+        if let (Some(proof), Some(last)) = (row.proof_l1_block_number, row.source_l1_block_number) {
+            let (Ok(proof), Ok(last)) = (u32::try_from(proof), u32::try_from(last)) else {
+                return Ok(false);
+            };
+            if proof == 0
+                || last < proof
+                || (last > proof && !self.verifier_set_unchanged(proof - 1, last - 1).await?)
+            {
+                return Ok(false);
+            }
         }
 
         let (not_ok_votes, ok_votes, _total_votes) = self.get_vote_count(id).await?;
@@ -569,7 +537,9 @@ impl ViaVotesDal<'_, '_> {
 
     pub async fn get_first_not_verified_l1_batch_in_canonical_inscription_chain(
         &mut self,
-    ) -> DalResult<Option<(i64, Vec<u8>)>> {
+    ) -> DalResult<Option<(i64, Vec<u8>, Option<i64>)>> {
+        // Keep the pending proof visible even if its local header is missing or disagrees.
+        // Skipping it could let a later proof advance across the gap.
         let row = sqlx::query!(
             r#"
             WITH
@@ -586,13 +556,15 @@ impl ViaVotesDal<'_, '_> {
                 LIMIT
                     1
             )
-            
             SELECT
                 v.l1_batch_number,
-                v.proof_reveal_tx_id
+                v.proof_reveal_tx_id,
+                included.number AS "proof_l1_block_number?"
             FROM
                 via_votable_transactions v
             LEFT JOIN last_verified lv ON v.prev_l1_batch_hash = lv.l1_batch_hash
+            LEFT JOIN via_l1_blocks included ON included.number = v.proof_l1_block_number
+                AND included.hash = v.proof_l1_block_hash
             WHERE
                 v.l1_batch_status IS NULL
                 AND (
@@ -612,13 +584,7 @@ impl ViaVotesDal<'_, '_> {
         .fetch_optional(self.storage)
         .await?;
 
-        let result = row.map(|r| {
-            let l1_batch_number = r.l1_batch_number;
-            let proof_reveal_tx_id = r.proof_reveal_tx_id;
-            (l1_batch_number, proof_reveal_tx_id)
-        });
-
-        Ok(result)
+        Ok(row.map(|r| (r.l1_batch_number, r.proof_reveal_tx_id, r.proof_l1_block_number)))
     }
 
     /// Delete all the votable_transactions that are invalid and behind the last finalized valid l1_batch
@@ -714,164 +680,6 @@ impl ViaVotesDal<'_, '_> {
         Ok(row.and_then(|r| Some((r.l1_batch_number? as u32, r.l1_batch_hash?))))
     }
 
-    /// Verify that the canonical chain is valid and continuous
-    pub async fn verify_canonical_chain(&mut self) -> DalResult<CanonicalChainStatus> {
-        let result = sqlx::query!(
-            r#"
-            WITH RECURSIVE
-            canonical_chain AS (
-                (
-                    SELECT
-                        *,
-                        1::BIGINT AS chain_position,
-                        TRUE AS is_valid_link
-                    FROM
-                        via_votable_transactions
-                    WHERE
-                        l1_batch_number = 1
-                    ORDER BY
-                        created_at ASC -- Take the first one if multiple exist
-                    LIMIT
-                        1
-                )
-                UNION ALL
-                SELECT
-                    vt.*,
-                    cc.chain_position + 1 AS chain_position,
-                    (
-                        vt.prev_l1_batch_hash = cc.l1_batch_hash
-                        AND vt.l1_batch_number = cc.l1_batch_number + 1
-                    ) AS is_valid_link
-                FROM
-                    via_votable_transactions vt
-                JOIN canonical_chain cc
-                    ON
-                        vt.prev_l1_batch_hash = cc.l1_batch_hash
-                        AND vt.l1_batch_number = cc.l1_batch_number + 1
-                        AND (
-                            vt.l1_batch_status IS NULL
-                            OR vt.l1_batch_status = TRUE
-                        )
-                WHERE
-                    cc.is_valid_link = TRUE -- Only continue if previous link was valid
-            ),
-            
-            chain_stats AS (
-                SELECT
-                    COUNT(*) AS total_batches,
-                    MAX(l1_batch_number) AS max_batch_number,
-                    MIN(l1_batch_number) AS min_batch_number,
-                    BOOL_AND(is_valid_link) AS all_links_valid,
-                    ARRAY_AGG(
-                        l1_batch_number
-                        ORDER BY
-                            l1_batch_number
-                    ) AS batch_numbers
-                FROM
-                    canonical_chain
-            ),
-            
-            expected_sequence AS (
-                SELECT
-                    GENERATE_SERIES(
-                        (
-                            SELECT
-                                min_batch_number
-                            FROM
-                                chain_stats
-                        ),
-                        (
-                            SELECT
-                                max_batch_number
-                            FROM
-                                chain_stats
-                        )
-                    ) AS expected_batch
-            ),
-            
-            missing_batches AS (
-                SELECT
-                    ARRAY_AGG(expected_batch) AS missing
-                FROM
-                    expected_sequence es
-                WHERE
-                    NOT EXISTS (
-                        SELECT
-                            1
-                        FROM
-                            canonical_chain cc
-                        WHERE
-                            cc.l1_batch_number = es.expected_batch
-                    )
-            )
-            
-            SELECT
-                cs.total_batches,
-                cs.max_batch_number,
-                cs.min_batch_number,
-                cs.all_links_valid,
-                cs.batch_numbers,
-                mb.missing,
-                (
-                    cs.total_batches = cs.max_batch_number - cs.min_batch_number + 1
-                ) AS is_continuous,
-                (
-                    SELECT
-                        COUNT(*)
-                    FROM
-                        via_votable_transactions
-                ) AS total_transactions_in_db
-            FROM
-                chain_stats cs,
-                missing_batches mb
-            "#
-        )
-        .instrument("verify_canonical_chain")
-        .fetch_optional(self.storage)
-        .await?;
-
-        match result {
-            Some(row) => {
-                let status = CanonicalChainStatus {
-                    is_valid: row.all_links_valid.unwrap_or(false)
-                        && row.is_continuous.unwrap_or(false)
-                        && row.missing.is_none(),
-                    total_canonical_batches: row.total_batches.unwrap_or(0),
-                    max_batch_number: row.max_batch_number.map(|n| n as u32),
-                    min_batch_number: row.min_batch_number.map(|n| n as u32),
-                    missing_batches: row
-                        .missing
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|n| n as u32)
-                        .collect(),
-                    batch_sequence: row
-                        .batch_numbers
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|n| n as u32)
-                        .collect(),
-                    total_transactions_in_db: row.total_transactions_in_db.unwrap_or(0),
-                    has_genesis: row.min_batch_number == Some(1),
-                };
-                Ok(status)
-            }
-            None => {
-                // No canonical chain found (no batch 1)
-                Ok(CanonicalChainStatus {
-                    is_valid: false,
-                    total_canonical_batches: 0,
-                    max_batch_number: None,
-                    min_batch_number: None,
-                    missing_batches: vec![],
-                    batch_sequence: vec![],
-                    total_transactions_in_db: 0,
-                    has_genesis: false,
-                })
-            }
-        }
-    }
-
     /// Check if a batch with the given number already exists
     pub async fn batch_exists(&mut self, l1_batch_number: u32) -> DalResult<bool> {
         let exists = sqlx::query_scalar!(
@@ -910,9 +718,32 @@ impl ViaVotesDal<'_, '_> {
     }
 
     pub async fn delete_votable_transactions(&mut self, l1_batch_number: i64) -> DalResult<()> {
-        sqlx::query_scalar!(
+        // A legacy upgrade may have executed in the verified suffix we are about to replace.
+        // Bootstrap has a zero upgrade hash and always precedes the first batch.
+        let ambiguous: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM protocol_versions
+                            WHERE executed AND executed_l1_batch_number IS NULL AND upgrade_tx_hash <> $1)
+                AND EXISTS (SELECT 1 FROM via_votable_transactions
+                            WHERE l1_batch_number > $2 AND l1_batch_status IS TRUE)",
+        )
+        .bind(H256::zero().as_bytes())
+        .bind(l1_batch_number)
+        .instrument("check_replaced_protocol_upgrade")
+        .fetch_one(self.storage)
+        .await?;
+        if ambiguous {
+            return Err(Instrumented::new("delete_votable_transactions").constraint_error(
+                anyhow::anyhow!("Cannot locate the executed protocol upgrade relative to batch {l1_batch_number}. Preserve the store and reconcile."),
+            ));
+        }
+        sqlx::query!(
             r#"
-            DELETE FROM via_votable_transactions 
+            WITH reset_upgrades AS (
+                UPDATE protocol_versions
+                SET executed = FALSE, executed_l1_batch_number = NULL
+                WHERE executed_l1_batch_number > $1
+            )
+            DELETE FROM via_votable_transactions
             WHERE l1_batch_number > $1
             "#,
             l1_batch_number
@@ -929,13 +760,19 @@ impl ViaVotesDal<'_, '_> {
         l1_batch_number: i64,
         parent_hash: &[u8],
     ) -> DalResult<bool> {
+        // A legacy rejection leaves its sibling in the same store.
+        // The timing of the local tally must not decide which replacement the reader sees.
         let exists = sqlx::query_scalar!(
             r#"
             SELECT EXISTS (
                 SELECT 1
-                FROM via_votable_transactions
-                WHERE l1_batch_number = $1
-                AND prev_l1_batch_hash = $2
+                FROM via_votable_transactions child
+                JOIN via_votable_transactions parent
+                  ON parent.l1_batch_hash = child.prev_l1_batch_hash
+                 AND parent.l1_batch_number = child.l1_batch_number - 1
+                WHERE child.l1_batch_number = $1
+                  AND child.prev_l1_batch_hash = $2
+                  AND parent.l1_batch_status IS NOT FALSE
             )
             "#,
             l1_batch_number,

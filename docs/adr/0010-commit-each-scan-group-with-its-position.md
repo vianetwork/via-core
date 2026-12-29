@@ -18,6 +18,22 @@ its final commit and checks all of its inputs again before it saves. The
 signing messages do not change. Nodes upgrade by stopping, migrating and
 restarting.
 
+## Interim verifier behavior
+
+The verifier implements the withdrawal observation part first. It still has one reader and one position in normal
+operation. A confirmed missing proof rolls back proofs, votes, deposits and protocol upgrades together. The same
+transaction saves wallet history, payment observations, holds and a temporary `via_btc_withdrawals` position. A failed
+scan or an unverified Bitcoin branch creates no such position.
+
+While the positions differ, the verifier withholds signatures, votes and payment decisions. Both positions and their
+later proposal dependencies are protected during startup and recovery. After a restart, proof replay uses the wallets at
+the proof position. Reaching the same Bitcoin block removes the temporary position in the proof transaction. The
+surviving position keeps the furthest required block. Payment reconciliation resumes on a later poll.
+
+This leaves deposits and upgrades waiting on proofs. Retire this temporary path when all four groups below have their
+own positions and recovery checks. Do not run an older writer against a split store. See the
+[recovery guide](../via_guides/reorg.md#verifier-progress-and-proof-gap-pause).
+
 ## Background for a new reader
 
 [ADR 0008](0008-one-bitcoin-reader-per-node-owns-reorg-recovery.md) gives each
@@ -25,22 +41,18 @@ Via node one Bitcoin reader and one scan position per group of processors that
 must commit together. This decision names those groups for the verifier and
 says how recovery and outside work stay consistent with them.
 
-Today the verifier keeps one scan position, a height in the `via_btc_watch`
-row of `via_indexer_metadata`. Since
-[ADR 0007](0007-serialize-verifier-scans-and-cap-recovery.md), one scan saves
-all its effects and that position in one transaction, under the
-`lock_btc_watch` lock. When a proof's parent batch is missing, the reader stops
-with `ProofContinuityGap`, and every other kind of Bitcoin message stops with
-it.
+At the time of this decision the verifier kept one scan position, a height in the `via_btc_watch` row of
+`via_indexer_metadata`. Since [ADR 0007](0007-serialize-verifier-scans-and-cap-recovery.md), one scan saved all its
+effects and that position in one transaction, under the `lock_btc_watch` lock. When a proof's parent batch was missing,
+the reader stopped with `ProofContinuityGap`, and every other kind of Bitcoin message stopped with it.
 
 When the reorg detector finds a reorg, it writes a row into `via_l1_reorg`.
 The reverter deletes the row when it finishes. The sender, the aggregator, the
 zk verifier, the coordinator and the DA dispatcher read that row and pause
 while it exists.
 
-Some work is driven by stored records, not by blocks. The zk verifier is one
-example. It reads a stored proof, verifies it and saves a verdict. It does not
-take the reader's lock. Its only guard is a reorg check just before its commit
+The zk verifier reads a stored proof, verifies it and saves a verdict. Before this change it did not take the reader's
+lock. Its only guard was a reorg check just before its commit
 ([#428](https://github.com/vianetwork/via-core/issues/428)).
 
 ## What went wrong

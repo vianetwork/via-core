@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE protocol_versions\n            SET executed = TRUE, executed_l1_batch_number = $2\n            WHERE upgrade_tx_hash = $1 AND NOT executed\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "54d1db3bb65400f48096a8cbfb8153807f29bb0395bdbaa05d6ec8d142f74e7f"
+}
