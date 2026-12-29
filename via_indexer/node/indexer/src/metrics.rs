@@ -7,7 +7,7 @@ pub struct ViaVerifierBtcWatcherMetrics {
     /// Persisted scan checkpoint: the next scan starts at the following block.
     pub last_indexed_block_number: Gauge<usize>,
 
-    /// Bitcoin tip at the last checkpoint check, or NaN if the check failed.
+    /// Bitcoin tip at the last checkpoint check, or NaN if it failed or found a replaced block.
     pub current_block_number: Gauge<f64>,
 }
 

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repair AS (\n                 INSERT INTO history_repairs (replaced_height, replaced_hash, anchor_height)\n                 VALUES ($2, $3, $1) RETURNING id\n             ), d AS (DELETE FROM deposits WHERE block_number > $1 RETURNING *),\n                w AS (DELETE FROM withdrawals WHERE block_number > $1 RETURNING *),\n                v AS (DELETE FROM via_wallets WHERE l1_block_number > $1 RETURNING *),\n                b AS (DELETE FROM history_blocks WHERE height > $1 RETURNING *),\n                payments AS (INSERT INTO archived_deposits SELECT repair.id, d.* FROM repair, d),\n                payouts AS (INSERT INTO archived_withdrawals SELECT repair.id, w.* FROM repair, w),\n                wallets AS (INSERT INTO archived_wallets SELECT repair.id, v.* FROM repair, v),\n                blocks AS (INSERT INTO archived_blocks SELECT repair.id, b.* FROM repair, b)\n             SELECT id FROM repair",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "91a807917ffb0f9c8078ee8c6d5c1b5355aafafb8a9cb9e8fb87c2c670c049f2"
+}

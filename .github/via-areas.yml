@@ -37,6 +37,12 @@ mappings:
   - path: "via_verifier/node/via_btc_sender/**"
     area: btc
 
+  - path: "via_indexer/node/indexer/**"
+    area: indexer
+
+  - path: "via_indexer/lib/via_indexer_dal/**"
+    area: indexer
+
   - path: "core/node/via_da_dispatcher/**"
     area: da
 

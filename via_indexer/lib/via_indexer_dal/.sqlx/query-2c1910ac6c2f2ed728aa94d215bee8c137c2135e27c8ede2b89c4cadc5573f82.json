@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO history_blocks (height, hash, parent_hash)\n             SELECT height, hash, parent_hash FROM archived_blocks WHERE repair_id = $1 AND height <= $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2c1910ac6c2f2ed728aa94d215bee8c137c2135e27c8ede2b89c4cadc5573f82"
+}

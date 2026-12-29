@@ -76,7 +76,6 @@ via_verifier_storage_init.workspace = true
 via_verifier_block_reverter.workspace = true
 via_verifier_reorg_detector.workspace = true
 via_node_storage_init.workspace = true
-via_indexer_storage_init.workspace = true
 
 via_indexer_dal.workspace = true
 via_indexer.workspace = true

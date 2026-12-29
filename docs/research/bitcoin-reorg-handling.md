@@ -385,9 +385,29 @@ its identity and gets a new inclusion, so identity and inclusion are separate ke
 
 ### When can payment history repair itself?
 
-This follow-up compares the [history reader](../../via_indexer/node/indexer/src/lib.rs) with other indexers. The
-[current startup checks](../../via_indexer/README.md#upgrading-the-history-indexer) preserve suspect data. Automatic
-repair is a proposal. It applies only to payment history. It cannot reverse a credit, a signature or a payout.
+The [history reader](../../via_indexer/node/indexer/src/lib.rs) repairs a proved change in one transaction under
+[ADR 0024](../adr/0024-repair-only-verified-payment-history.md). It refuses suspect data. Recovery applies only to
+payment history. It cannot reverse a credit, a signature or a payout.
+
+**Which order matters?** Two blocks can occupy the same height. In
+[Neudecker and Hartenstein's observations](https://www.dsn.kastel.kit.edu/bitcoin/forks/blockprop.pdf#page=3), the first
+block announced sometimes lost. Arrival order cannot tell a reader which chain to follow. Even
+[Bitcoin Core notifications](https://github.com/bitcoin/bitcoin/blob/110183746150428e6385880c79f8c5733b1361ba/doc/zmq.md#L162-L173)
+can skip intermediate blocks. Identify the active block by hash and follow its parents to a known block.
+[LDK](https://github.com/lightningdevkit/rust-lightning/blob/d7a980641c6325ddda5072a0f470ef8392676cf5/lightning-block-sync/src/lib.rs#L417-L445)
+walks back to find the common ancestor, then
+[connects blocks in forward order](https://github.com/lightningdevkit/rust-lightning/blob/d7a980641c6325ddda5072a0f470ef8392676cf5/lightning-block-sync/src/lib.rs#L466-L487).
+Via keeps the old links locally because a different Bitcoin node may know only the new branch.
+
+Within one block, a transaction can
+[spend an output created earlier in that block](https://developer.bitcoin.org/reference/block_chain.html#merkle-trees).
+Suppose one deposit pays the bridge and a second deposit spends the first transaction's change. Both deposits belong in
+history. The spent change has already left the
+[unspent transaction output set](https://discovery.ucl.ac.uk/id/eprint/10063357/). If only the first transaction returns
+in a later block, its ID stays the same and its inclusion changes. Looking up
+[currently unspent outputs](https://bitcoincore.org/en/doc/28.0.0/rpc/blockchain/gettxout/) cannot recover this history.
+Use the [ordinary scanner](../../core/lib/via_btc_client/src/indexer/scan.rs) for replay so the opening wallets
+authorize the same payments as a fresh scan.
 
 A Bitcoin fork and a partial database restore need different evidence.
 
@@ -407,29 +427,57 @@ A Bitcoin fork and a partial database restore need different evidence.
   [PostgreSQL](https://www.postgresql.org/docs/current/backup-dump.html) takes a consistent snapshot of a database.
   Restoring selected tables from different snapshots loses that guarantee.
   [Flink](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/) restores
-  operator state together with its input position. The equivalent for Via includes wallets, deposits, withdrawal outputs
-  and the scan position.
+  operator state together with its input position. Its
+  [recovery model](https://www.vldb.org/pvldb/vol10/p1718-carbone.pdf#page=5) assumes replayable inputs at that
+  position. Bitcoin can replace a block at the same height. Via needs the block hash and any later wallet dependency
+  alongside the wallets, deposits and withdrawal outputs.
 
 For a routine fork, find a verified common ancestor and retain the original evidence. Recompute affected wallet
-decisions and payments before publishing the replacement view. An approval at 43 can rely on a later proposal in 44. If
-only 44 changes, a replay starting at 44 misses the decision in 43. The new view must agree with a fresh reader under
+decisions and payments before showing the replacement. An approval at 43 can rely on a later proposal in 44. If only 44
+changes, a replay starting at 44 misses the decision in 43. The new view must agree with a fresh reader under
 [ADR 0023](../adr/0023-check-bridge-proposals-at-the-approval-block.md). A missing lookup calls for a retry. A fork
 beyond retained evidence or an incomplete undo must keep recovery paused under
 [ADR 0014](../adr/0014-repair-only-reversible-provable-steps-and-inspect-read-only.md).
 
-For an uncertain restore, rebuild from a trusted starting point in a separate empty database. Compare the full payment
-records, wallet changes and the hashes of the scan position and any later dependency. A rebuild costs extra disk space
-and Bitcoin reads. It also needs a rule for handling differences and an atomic way to switch readers. The
+For an uncertain restore, restore one complete backup or scan again from the bootstrap. The
 [ord savepoint tests](https://github.com/ordinals/ord/blob/54cb52c8dd088f995cc81569c673808d37e58e08/src/index.rs#L4930-L5019)
 illustrate recovery with retained snapshots. A whole-store rewind would also roll back unrelated work on a node that
 stores sender history.
+
+**Why one transaction instead of two copies?** This section first argued for a second copy of the tables, a durable stop
+and a saved replay plan. That would keep replay progress across a crash and compare a mixed restore automatically. Both
+reasons rested on the premise that a Bitcoin reply seen once must survive a failed write. That premise holds for a node
+that signs or credits. It does not hold for a reader that only displays, because the saved rows descend by hash from the
+saved block. If the old branch returns, they are correct. If it does not, the next poll sees the replacement.
+
+The premise was also costly. In a test, a branch that left for one poll and returned froze the two-copy reader with no
+supported way out. One transaction repaired a one-block reorganization in one poll instead of four, with seven Bitcoin
+calls instead of ten. PostgreSQL already hides uncommitted rows, so it provides the second copy.
+
+| Project                                                                                                                                                                                                                                                                                          | How it replaces a branch                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [rust-bitcoin-indexer](https://github.com/dpc/rust-bitcoin-indexer/blob/8a9b041928a7c8c4d267a810f582cf3906ed511b/src/db/pg.rs#L1497-L1600)                                                                                                                                                       | Marks old blocks extinct and inserts the replacement in one PostgreSQL transaction, so [nobody sees the chain shrink](https://github.com/dpc/rust-bitcoin-indexer/blob/8a9b041928a7c8c4d267a810f582cf3906ed511b/src/db/pg.rs#L19). Last commit in 2021. |
+| [Clementine](https://github.com/chainwayxyz/clementine/blob/b61efacf56b4196cda0023419e01d4b0d6f2bc5d/core/src/bitcoin_syncer.rs#L442-L457)                                                                                                                                                       | Marks replaced blocks and processes new ones in one transaction. Fails beyond its finality depth.                                                                                                                                                       |
+| [NBXplorer](https://github.com/btcpayserver/NBXplorer/blob/b691999b14eb2a06547ffa708c11574fa323d769/NBXplorer/Backend/DbConnectionHelper.cs#L151-L154)                                                                                                                                           | Marks blocks from a height as orphaned, then saves the new ones.                                                                                                                                                                                        |
+| [Ponder](https://github.com/ponder-sh/ponder/blob/0b7c7e54be9f73952a23dd74f76f0b7a53b8cf79/packages/core/src/runtime/multichain.ts#L775-L800) and [Graph Node](https://github.com/graphprotocol/graph-node/blob/6838f4e3cf3607c5bc32ef705dd05aec1eb057ab/store/postgres/src/deployment_store.rs) | Revert rows and position in one transaction, then index again. Readers can see the shorter history in between.                                                                                                                                          |
+
+None of them keeps a stop after the original branch returns.
+[Kubernetes controllers](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-api-machinery/controllers.md)
+follow the same rule and decide from the current state, because an intermediate change can always be missed.
+
+The choice gives up two things. An interrupted repair starts again, and one replaced proposal can force
+[more than one batch](../../via_indexer/node/indexer/src/tests/dependencies.rs). A mixed restore needs an operator.
+Compare each block's counts and
+[checksum of payments, wallets and dependencies](../adr/0027-check-payment-history-before-repairing-it.md) at startup
+and before a repair. A checksum can detect a changed payment at the same height. It cannot reveal an omission by the
+original reader or establish the provenance of a backup that replaced the payment and its checksum together.
 
 People can see a transfer before settlement.
 [Arbitrum's bridge](https://github.com/OffchainLabs/arbitrum-token-bridge/blob/a59ba9f47a9bf916809d199c82a6797934bf19d2/packages/arb-token-bridge-ui/src/components/TransferPanel/TransferPanel.tsx#L1208-L1241)
 adds a pending deposit to its local history before waiting for the source transaction.
 [sBTC](https://docs.stacks.co/learn/sbtc/emily-api) distinguishes pending, accepted and confirmed transfers. A Via
-client can distinguish a submitted request, a Bitcoin observation and a credit or payout. A stopped history reader can
-leave visible records stale. Moving the history reader behind a confirmation threshold delays observations and still
+client can distinguish a submitted request, a Bitcoin observation and a credit or payout. A history reader that refuses
+can leave visible records stale. Moving the history reader behind a confirmation threshold delays observations and still
 leaves deeper forks to handle.
 
 ### Observe at the tip, act at maturity

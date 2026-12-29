@@ -59,7 +59,7 @@ macro_rules! bitcoin_inscription_queries {
 }
 
 /// Each database compiles these queries against its own SQLx schema and connection marker.
-/// The history reader owns its stop flag. The other readers use their existing reorg marker.
+/// Readers that sign or credit keep their stop in the reorg marker. The history reader decides again on every poll.
 #[macro_export]
 macro_rules! bitcoin_checkpoint_queries {
     (watch, $db:ident, $stop:ident $(, $payments:ident)?) => {

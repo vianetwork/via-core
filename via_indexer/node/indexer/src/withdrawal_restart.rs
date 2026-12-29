@@ -3,29 +3,25 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use bitcoin::{
     consensus::encode::serialize_hex, hashes::Hash, Address, Amount, OutPoint, ScriptBuf,
     Transaction, TxOut, Witness,
 };
 use serde_json::{json, Value};
-use via_btc_client::{
-    indexer::BitcoinInscriptionIndexer,
-    types::{BitcoinError, IndexerError},
-};
-use via_indexer_dal::{Connection, ConnectionPool, Indexer, IndexerDal};
-use via_indexer_storage_init::ViaIndexerStorageInitializer;
+use via_btc_client::types::{BitcoinError, IndexerError};
+use via_indexer_dal::{Connection, Indexer, IndexerDal};
 use via_test_utils::{
-    bitcoin_chain::{fixture_wallets, push, regtest_client, transaction, Chain},
+    bitcoin_chain::{fixture_wallets, push, transaction, Chain},
     bitcoin_rpc::BitcoinRpcServer,
     utils::test_wallets,
 };
-use zksync_config::ViaBtcWatchConfig;
-use zksync_types::{
-    btc_block::ScanCheckpoint,
-    via_wallet::{SystemWallets, SystemWalletsDetails},
-};
+use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWallets};
 
-use crate::L1Indexer;
+use crate::{
+    tests::{assert_error, assert_retry, Fixture},
+    MODULE,
+};
 
 pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Transaction {
     let parent = transaction(vec![TxOut {
@@ -54,51 +50,38 @@ pub(super) fn payment(chain: &mut Chain, bridge: &Address, events: &[u16]) -> Tr
     tx
 }
 
-async fn history_at(
-    wallets: &SystemWallets,
-    start: ScanCheckpoint,
-) -> anyhow::Result<(ConnectionPool<Indexer>, Connection<'static, Indexer>)> {
-    let pool = ConnectionPool::<Indexer>::test_pool().await;
-    let mut storage = pool.connection().await?;
-    let details = SystemWalletsDetails::try_from(wallets.clone())?;
-    storage.via_indexer_dal().insert_wallets(&details, start.block.height.into()).await?;
-    storage.via_indexer_dal().init_checkpoint(L1Indexer::module_name(), start).await?;
-    Ok((pool, storage))
-}
-
-async fn restart(pool: &ConnectionPool<Indexer>, url: &str) -> anyhow::Result<()> {
-    let client = regtest_client(url);
-    let wallets = ViaIndexerStorageInitializer::new(
-        pool.clone(),
-        client.clone(),
-        Default::default(),
-        L1Indexer::module_name(),
-        false,
-    )
-    .indexer_wallets()
-    .await?;
-    let scanner = BitcoinInscriptionIndexer::new(client, wallets.into());
-    L1Indexer::new(ViaBtcWatchConfig::for_tests(), scanner, pool.clone())
-        .loop_iteration(pool.connection().await?)
-        .await
-}
-
 type OutputRow = (i64, Vec<u8>, i64, String, i64, String, i64, i64);
+
+/// The rows expected for a `payment` of `events` that the fixture chain mines at `height`.
+fn output_rows(height: i64, time: i64, tx: &Transaction, events: &[i64]) -> Vec<OutputRow> {
+    let txid = tx.compute_txid().to_byte_array().to_vec();
+    let receiver = fixture_wallets().sequencer.to_string();
+    (0..)
+        .zip(events)
+        .map(|(vout, &event)| {
+            let id = format!("{event:020x}");
+            (height, txid.clone(), vout, id, event, receiver.clone(), 9_000, time)
+        })
+        .collect()
+}
 
 async fn assert_history(
     storage: &mut Connection<'_, Indexer>,
-    height: u32,
+    node: &str,
+    checkpoint: ScanCheckpoint,
+    wallets_at_43: &SystemWallets,
     expected: &[OutputRow],
 ) -> anyhow::Result<()> {
-    let saved = storage.via_indexer_dal().read_checkpoint(L1Indexer::module_name()).await?;
-    assert_eq!(saved.map(|position| position.block.height), Some(height));
+    let mut dal = storage.via_indexer_dal();
+    assert_eq!(dal.read_checkpoint(MODULE).await?, Some(checkpoint), "{node}");
+    assert_eq!(&dal.wallets_at(43).await?, wallets_at_43, "{node}");
     let rows: Vec<OutputRow> = sqlx::query_as(
         "SELECT block_number, tx_id, vout, id, l2_tx_log_index, receiver, value, timestamp
-         FROM withdrawals ORDER BY block_number, vout",
+         FROM withdrawals ORDER BY block_number, tx_id, vout",
     )
     .fetch_all(storage.conn())
     .await?;
-    assert_eq!(rows, expected);
+    assert_eq!(rows, expected, "{node}");
     Ok(())
 }
 
@@ -108,58 +91,51 @@ async fn proposal_mined_after_approval_keeps_the_old_bridge_on_restart_and_catch
     let mut chain = Chain::default();
     let old = fixture_wallets();
     let new_bridge = test_wallets().bridge;
+    let active = chain.block(41, 0, vec![]);
+    let genesis = chain.bootstrap_at(42, &old);
+    let start = chain.checkpoint(42);
     let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
     let id = json!(proposal.compute_txid());
+    assert_ne!(id, genesis.bootstrap_txids[0]);
     let old_payment = payment(&mut chain, &old.bridge, &[1]);
     let new_payment = payment(&mut chain, &new_bridge, &[2]);
-    let expected = [(
-        44,
-        old_payment.compute_txid().to_byte_array().to_vec(),
-        0,
-        format!("{:020x}", 1),
-        1,
-        old.sequencer.to_string(),
-        9_000,
-        1_600_001_200,
-    )];
+    let expected = output_rows(44, 1_600_001_200, &old_payment, &[1]);
     // Only the competing branch includes the proposal before the approval.
     let fork = chain.block(41, 1, vec![proposal.clone()]);
-    chain.block(41, 0, vec![]);
-    let start = ScanCheckpoint::at(42, chain.block(42, 0, vec![]));
+    chain.canonical.insert(41, active);
     chain.block(43, 0, vec![approval]);
     chain.block(44, 0, vec![proposal, old_payment, new_payment]);
+    let tip = chain.checkpoint(44);
+    let approved = ScanCheckpoint { block: chain.checkpoint(43).block, required: Some(tip.block) };
     let rpc = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |path, req| {
-        let at_approval = path == "/at-approval";
-        let stale = path == "/stale-proposal";
-        match req["method"].as_str().unwrap() {
-            "getblockheader" if at_approval && req["params"][0] == json!(start.block.hash) => {
-                let mut header = chain.answer(&req);
-                header["confirmations"] = json!(2);
-                header
+        let mut reply = chain.answer(&req);
+        let arg = &req["params"][0];
+        match (path, req["method"].as_str().unwrap()) {
+            ("/at-approval", "getblockheader") if arg == &json!(start.block.hash) => {
+                reply["confirmations"] = json!(2);
             }
-            "getrawtransaction" if (at_approval || stale) && req["params"][0] == id => {
-                let mut reply = chain.answer(&req);
-                if req["params"][1] == true {
-                    reply["blockhash"] = if stale { json!(fork) } else { Value::Null };
-                }
-                reply
+            ("/at-approval" | "/stale-proposal", "getrawtransaction")
+                if arg == &id && req["params"][1] == true =>
+            {
+                let stale = path == "/stale-proposal";
+                reply["blockhash"] = if stale { json!(fork) } else { Value::Null };
             }
-            _ => chain.answer(&req),
+            _ => {}
         }
+        reply
     })?;
-    let (pool, mut observer) = history_at(&old, start).await?;
+    let fixture = Fixture::empty(rpc, genesis).await;
+    let mut observer = fixture.pool.connection().await?;
     for (path, reason) in
         [("at-approval", "no block inclusion"), ("stale-proposal", "not on the active chain")]
     {
-        let error = restart(&pool, &rpc.url(path)).await.unwrap_err();
-        assert!(format!("{error:#}").contains(reason), "{error:#}");
-        assert_history(&mut observer, 42, &[]).await?;
-        assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, old);
+        assert_retry(fixture.restart(path).await.context(path), reason);
+        assert_history(&mut observer, path, start, &old, &[]).await?;
     }
-    restart(&pool, &rpc.url("after")).await?;
-    assert_history(&mut observer, 43, &[]).await?;
-    restart(&pool, &rpc.url("after")).await?;
-    assert_history(&mut observer, 44, &expected).await?;
+    for (checkpoint, outputs) in [(approved, &[][..]), (tip, &expected[..])] {
+        fixture.restart("after").await?;
+        assert_history(&mut observer, "after", checkpoint, &old, outputs).await?;
+    }
     assert_eq!(observer.via_indexer_dal().wallets_at(44).await?, old);
     Ok(())
 }
@@ -174,18 +150,22 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let first = payment(&mut chain, &old.bridge, &[2, 1]);
     let second = payment(&mut chain, &old.bridge, &[4, 3, 6, 5, 1, 7, 8]);
     let third = payment(&mut chain, &new_bridge, &[9]);
+    let mut expected = output_rows(42, 1_600_000_000, &first, &[2, 1]);
+    expected.extend(output_rows(43, 1_600_000_600, &second, &[4, 3, 6, 5, 1, 7, 8]));
+    expected.extend(output_rows(44, 1_600_001_200, &third, &[9]));
+    // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
+    let old_outputs = &expected[..9];
     let missing_parent = json!(second.input[0].previous_output.txid);
-    let first_payment = (42, first.compute_txid(), 1_600_000_000);
-    let second_payment = (43, second.compute_txid(), 1_600_000_600);
-    let third_payment = (44, third.compute_txid(), 1_600_001_200);
     let (proposal, approval) = chain.bridge_update(&old.governance, &new_bridge, &old.verifiers);
     let proposal_id = json!(proposal.compute_txid());
-    let start = ScanCheckpoint::at(41, chain.block(41, 0, vec![]));
+    let genesis = chain.bootstrap_at(41, &old);
+    let start = chain.checkpoint(41);
     let stale = chain.block(42, 1, vec![proposal.clone()]);
     let mined = chain.block(42, 0, vec![first, proposal]);
     let replacement = chain.block(43, 1, vec![]);
     let approved = chain.block(43, 0, vec![approval, second]);
     chain.block(44, 0, vec![third]);
+    let tip = chain.checkpoint(44);
 
     let mut changed_witness = chain.block_by_hash(mined).clone();
     changed_witness.txdata.last_mut().unwrap().input[0].witness.push([7]);
@@ -195,108 +175,71 @@ async fn restart_recovers_payments_across_a_bridge_rotation() -> anyhow::Result<
     let replaced = AtomicBool::new(false);
     let rpc = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |path, req| {
         let arg = &req["params"][0];
-        match req["method"].as_str().unwrap() {
-            "getblock" if path == "/changed-witness" && arg == &json!(mined) => {
+        match (path, req["method"].as_str().unwrap()) {
+            ("/changed-witness", "getblock") if arg == &json!(mined) => {
                 json!(serialize_hex(&changed_witness))
             }
-            "getblock" if path == "/changed-approval" && arg == &json!(approved) => {
+            ("/changed-approval", "getblock") if arg == &json!(approved) => {
                 json!(serialize_hex(&changed_approval))
             }
-            "getrawtransaction" if path == "/stale-proposal" && arg == &proposal_id => {
+            ("/stale-proposal", "getrawtransaction")
+                if arg == &proposal_id && req["params"][1] == true =>
+            {
                 let mut reply = chain.answer(&req);
                 reply["blockhash"] = json!(stale);
                 reply
             }
-            "getblockheader" if path == "/reorg" && arg == &json!(mined) => {
+            ("/reorg", "getblockheader") if arg == &json!(mined) => {
                 replaced.store(true, Ordering::SeqCst);
                 chain.answer(&req)
             }
-            "getblockhash" if path == "/reorg" && arg == 43 && replaced.load(Ordering::SeqCst) => {
+            ("/reorg", "getblockhash") if arg == 43 && replaced.load(Ordering::SeqCst) => {
                 json!(replacement)
             }
-            "getrawtransaction" if path == "/missing-proposal" && arg == &proposal_id => {
-                Value::Null
-            }
-            "getrawtransaction" if path == "/missing-parent" && arg == &missing_parent => {
-                Value::Null
-            }
+            ("/missing-proposal", "getrawtransaction") if arg == &proposal_id => Value::Null,
+            ("/missing-parent", "getrawtransaction") if arg == &missing_parent => Value::Null,
             _ => chain.answer(&req),
         }
     })?;
 
-    let (pool, mut observer) = history_at(&old, start).await?;
-    let receiver = old.sequencer.to_string();
-    let expected = [
-        (first_payment, 0, 2),
-        (first_payment, 1, 1),
-        (second_payment, 0, 4),
-        (second_payment, 1, 3),
-        (second_payment, 2, 6),
-        (second_payment, 3, 5),
-        (second_payment, 4, 1),
-        (second_payment, 5, 7),
-        (second_payment, 6, 8),
-        (third_payment, 0, 9),
-    ]
-    .map(|((height, txid, time), vout, event)| {
-        (
-            height,
-            txid.to_byte_array().to_vec(),
-            vout,
-            format!("{event:020x}"),
-            event,
-            receiver.clone(),
-            9_000,
-            i64::from(time),
-        )
-    });
-    // Nine outputs spend the old bridge through block 43 and the tenth spends the new one in 44.
-    let old_outputs = &expected[..9];
+    let fixture = Fixture::empty(rpc, genesis).await;
+    let mut observer = fixture.pool.connection().await?;
 
-    let result = restart(&pool, &rpc.url("missing-parent")).await;
-    assert_history(&mut observer, 41, &[]).await?;
+    let error = assert_error(fixture.restart("missing-parent").await, "Failed to fetch parent");
+    assert_history(&mut observer, "missing-parent", start, &old, &[]).await?;
     assert!(matches!(
-        result.unwrap_err().downcast_ref(),
+        error.downcast_ref(),
         Some(IndexerError::BitcoinClientError(BitcoinError::Rpc(_)))
     ));
 
-    let error = restart(&pool, &rpc.url("missing-proposal")).await.unwrap_err();
+    let error =
+        assert_error(fixture.restart("missing-proposal").await, "Cannot verify bridge proposal");
     assert!(matches!(error.downcast_ref(), Some(BitcoinError::Rpc(_))), "{error:#}");
-    assert_history(&mut observer, 41, &[]).await?;
+    assert_history(&mut observer, "missing-proposal", start, &old, &[]).await?;
     for (fault, reason) in [
         ("changed-witness", "Invalid Bitcoin block body"),
         ("changed-approval", "Invalid Bitcoin block body"),
         ("stale-proposal", "not on the active chain"),
         ("reorg", "replaced by"),
     ] {
-        let error = restart(&pool, &rpc.url(fault)).await.unwrap_err();
-        assert!(!error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
-        assert!(format!("{error:#}").contains(reason), "{fault} failed with {error:#}");
-        assert_history(&mut observer, 41, &[]).await?;
+        assert_retry(fixture.restart(fault).await.context(fault), reason);
+        assert_history(&mut observer, fault, start, &old, &[]).await?;
     }
 
-    assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, old);
-
-    for (node, height, outputs) in [
+    for (node, checkpoint, outputs) in [
         // Block 44 is visible, but the first successful scan must stop at the approval.
-        ("healthy", 43, old_outputs),
-        ("healthy", 44, &expected[..]),
+        ("healthy", ScanCheckpoint::at(43, approved), old_outputs),
+        ("healthy", tip, &expected[..]),
         // A restart at the saved tip must no longer need the unavailable parent.
-        ("missing-parent", 44, &expected[..]),
+        ("missing-parent", tip, &expected[..]),
     ] {
-        restart(&pool, &rpc.url(node)).await?;
-        assert_history(&mut observer, height, outputs).await?;
+        fixture.restart(node).await.context(node)?;
+        assert_history(&mut observer, node, checkpoint, &rotated, outputs).await?;
         assert_eq!(observer.via_indexer_dal().wallets_at(42).await?, old);
-        assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
     }
 
     // Restoring only the scan position cannot prove which branch supplied the ten outputs.
-    observer
-        .via_indexer_dal()
-        .advance_checkpoint(L1Indexer::module_name(), start, &Default::default())
-        .await?;
-    let error = restart(&pool, &rpc.url("healthy")).await.unwrap_err();
-    assert!(format!("{error:#}").contains("above saved Bitcoin block 41"), "{error:#}");
-    assert_eq!(observer.via_indexer_dal().wallets_at(43).await?, rotated);
-    assert_history(&mut observer, 41, &expected).await
+    observer.via_indexer_dal().advance_checkpoint(MODULE, start, &Default::default()).await?;
+    assert_error(fixture.restart("healthy").await, "differs from its stored blocks");
+    assert_history(&mut observer, "restored", start, &rotated, &expected).await
 }
