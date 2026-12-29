@@ -8,16 +8,14 @@ use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock, ScanCheckpoint};
 use super::BitcoinClient;
 use crate::{indexer::MessageParser, traits::BitcoinOps, types::FullInscriptionMessage};
 
-// Ordinary readers keep 32 KiB of immutable links.
-const CACHED_HASHES: usize = 1024;
-// History can reuse up to 512 KiB across 100-block scans of a late proposal.
+// Each client keeps at most 512 KiB of immutable links between scans.
 // The testnet bootstrap was mined 13,661 blocks after its start height, and a shorter cache would repeat that walk.
-const HISTORY_CACHED_HASHES: usize = 16_384;
+const CACHED_HASHES: usize = 16_384;
 
 // Grow long walks in bounded steps so a distant dependency cannot force a full allocation up front.
 fn push_link<T>(links: &mut Vec<T>, link: T, remaining: u32) -> anyhow::Result<()> {
     if links.len() == links.capacity() {
-        links.try_reserve_exact((remaining as usize).min(HISTORY_CACHED_HASHES))?;
+        links.try_reserve_exact((remaining as usize).min(CACHED_HASHES))?;
     }
     links.push(link);
     Ok(())
@@ -275,7 +273,6 @@ impl BitcoinClient {
         self.check_branch(saved, Capture::None).await
     }
 
-    /// Keep history's longer prefix even if this poll never starts a scan.
     /// History already stores the opening path, so the scan returns only new evidence.
     pub async fn check_history_checkpoint(
         &self,
@@ -335,9 +332,7 @@ impl BitcoinClient {
                 return Ok(branch);
             }
         }
-        let limit =
-            if branch.capture == Capture::History { HISTORY_CACHED_HASHES } else { CACHED_HASHES };
-        let retained = count.min(limit);
+        let retained = count.min(CACHED_HASHES);
         let mut parents = Vec::new();
         let mut tail = Vec::new();
         while last.height > first {
@@ -708,7 +703,7 @@ impl BitcoinClient {
         self.walk(branch, saved.block, first).await?;
         // A new dependency extends the stored path above its previous endpoint.
         if capture == Capture::History && last.height > end.height {
-            let count = HISTORY_CACHED_HASHES.min((last.height - block.height) as usize);
+            let count = CACHED_HASHES.min((last.height - block.height) as usize);
             let mut parents = Vec::with_capacity(count);
             let extension = branch.verified[scanned..].iter().rev().chain([&end]);
             let prior = branch.path.iter().flat_map(|p| p.below(saved.through()));
