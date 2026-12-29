@@ -8,8 +8,15 @@ its sender records the proof as confirmed. It advances its checkpoint past the v
 later. Restarting the reader does not bring that vote back.
 
 **Recommendation.** Keep evidence of an authorized proof and its subsequent votes as the reader sees them. Wait for the
-remaining local checks before counting. A vote that actually came first has a different meaning. Never use later
-knowledge of a proof to move it ahead of an earlier vote.
+remaining local checks before counting. A vote from an earlier block than its proof has a different meaning. Never use
+later knowledge of a proof to move it ahead of that vote.
+
+**Update, 29 December 2026.** Order within one block no longer decides. Testnet blocks 112450 and 113175 each hold two
+votes that stand before their proof. The verifier skipped them on a fresh read, so batches 48 and 75 could never become
+final there. The main node counts such votes. Bitcoin can swap two transactions when it replaces a block, and each vote
+names its exact proof by transaction ID. The verifier now counts a vote in the same block as its proof in either order.
+A vote from an earlier block than its proof stays skipped. The text below describes the revision studied before this
+change.
 
 ## What determines the result today
 
@@ -140,7 +147,7 @@ changes outside the shared parser.
    Keep the actual Bitcoin transaction index for proof and vote. The
    [two message constructors](https://github.com/vianetwork/via-core/blob/0a1bc65dd47c8b7c47e84c51ec5e5b673fbc4b82/core/lib/via_btc_client/src/indexer/parser.rs#L894-L950)
    leave it unset. An ordinal in a filtered list is insufficient for independent replay.
-2. Require the exact proof position to precede the vote position on one verified path. Record each block's height and
+2. Require the exact proof in the vote's block or an earlier one on one verified path. Record each block's height and
    hash with its transaction ID and index. Check the original payload on replay. A re-mined transaction has a new
    position. Preserve the distinction between an unknown reference and an unavailable read for required evidence. Never
    queue arbitrary unknown IDs.
