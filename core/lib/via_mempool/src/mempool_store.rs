@@ -28,8 +28,8 @@ pub struct MempoolStore {
     l2_transactions_per_account: HashMap<Address, AccountTransactions>,
     /// Global priority queue for L2 transactions. Used for scoring
     l2_priority_queue: BTreeSet<MempoolScore>,
-    /// Last priority operation
-    last_priority_id: PriorityOpId,
+    /// Lowest priority operation ID that has not been executed
+    next_priority_id: PriorityOpId,
     stashed_accounts: Vec<Address>,
     /// Number of L2 transactions in the mempool.
     size: u64,
@@ -37,12 +37,12 @@ pub struct MempoolStore {
 }
 
 impl MempoolStore {
-    pub fn new(last_priority_id: PriorityOpId, capacity: u64) -> Self {
+    pub fn new(next_priority_id: PriorityOpId, capacity: u64) -> Self {
         Self {
             l1_transactions: BTreeMap::new(),
             l2_transactions_per_account: HashMap::new(),
             l2_priority_queue: BTreeSet::new(),
-            last_priority_id,
+            next_priority_id,
             stashed_accounts: vec![],
             size: 0,
             capacity,
@@ -67,7 +67,8 @@ impl MempoolStore {
             } = transaction;
             match common_data {
                 ExecuteTransactionCommon::L1(data) => {
-                    if self.last_priority_id > data.serial_id {
+                    // An executed transaction can be loaded again until its L2 block is saved.
+                    if data.serial_id < self.next_priority_id {
                         continue;
                     }
                     tracing::trace!("inserting L1 transaction {}", data.serial_id);
@@ -158,8 +159,8 @@ impl MempoolStore {
         &mut self,
         filter: &L2TxFilter,
     ) -> Option<(Transaction, TransactionTimeRangeConstraint)> {
-        if let Some((_, transaction)) = self.l1_transactions.pop_first() {
-            self.last_priority_id = transaction.common_data.serial_id;
+        if let Some((id, transaction)) = self.l1_transactions.pop_first() {
+            self.next_priority_id = id + 1;
             // L1 transactions can't use block.timestamp in AA and hence do not need to have a constraint
             return Some((
                 transaction.into(),
@@ -215,7 +216,7 @@ impl MempoolStore {
         match &tx.common_data {
             ExecuteTransactionCommon::L1(data) => {
                 // reset next priority id
-                self.last_priority_id = self.last_priority_id.min(data.serial_id);
+                self.next_priority_id = self.next_priority_id.min(data.serial_id);
                 TransactionTimeRangeConstraint::default()
             }
             ExecuteTransactionCommon::L2(_) => {
