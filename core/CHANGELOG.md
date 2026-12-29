@@ -1,5 +1,19 @@
 # Changelog
 
+## [28.3.0](https://github.com/vianetwork/via-core/compare/core-v28.2.0...core-v28.3.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **via-btc:** preserve payment history and retry saved inscriptions ([#478](https://github.com/vianetwork/via-core/issues/478))
+
+### Bug Fixes
+
+* **via-btc:** preserve payment history and retry saved inscriptions ([#478](https://github.com/vianetwork/via-core/issues/478)) ([123d77d](https://github.com/vianetwork/via-core/commit/123d77d7d34ac69ac4c43d06080fb87f164b2f47))
+* **via-indexer:** repair payment history after verified Bitcoin forks ([#493](https://github.com/vianetwork/via-core/issues/493)) ([949e0b9](https://github.com/vianetwork/via-core/commit/949e0b9cf63926ded71aff4c911c1112b8541367))
+* **via-prover:** read filtered TEE proofs on newer PostgreSQL versions ([#494](https://github.com/vianetwork/via-core/issues/494)) ([3dbeca4](https://github.com/vianetwork/via-core/commit/3dbeca4969e0f3bf4605f90ccff99e3ce5d1ceb1))
+* **via:** never take an executed deposit from the mempool again ([#496](https://github.com/vianetwork/via-core/issues/496)) ([1482d42](https://github.com/vianetwork/via-core/commit/1482d42f02c8f8d0d4b185168cbadbfce46a5a57))
+
 ## [28.2.0](https://github.com/vianetwork/via-core/compare/core-v28.1.0...core-v28.2.0) (2026-10-24)
 
 
