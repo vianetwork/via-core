@@ -153,6 +153,23 @@ fn l1_txns_use_sparse_priority_id_order() {
 }
 
 #[test]
+fn executed_l1_txn_is_not_taken_again() {
+    let mut mempool = MempoolStore::new(PriorityOpId(0), 100);
+    let deposit = gen_l1_tx(PriorityOpId(30));
+    mempool.insert_without_constraints(vec![deposit.clone()], HashMap::new());
+    let (executed, _) = mempool.next_transaction(&L2TxFilter::default()).unwrap();
+
+    mempool.insert_without_constraints(vec![deposit.clone()], HashMap::new());
+    assert!(!mempool.has_next(&L2TxFilter::default()));
+    assert!(mempool.next_transaction(&L2TxFilter::default()).is_none());
+
+    // A transaction that did not fit its batch is rolled back and has to run again.
+    mempool.rollback(&executed);
+    mempool.insert_without_constraints(vec![deposit], HashMap::new());
+    assert!(mempool.next_transaction(&L2TxFilter::default()).is_some());
+}
+
+#[test]
 fn rejected_tx() {
     let mut mempool = MempoolStore::new(PriorityOpId(0), 100);
     let account = Address::random();
