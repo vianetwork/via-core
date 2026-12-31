@@ -10,10 +10,9 @@ use crate::{
     IntoContext,
 };
 
-/// Sends the sequencer's inscriptions using the main node's Bitcoin watch depth.
+/// Sends the sequencer's inscriptions.
 #[derive(Debug)]
 pub struct ViaInscriptionManagerLayer {
-    watch_confirmations: u64,
     config: ViaBtcSenderConfig,
     wallet: ViaWallet,
 }
@@ -26,12 +25,8 @@ pub struct Output {
 }
 
 impl ViaInscriptionManagerLayer {
-    pub fn new(config: ViaBtcSenderConfig, wallet: ViaWallet, watch_confirmations: u64) -> Self {
-        Self {
-            config,
-            wallet,
-            watch_confirmations,
-        }
+    pub fn new(config: ViaBtcSenderConfig, wallet: ViaWallet) -> Self {
+        Self { config, wallet }
     }
 }
 
@@ -57,7 +52,6 @@ impl WiringLayer for ViaInscriptionManagerLayer {
             inscriber,
             master_pool,
             self.config,
-            self.watch_confirmations,
             input.btc_client_resource.sender_observer.map(|client| client as _),
         );
         Ok(Output {

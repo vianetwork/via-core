@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO via_l1_blocks (number, hash)\n            SELECT * FROM UNNEST($1::BIGINT[], $2::VARCHAR[])\n            ON CONFLICT (number) DO UPDATE SET hash = excluded.hash\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "VarcharArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "670941e4d8105ba8155849a06fe22d2c91d6c8459b8ed1fa615f682318b86492"
+}

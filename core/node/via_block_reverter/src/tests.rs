@@ -305,13 +305,8 @@ async fn bitcoin_recovery_preserves_progress_headers_and_deposits_with_one_conne
     let mut storage = pool.connection().await.unwrap();
     setup_storage(&mut storage, &gen_storage_logs()).await;
     storage.via_indexer_dal().init_checkpoint("via_btc_watch", checkpoint(11)).await.unwrap();
-    for height in 8..=11 {
-        storage
-            .via_l1_block_dal()
-            .insert_l1_block(height, format!("{height:064x}"))
-            .await
-            .unwrap();
-    }
+    let blocks: Vec<_> = (8..=11).map(|height| checkpoint(height).block).collect();
+    storage.via_l1_block_dal().save_l1_blocks(&blocks).await.unwrap();
     for height in [8, 10] {
         let deposit = zksync_types::l1::via_l1::ViaL1Deposit {
             l2_receiver_address: Address::repeat_byte(7),
@@ -331,7 +326,7 @@ async fn bitcoin_recovery_preserves_progress_headers_and_deposits_with_one_conne
     }
     storage
         .via_l1_block_dal()
-        .insert_reorg_metadata(10, 6)
+        .record_stop(10)
         .await
         .unwrap();
     drop(storage);
@@ -357,7 +352,7 @@ async fn bitcoin_recovery_preserves_progress_headers_and_deposits_with_one_conne
             .has_reorg_in_progress()
             .await
             .unwrap(),
-        Some((10, 6))
+        Some((10, 0))
     );
     let deposits: Vec<i32> = sqlx::query_scalar(
         "SELECT l1_block_number FROM transactions WHERE is_priority ORDER BY l1_block_number",
@@ -393,7 +388,7 @@ async fn bitcoin_recovery_waits_for_owner_and_reads_committed_progress() {
         .advance_checkpoint("via_btc_watch", checkpoint(12), &Default::default())
         .await
         .unwrap();
-    owner.via_l1_block_dal().insert_reorg_metadata(10, 6).await.unwrap();
+    owner.via_l1_block_dal().record_stop(10).await.unwrap();
     let reverter_pool = pool.clone();
     let recovery = tokio::spawn(async move {
         ViaBlockReverter::new(NodeRole::Main, reverter_pool)

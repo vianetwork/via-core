@@ -1,13 +1,12 @@
 use anyhow::Context;
 use via_verifier_coordinator::verifier::ViaWithdrawalVerifier;
 use via_withdrawal_client::client::WithdrawalClient;
-use zksync_config::{
-    configs::{
-        via_bridge::ViaBridgeConfig, via_btc_client::ViaBtcClientConfig, via_wallets::ViaWallet,
-    },
-    ViaBtcWatchConfig, ViaVerifierConfig,
+use zksync_config::configs::{
+    via_bridge::ViaBridgeConfig, via_btc_client::ViaBtcClientConfig,
+    via_verifier::ViaVerifierConfig, via_wallets::ViaWallet,
 };
 
+// jscpd:ignore-start Both verifier layers use the same framework types.
 use crate::{
     implementations::resources::{
         da_client::DAClientResource,
@@ -20,6 +19,7 @@ use crate::{
     wiring_layer::{WiringError, WiringLayer},
     FromContext, IntoContext,
 };
+// jscpd:ignore-end
 
 /// Wiring layer for verifier task
 #[derive(Debug)]
@@ -27,7 +27,6 @@ pub struct ViaWithdrawalVerifierLayer {
     via_bridge_config: ViaBridgeConfig,
     via_btc_client: ViaBtcClientConfig,
     verifier_config: ViaVerifierConfig,
-    btc_watch_config: ViaBtcWatchConfig,
     wallet: ViaWallet,
 }
 
@@ -52,14 +51,12 @@ impl ViaWithdrawalVerifierLayer {
         via_bridge_config: ViaBridgeConfig,
         via_btc_client: ViaBtcClientConfig,
         verifier_config: ViaVerifierConfig,
-        btc_watch_config: ViaBtcWatchConfig,
         wallet: ViaWallet,
     ) -> Self {
         Self {
             via_bridge_config,
             via_btc_client,
             verifier_config,
-            btc_watch_config,
             wallet,
         }
     }
@@ -93,7 +90,6 @@ impl WiringLayer for ViaWithdrawalVerifierLayer {
             btc_client,
             withdrawal_client,
             self.via_bridge_config,
-            self.btc_watch_config,
         )
         .context("Error to init the via withdrawal verifier")?;
 

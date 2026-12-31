@@ -36,12 +36,10 @@ pub trait BitcoinOps: Send + Sync {
         conf_num: u32,
     ) -> types::BitcoinClientResult<bool>;
     async fn fetch_block_height(&self) -> types::BitcoinClientResult<u64>;
-    /// A synchronized height alone cannot authorize an inscription or vote after a branch change.
-    /// Preserve a confirmed replacement as a typed `ReplacedBlock` so the caller can record the stop.
-    async fn verified_tip(
-        &self,
-        checkpoint: zksync_types::btc_block::ScanCheckpoint,
-    ) -> anyhow::Result<u64>;
+    /// Fails when Bitcoin gives no answer. An answer older than `max_age` is never returned.
+    async fn head(&self, max_age: std::time::Duration) -> anyhow::Result<crate::client::Head>;
+    /// Whether the active chain holds this transaction in a block that is deep enough to act on.
+    async fn is_settled(&self, txid: &Txid) -> anyhow::Result<bool>;
     async fn get_fee_rate(&self, conf_target: u16) -> types::BitcoinClientResult<u64>;
     fn get_network(&self) -> Network;
     async fn get_transaction(&self, txid: &Txid) -> BitcoinClientResult<Transaction>;
@@ -71,6 +69,7 @@ pub trait BitcoinRpc: Send + Sync + Debug {
     async fn list_unspent(&self, address: &Address) -> BitcoinRpcResult<Vec<OutPoint>>;
     async fn get_transaction(&self, tx_id: &Txid) -> BitcoinRpcResult<Transaction>;
     async fn get_block_count(&self) -> BitcoinRpcResult<u64>;
+    async fn get_best_block_hash(&self) -> BitcoinRpcResult<BlockHash>;
     async fn get_block_hash(&self, height: u64) -> BitcoinRpcResult<BlockHash>;
     async fn get_block_header_info(
         &self,

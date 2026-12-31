@@ -6,8 +6,6 @@
 # Format: [path_in_core, path_in_via_verifier]
 
 pairs:
-  - [core/node/via_main_node_reorg_detector, via_verifier/node/via_reorg_detector]
-  - [core/node/via_block_reverter, via_verifier/node/via_block_reverter]
   - [core/node/via_node_storage_init, via_verifier/node/via_verifier_storage_init]
   - [core/node/via_btc_watch, via_verifier/node/via_btc_watch]
   - [core/node/via_btc_sender, via_verifier/node/via_btc_sender]

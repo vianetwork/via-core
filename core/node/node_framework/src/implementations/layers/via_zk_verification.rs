@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use via_zk_verifier::ViaVerifier;
-use zksync_config::{ViaBtcWatchConfig, ViaVerifierConfig};
+use zksync_config::ViaVerifierConfig;
 
 use crate::{
     implementations::resources::{
@@ -19,7 +19,6 @@ use crate::{
 #[derive(Debug)]
 pub struct ViaBtcProofVerificationLayer {
     verifier_config: ViaVerifierConfig,
-    btc_watch_config: ViaBtcWatchConfig,
 }
 
 #[derive(Debug, FromContext)]
@@ -40,11 +39,8 @@ pub struct ProofVerificationOutput {
 }
 
 impl ViaBtcProofVerificationLayer {
-    pub fn new(verifier_config: ViaVerifierConfig, btc_watch_config: ViaBtcWatchConfig) -> Self {
-        Self {
-            verifier_config,
-            btc_watch_config,
-        }
+    pub fn new(verifier_config: ViaVerifierConfig) -> Self {
+        Self { verifier_config }
     }
 }
 
@@ -69,7 +65,6 @@ impl WiringLayer for ViaBtcProofVerificationLayer {
             main_pool,
             input.da_client.0,
             btc_client,
-            self.btc_watch_config,
             blob_store,
         )
         .await

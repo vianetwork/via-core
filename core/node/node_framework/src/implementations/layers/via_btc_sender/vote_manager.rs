@@ -14,12 +14,11 @@ use crate::{
     FromContext, IntoContext,
 };
 
-/// Sends verifier votes using the verifier's Bitcoin watch depth.
+/// Sends verifier votes.
 #[derive(Debug)]
 pub struct ViaInscriptionManagerLayer {
     pub sender_config: ViaBtcSenderConfig,
     pub wallet: ViaWallet,
-    pub watch_confirmations: u64,
 }
 
 #[derive(Debug, FromContext)]
@@ -59,7 +58,6 @@ impl WiringLayer for ViaInscriptionManagerLayer {
                 inscriber,
                 input.verifier_pool.get().await?,
                 self.sender_config,
-                self.watch_confirmations,
                 input.btc_client_resource.sender_observer.map(|client| client as _),
             ),
         })

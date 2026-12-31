@@ -32,7 +32,6 @@ pub(crate) mod tests {
             get_mock_inscriber_and_conditions(Default::default()),
             pool,
             config,
-            0,
             Some(Arc::new(rpc)),
         );
         let registry = MetricsCollection::default().collect();
@@ -62,7 +61,7 @@ pub(crate) mod tests {
             .contains(r#"via_btc_sender_btc_sender_account_balance{address="synthetic"} 123"#));
         assert!(output.contains("via_btc_sender_inflight_inscriptions 0"));
         assert!(output.contains("via_btc_sender_pending_inscription_requests 0"));
-        fixture.storage.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
+        fixture.storage.via_l1_block_dal().record_stop(2).await?;
         manager.loop_iteration(&mut fixture.storage).await?;
         assert!(!scrape().contains(balance));
         Ok(())
@@ -157,7 +156,7 @@ pub(crate) mod tests {
             get_inscription_manager_mock(pool.clone(), config.clone(), mock_btc_ops_config.clone())
                 .await;
         let err = manager.loop_iteration(&mut aggregator_test.storage).await.unwrap_err();
-        assert!(format!("{err:#}").contains("not caught up"), "{err:#}");
+        assert!(format!("{err:#}").contains("not at settled block"), "{err:#}");
         assert!(network.sent.lock().unwrap().is_empty());
         assert_eq!(
             aggregator_test.storage.via_blocks_dal().pending_inscriptions(0).await.unwrap().0,
@@ -263,7 +262,7 @@ pub(crate) mod tests {
         .await;
         let err =
             lagging.send_inscription_tx(&mut fixture.storage, &request, None).await.unwrap_err();
-        assert!(err.to_string().contains("Bitcoin tip below"), "{err:#}");
+        assert!(err.to_string().contains("not at settled block"), "{err:#}");
         assert!(fixture
             .storage
             .via_l1_block_dal()

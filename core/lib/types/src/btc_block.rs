@@ -17,16 +17,6 @@ impl BitcoinBlock {
     pub fn replaced(self) -> anyhow::Error {
         ReplacedBlock(self).into()
     }
-
-    pub fn check_detector(self, recorded: &str) -> anyhow::Result<()> {
-        ensure!(
-            recorded.parse::<BlockHash>().ok() == Some(self.hash),
-            "Bitcoin detector and reader disagree at block {} ({}). Retry after header synchronization.",
-            self.height,
-            self.hash
-        );
-        Ok(())
-    }
 }
 
 /// A late proposal can justify advancing past its approval before the reader reaches the proposal.
@@ -47,11 +37,6 @@ impl ScanCheckpoint {
 
     pub fn through(self) -> BitcoinBlock {
         self.required.unwrap_or(self.block)
-    }
-
-    /// An active checkpoint can still lack an eligible wallet rotation.
-    pub fn is_caught_up(self, tip: u64, confirmations: u64) -> bool {
-        tip.checked_sub(confirmations) == Some(u64::from(self.block.height))
     }
 
     pub fn into_storage(self) -> (i64, String, Option<i64>, Option<String>) {
@@ -96,17 +81,6 @@ impl ScanCheckpoint {
             _ => anyhow::bail!("Incomplete or out-of-order Bitcoin checkpoint dependency"),
         }
         Ok(checkpoint)
-    }
-
-    pub fn ensure_unaffected(self, first_replaced: i64) -> anyhow::Result<()> {
-        let last = self.through();
-        ensure!(
-            first_replaced > i64::from(last.height),
-            "Bitcoin recovery stopped at {first_replaced}. Saved work depends on block {} ({}). Preserve the recovery marker and reconcile.",
-            last.height,
-            last.hash
-        );
-        Ok(())
     }
 }
 

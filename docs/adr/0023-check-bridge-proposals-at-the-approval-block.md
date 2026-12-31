@@ -5,6 +5,9 @@ date: 2026-12-22
 
 # Check bridge proposals at the approval block
 
+> [ADR 0030](0030-count-only-real-work-above-a-block.md) removes the detectors and their unread headers described below,
+> and replaces the check right before a scan commits.
+
 A governance approval names a Bitcoin transaction. It can name a transaction that has yet to be mined. Looking it up by
 ID alone lets a reader catching up tomorrow choose a different wallet from one that read the same approval today.
 

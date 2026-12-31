@@ -20,14 +20,22 @@ pub(crate) async fn process_votes(
             continue;
         };
         let proof = &attestation_msg.input.reference_txid;
-        // The sender can confirm a proof during the Bitcoin lookups.
-        // Check local confirmation afterwards before retrying or counting the vote.
-        let batch = indexer.vote_batch_number(proof).await;
-        let Some(expected) = storage.via_blocks_dal().confirmed_batch_for_proof(&proof[..]).await?
+        let Some(expected) = storage.via_blocks_dal().batch_for_sent_proof(&proof[..]).await?
         else {
             continue;
         };
-        let Some(l1_batch_number) = batch? else {
+        // The sender records its confirmation on its own schedule. A vote depends only on Bitcoin.
+        // Verifiers skip a vote mined before its proof, so counting one here would split the result.
+        let included = indexer
+            .client()
+            .inclusion(proof)
+            .await
+            .with_context(|| format!("Locating proof {proof} for a Bitcoin vote"))?;
+        if !included.is_some_and(|block| block.height <= attestation_msg.common.block_height) {
+            tracing::warn!(%proof, ?included, "Vote was mined before its proof");
+            continue;
+        }
+        let Some(l1_batch_number) = indexer.vote_batch_number(proof).await? else {
             continue;
         };
         if i64::from(l1_batch_number.0) != expected {

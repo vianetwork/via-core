@@ -26,7 +26,11 @@ async fn proofs(
             Some((number, H256::repeat_byte(hash), H256::repeat_byte(parent))),
         );
     }
-    fixture.sync_headers(storage).await?;
+    let blocks = {
+        let chain = fixture.chain.lock().unwrap();
+        chain.canonical.keys().map(|height| chain.checkpoint(*height).block).collect::<Vec<_>>()
+    };
+    storage.via_l1_block_dal().save_l1_blocks(&blocks).await?;
     let CheckpointStatus::Active(start) = fixture.client.check_checkpoint(saved).await? else {
         panic!("Fixture checkpoint lost its branch");
     };

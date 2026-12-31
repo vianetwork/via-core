@@ -3,10 +3,10 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 use anyhow::Context;
 use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
 use serde_json::{json, Value};
-use via_btc_client::{bootstrap::ViaBootstrap, traits::BitcoinOps, types::BitcoinError};
+use via_btc_client::{bootstrap::ViaBootstrap, types::BitcoinError};
 use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, ConnectionPool, Indexer, IndexerDal};
 use via_test_utils::{
-    bitcoin_chain::{self, fixture_wallets, keypair, p2wpkh, Chain},
+    bitcoin_chain::{self, active_tip, fixture_wallets, keypair, p2wpkh, Chain},
     bitcoin_rpc::BitcoinRpcServer,
 };
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
@@ -811,7 +811,7 @@ async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() 
         chain.answer(req)
     })?;
     let client = bitcoin_chain::regtest_client(&server.url("admission"));
-    let error = client.verified_tip(saved).await.unwrap_err();
+    let error = active_tip(&client, saved).await.unwrap_err();
     assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.through());
     Ok(())
 }
@@ -824,7 +824,7 @@ async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> a
     let server = stale_tip(source, 3)?;
     let client = bitcoin_chain::regtest_client(&server.url("admission"));
     let reason = "Bitcoin tip 3 is below 4";
-    assert_retry(client.verified_tip(saved).await, reason);
+    assert_retry(active_tip(&client, saved).await, reason);
     assert_retry(fixture.poll_at(&server.url("reader")).await, reason);
     assert_eq!(fixture.checkpoint().await?, 2);
     assert!(fixture.deposits().await?.is_empty());

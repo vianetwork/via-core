@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use bitcoin::{
     absolute,
+    blockdata::constants::genesis_block,
     consensus::encode::serialize_hex,
     hashes::Hash,
     secp256k1::{Keypair, Secp256k1, SecretKey},
@@ -134,18 +135,14 @@ pub fn fixture_wallets() -> SystemWallets {
 }
 
 pub fn regtest_client(url: &str) -> Arc<BitcoinClient> {
+    regtest_client_with(url, 0)
+}
+
+pub fn regtest_client_with(url: &str, confirmations: u32) -> Arc<BitcoinClient> {
     Arc::new(
-        BitcoinClient::new(
-            url,
-            NodeAuth::None,
-            ViaBtcClientConfig {
-                network: "regtest".into(),
-                external_apis: vec![],
-                fee_strategies: vec![],
-                use_rpc_for_fee_rate: Some(true),
-            },
-        )
-        .unwrap(),
+        BitcoinClient::new(url, NodeAuth::None, ViaBtcClientConfig::for_tests())
+            .unwrap()
+            .with_confirmations(confirmations),
     )
 }
 
@@ -177,8 +174,12 @@ impl Chain {
     pub fn answer(&self, request: &Value) -> Value {
         match request["method"].as_str().unwrap() {
             "getblockcount" => json!(self.canonical.keys().max().unwrap()),
+            "getbestblockhash" => json!(self.canonical[self.canonical.keys().max().unwrap()]),
             "getblockhash" => {
-                json!(self.canonical.get(&(request["params"][0].as_u64().unwrap() as u32)))
+                let height = request["params"][0].as_u64().unwrap() as u32;
+                // Fixtures start above block zero, which only identifies the network.
+                let genesis = || genesis_block(Network::Regtest).block_hash();
+                json!(self.canonical.get(&height).copied().or_else(|| (height == 0).then(genesis)))
             }
             method @ ("getblock" | "getblockheader") => {
                 let hash: BlockHash = request["params"][0].as_str().unwrap().parse().unwrap();
@@ -200,7 +201,8 @@ impl Chain {
                     "version": block.header.version.to_consensus(),
                     "merkleroot": block.header.merkle_root, "nTx": block.txdata.len(),
                     "time": block.header.time, "nonce": block.header.nonce,
-                    "bits": "207fffff", "chainwork": "00", "difficulty": 1.0,
+                    "bits": format!("{:08x}", block.header.bits.to_consensus()),
+                    "chainwork": "00", "difficulty": 1.0,
                 })
             }
             "getrawtransaction" => {
@@ -226,7 +228,7 @@ impl Chain {
     }
 
     pub fn block(&mut self, height: u32, fork: u32, txdata: Vec<Transaction>) -> BlockHash {
-        let mut block = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+        let mut block = genesis_block(Network::Regtest);
         block.header.nonce = height + fork;
         block.header.time = 1_599_974_800 + 600 * height;
         block.header.prev_blockhash = self
@@ -508,60 +510,42 @@ async fn one_opening_governance_wallet_can_rotate_all_roles_in_either_order() ->
 }
 
 #[tokio::test]
-async fn catch_up_checks_local_headers_and_abandons_a_stale_branch() -> anyhow::Result<()> {
-    use std::sync::Mutex;
+async fn catch_up_reads_each_body_once() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use via_btc_client::{
         client::CheckpointStatus, indexer::BitcoinInscriptionIndexer, types::FullInscriptionMessage,
     };
 
-    for stale in [false, true] {
-        let wallets = fixture_wallets();
-        let payment = deposit(&wallets.bridge);
-        let id = payment.compute_txid();
-        let mut chain = Chain::default();
-        chain.block(1, 0, vec![]);
-        let saved = chain.checkpoint(1);
-        if stale {
-            for height in 2..=51 {
-                chain.block(height, 9, vec![]);
-            }
-        }
-        let old = chain.canonical.clone();
-        for height in 2..=50 {
-            chain.block(height, 0, vec![]);
-        }
-        chain.block(51, 0, vec![payment]);
-        let expected = chain.checkpoint(51);
-        let source = if stale { &old } else { &chain.canonical };
-        let rows: Vec<_> = (2..=51).map(|h| (i64::from(h), source[&h].to_string())).collect();
-        let counts = Arc::new(Mutex::new((0, 0, 0)));
-        let hits = counts.clone();
-        let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
-            let reply = chain.answer(&request);
-            let mut hits = hits.lock().unwrap();
-            hits.0 += 1;
-            hits.1 += usize::from(request["method"] == "getblock");
-            hits.2 += usize::from(reply["confirmations"] == -1);
-            reply
-        })?;
-        let client = regtest_client(&server.url("reader"));
-        let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
-            anyhow::bail!("The saved block is common to both branches");
-        };
-        let mut reader = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets));
-        let scan =
-            reader.scan(start.with_headers(&rows, 51), 51, UpgradeScanMode::Required).await?;
-        client.confirm_progress(Some(saved), scan.checkpoint, 0).await?;
-        assert_eq!(scan.checkpoint, expected);
-        assert!(
-            matches!(scan.messages.as_slice(), [FullInscriptionMessage::L1ToL2Message(m)] if m.common.tx_id == id)
-        );
-        let (calls, bodies, inactive) = *counts.lock().unwrap();
-        assert_eq!(bodies, 50);
-        assert_eq!(inactive, usize::from(stale));
-        assert!(calls <= if stale { 87 } else { 69 }, "{calls} Bitcoin calls");
+    let wallets = fixture_wallets();
+    let payment = deposit(&wallets.bridge);
+    let id = payment.compute_txid();
+    let mut chain = Chain::default();
+    for height in 1..=50 {
+        chain.block(height, 0, vec![]);
     }
+    chain.block(51, 0, vec![payment]);
+    let (saved, expected) = (chain.checkpoint(1), chain.checkpoint(51));
+    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let hits = counts.clone();
+    let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
+        hits[usize::from(request["method"] == "getblock")].fetch_add(1, Ordering::Relaxed);
+        chain.answer(&request)
+    })?;
+    let client = regtest_client(&server.url("reader"));
+    let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
+        anyhow::bail!("The saved block is active");
+    };
+    let mut reader = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets));
+    let scan = reader.scan(start, 51, UpgradeScanMode::Required).await?;
+    client.confirm_scan(saved, scan.checkpoint).await?;
+    assert_eq!(scan.checkpoint, expected);
+    assert!(
+        matches!(scan.messages.as_slice(), [FullInscriptionMessage::L1ToL2Message(m)] if m.common.tx_id == id)
+    );
+    assert_eq!(counts[1].load(Ordering::Relaxed), 50);
+    let lookups = counts[0].load(Ordering::Relaxed);
+    assert!(lookups <= 40, "{lookups} lookups for 50 blocks");
     Ok(())
 }
 
@@ -599,22 +583,22 @@ async fn history_extends_the_saved_path_once_and_rechecks_both_endpoints() -> an
         client.confirm_checkpoint(scan.checkpoint).await?;
         saved = scan.checkpoint;
     }
-    let CheckpointStatus::Active(start) = client.check_checkpoint(saved).await? else {
-        anyhow::bail!("The saved path is still active");
-    };
-    let scan = reader.scan(start.with_headers(&[], 10), 5, UpgradeScanMode::Required).await?;
-    assert_eq!(
-        scan.verified.iter().map(|b| b.height).collect::<Vec<_>>(),
-        (5..=10).collect::<Vec<_>>()
-    );
     Ok(())
 }
 
+/// The tip while the saved path is active, or the block that Bitcoin replaced.
+pub async fn active_tip(client: &BitcoinClient, saved: ScanCheckpoint) -> anyhow::Result<u32> {
+    match client.check_checkpoint(saved).await? {
+        via_btc_client::client::CheckpointStatus::Active(start) => Ok(start.tip),
+        via_btc_client::client::CheckpointStatus::Replaced(block) => Err(block.replaced()),
+    }
+}
+
 #[tokio::test]
-async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyhow::Result<()> {
+async fn a_repeated_check_reuses_links_but_asks_for_both_saved_blocks() -> anyhow::Result<()> {
     use std::sync::Mutex;
 
-    use via_btc_client::{client::CheckpointStatus, traits::BitcoinOps};
+    use via_btc_client::client::CheckpointStatus;
     use zksync_types::btc_block::ReplacedBlock;
 
     let mut chain = Chain::default();
@@ -642,14 +626,14 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     upper.block = state.lock().unwrap().0.checkpoint(4).block;
     let middle = state.lock().unwrap().0.checkpoint(5).block;
     upper.required = Some(middle);
-    assert_eq!(client.verified_tip(upper).await?, 6);
+    assert_eq!(active_tip(&client, upper).await?, 6);
     state.lock().unwrap().1.clear();
     upper.required = Some(late);
-    assert_eq!(client.verified_tip(upper).await?, 6);
+    assert_eq!(active_tip(&client, upper).await?, 6);
     assert_eq!(state.lock().unwrap().1, [4, 6]);
     let mut other = saved;
     other.block.hash = state.lock().unwrap().0.block(1, 11, vec![]);
-    let error = client.verified_tip(other).await.unwrap_err();
+    let error = active_tip(&client, other).await.unwrap_err();
     assert_eq!(error.downcast::<ReplacedBlock>()?.0, other.block);
     state.lock().unwrap().0.canonical = canonical.clone();
 
@@ -659,11 +643,11 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
     assert!(matches!(result, CheckpointStatus::Replaced(block) if block == late));
     state.lock().unwrap().0.canonical = canonical.clone();
     state.lock().unwrap().1.clear();
-    assert_eq!(client.verified_tip(saved).await?, 6);
+    assert_eq!(active_tip(&client, saved).await?, 6);
     assert_eq!(state.lock().unwrap().1, [1, 6, 4, 3, 2, 6]);
     saved.block = state.lock().unwrap().0.checkpoint(2).block;
     state.lock().unwrap().1.clear();
-    assert_eq!(client.verified_tip(saved).await?, 6);
+    assert_eq!(active_tip(&client, saved).await?, 6);
     assert_eq!(state.lock().unwrap().1, [2, 6]);
 
     // A replay without a dependency can follow a different successor and then retry the old path.
@@ -675,23 +659,23 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
         }
         (state.0.checkpoint(2), state.0.checkpoint(6))
     };
-    assert_eq!(client.verified_tip(proof).await?, 6);
-    assert_eq!(client.verified_tip(payments).await?, 6);
+    assert_eq!(active_tip(&client, proof).await?, 6);
+    assert_eq!(active_tip(&client, payments).await?, 6);
     state.lock().unwrap().0.canonical = canonical.clone();
-    assert_eq!(client.verified_tip(saved).await?, 6);
+    assert_eq!(active_tip(&client, saved).await?, 6);
     assert_eq!(state.lock().unwrap().1, [2, 6, 2, 6]);
 
     // A retry can still use the parents of block 5 after its successor changes.
     let mut earlier = saved;
     earlier.required = Some(middle);
-    let successor = state.lock().unwrap().0.block(6, 11, vec![]);
+    state.lock().unwrap().0.block(6, 11, vec![]);
     state.lock().unwrap().1.clear();
     let CheckpointStatus::Active(start) = client.check_history_checkpoint(earlier).await? else {
         anyhow::bail!("The saved endpoint did not change");
     };
     assert_eq!(state.lock().unwrap().1, [2, 5]);
     assert_eq!(start.opening_path()?.last(), earlier.required.as_ref());
-    start.check_saved_headers(vec![(6, successor.to_string())])?;
+    assert!(start.descends_from(middle));
 
     // The opening reply names a different successor before the new endpoint rejoins cached parents.
     let mut joined = saved;
@@ -701,16 +685,16 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
         state.0.block(3, 11, vec![]);
         state.1.clear();
     }
-    let error = client.verified_tip(joined).await.unwrap_err();
+    let error = active_tip(&client, joined).await.unwrap_err();
     assert_eq!(error.downcast::<ReplacedBlock>()?.0, joined.through());
     assert_eq!(state.lock().unwrap().1, [2, 6]);
     state.lock().unwrap().0.canonical = canonical.clone();
 
     state.lock().unwrap().0.canonical.remove(&6);
-    let error = client.verified_tip(saved).await.unwrap_err();
+    let error = active_tip(&client, saved).await.unwrap_err();
     assert!(!error.is::<ReplacedBlock>(), "{error:#}");
     state.lock().unwrap().0.canonical = canonical.clone();
-    assert_eq!(client.verified_tip(saved).await?, 6);
+    assert_eq!(active_tip(&client, saved).await?, 6);
     for fork in [2, 3, 5, 6] {
         let current = {
             let mut state = state.lock().unwrap();
@@ -721,10 +705,10 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
             current.required = Some(state.0.checkpoint(6).block);
             current
         };
-        let error = client.verified_tip(saved).await.unwrap_err();
+        let error = active_tip(&client, saved).await.unwrap_err();
         let lost = error.downcast::<ReplacedBlock>()?.0;
         assert_eq!(lost, if fork == 2 { saved.block } else { late });
-        assert_eq!(client.verified_tip(current).await?, 6);
+        assert_eq!(active_tip(&client, current).await?, 6);
         state.lock().unwrap().0.canonical = canonical.clone();
     }
     Ok(())
@@ -732,8 +716,6 @@ async fn repeated_admission_reuses_links_but_checks_both_saved_blocks() -> anyho
 
 #[tokio::test]
 async fn inconsistent_successors_cannot_authorize_or_displace_saved_work() -> anyhow::Result<()> {
-    use via_btc_client::{client::DetectorWindow, traits::BitcoinOps};
-    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
     use zksync_types::btc_block::ReplacedBlock;
 
     for impossible in [false, true] {
@@ -743,7 +725,6 @@ async fn inconsistent_successors_cannot_authorize_or_displace_saved_work() -> an
         }
         let mut saved = chain.checkpoint(1);
         saved.required = Some(chain.checkpoint(3).block);
-        let rows = [(2, chain.canonical[&2].to_string())];
         let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
             let mut reply = chain.answer(&request);
             if request["method"] == "getblockheader" && reply["height"] == 2 {
@@ -757,13 +738,7 @@ async fn inconsistent_successors_cannot_authorize_or_displace_saved_work() -> an
             reply
         })?;
         let client = regtest_client(&server.url("watch"));
-        let err = client.verified_tip(saved).await.unwrap_err();
-        assert!(!err.is::<ReplacedBlock>(), "{err:#}");
-        let err = DetectorWindow::default()
-            .check(&client, &ViaReorgDetectorConfig::for_tests(), 2..=2, &rows, Some(saved))
-            .await
-            .err()
-            .expect("A malformed header cannot prove the path");
+        let err = active_tip(&client, saved).await.unwrap_err();
         assert!(!err.is::<ReplacedBlock>(), "{err:#}");
     }
     Ok(())
@@ -898,132 +873,82 @@ async fn an_inactive_saved_header_still_identifies_its_parent() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn interrupted_detector_comparison_uses_only_links_to_the_saved_block() -> anyhow::Result<()>
-{
-    use std::sync::Mutex;
+async fn only_real_work_settles_a_testnet4_block() -> anyhow::Result<()> {
+    use std::{sync::Mutex, time::Duration};
 
-    use via_btc_client::client::{DetectorWindow, HeaderUpdate};
-    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
-    use zksync_types::btc_block::ReplacedBlock;
+    use bitcoin::CompactTarget;
+    use via_btc_client::traits::BitcoinOps;
+
+    const REAL: u32 = 0x1a01_7660;
+    const CHEAP: u32 = 0x1d00_ffff;
+
+    fn mine(chain: &mut Chain, height: u32, bits: u32) {
+        let hash = chain.block(height, bits, vec![]);
+        let (_, mut block) = chain.blocks.remove(&hash).unwrap();
+        block.header.bits = CompactTarget::from_consensus(bits);
+        chain.canonical.insert(height, block.block_hash());
+        chain.blocks.insert(block.block_hash(), (height, block));
+    }
 
     let mut chain = Chain::default();
-    for height in 1..=4 {
-        chain.block(height, 0, vec![]);
+    for (height, bits) in (1..).zip([REAL, REAL, REAL, CHEAP, CHEAP, REAL, CHEAP, CHEAP]) {
+        mine(&mut chain, height, bits);
     }
-    let saved = chain.checkpoint(4);
-    let rows = (1..=4).map(|h| (i64::from(h), chain.canonical[&h].to_string())).collect::<Vec<_>>();
-    let source = Arc::new(Mutex::new(chain));
-    let live = source.clone();
-    let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
-        live.lock().unwrap().answer(&request)
-    })?;
-    let client = regtest_client(&server.url("detector"));
-    let config = ViaReorgDetectorConfig::for_tests();
-    let mut window = DetectorWindow::default();
-    let initial = window.check(&client, &config, 1..=4, &rows, Some(saved)).await?;
-    assert!(matches!(initial, HeaderUpdate::Append(blocks) if blocks.is_empty()));
-    let other = {
-        let mut chain = source.lock().unwrap();
-        chain.block(3, 10, vec![]);
-        chain.block(4, 10, vec![]);
-        let other = chain.checkpoint(4);
-        chain.canonical.remove(&4);
-        other
-    };
-    let cold = DetectorWindow::default()
-        .check(&client, &config, 1..=4, &rows, Some(saved))
-        .await
-        .err()
-        .expect("The inactive saved header and active successor disagree at height 3");
-    assert_eq!(cold.downcast::<ReplacedBlock>()?.0, saved.block);
-    for checkpoint in [other, saved] {
-        let error = window
-            .check(&client, &config, 3..=4, &[], Some(checkpoint))
-            .await
-            .err()
-            .expect("the tip is unavailable");
-        let lost = error.downcast_ref::<ReplacedBlock>().map(|r| r.0);
-        assert_eq!(lost, (checkpoint == saved).then_some(saved.block), "{error:#}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_malformed_detector_row_cannot_establish_or_hide_a_replacement() -> anyhow::Result<()> {
-    use std::sync::Mutex;
-
-    use via_btc_client::client::DetectorWindow;
-    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
-    use zksync_types::btc_block::ReplacedBlock;
-
-    use crate::bitcoin_rpc::BitcoinRpcServer;
-
-    let mut chain = Chain::default();
-    chain.block(1, 0, vec![]);
-    let saved = chain.checkpoint(1);
-    let state = Arc::new(Mutex::new(chain));
+    let state = Arc::new(Mutex::new((chain, Vec::<String>::new())));
     let source = state.clone();
-    let server =
-        BitcoinRpcServer::new(None, false, move |_, req| source.lock().unwrap().answer(&req))?;
-    let client = regtest_client(&server.url("detector"));
-    let mut window = DetectorWindow::default();
-    let config = ViaReorgDetectorConfig::for_tests();
-    let rows = [(1, "invalid".to_owned())];
-    for changed in [false, true] {
-        if changed {
-            state.lock().unwrap().block(1, 7, vec![]);
+    let server = crate::bitcoin_rpc::BitcoinRpcServer::new(None, false, move |_, request| {
+        let (chain, calls) = &mut *source.lock().unwrap();
+        calls.push(request["method"].as_str().unwrap().into());
+        if request["method"] == "getblockhash" && request["params"][0] == 0 {
+            return json!(genesis_block(Network::Testnet4).block_hash());
         }
-        let Err(error) = window.check(&client, &config, 1..=1, &rows, Some(saved)).await else {
-            anyhow::bail!("Malformed detector data authorized a header update");
-        };
-        assert_eq!(error.is::<ReplacedBlock>(), changed, "{error:#}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn detector_cannot_join_new_headers_from_different_branches() -> anyhow::Result<()> {
-    use std::sync::Mutex;
-
-    use via_btc_client::client::{DetectorWindow, HeaderUpdate};
-    use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
-
-    use crate::bitcoin_rpc::BitcoinRpcServer;
-
-    let mut chain = Chain::default();
-    for height in 1..=5 {
-        chain.block(height, 0, vec![]);
-    }
-    let saved = chain.checkpoint(3);
-    let rows = [(3, saved.block.hash.to_string())];
-    let stale = chain.canonical[&4];
-    let source = Arc::new(Mutex::new(chain));
-    let live = source.clone();
-    let server = BitcoinRpcServer::new(None, false, move |_, request| {
-        let mut chain = live.lock().unwrap();
-        let reply = chain.answer(&request);
-        if request["method"] == "getblockheader"
-            && reply["height"] == 3
-            && chain.canonical[&4] == stale
-        {
-            for height in 4..=6 {
-                chain.block(height, 1, vec![]);
-            }
-        }
-        reply
+        chain.answer(&request)
     })?;
-    let client = regtest_client(&server.url("detector"));
-    let config = ViaReorgDetectorConfig::for_tests();
-    let mut window = DetectorWindow::default();
-    // The old reply names 4A. A later active block 5B cannot be appended to it.
-    assert!(matches!(window.check(&client, &config, 1..=3, &rows, Some(saved)).await, Err(err)
-        if !err.is::<zksync_types::btc_block::ReplacedBlock>()));
-    let HeaderUpdate::Append(blocks) =
-        window.check(&client, &config, 1..=3, &rows, Some(saved)).await?
-    else {
-        anyhow::bail!("A fork above the saved block displaced it");
+    let config = |network: &str| ViaBtcClientConfig {
+        network: network.into(),
+        ..ViaBtcClientConfig::for_tests()
     };
-    let chain = source.lock().unwrap();
-    assert_eq!(blocks, (4..=6).map(|h| (i64::from(h), chain.canonical[&h])).collect::<Vec<_>>());
+    let connect =
+        |network| BitcoinClient::new(&server.url("head"), NodeAuth::None, config(network));
+    let block = |height| state.lock().unwrap().0.checkpoint(height);
+    let calls = || std::mem::take(&mut state.lock().unwrap().1);
+
+    // A typo in the network name must not turn every cheap block into a confirmation.
+    let error = connect("tesnet4")?.with_confirmations(2).head(Duration::ZERO).await.unwrap_err();
+    assert!(error.to_string().contains("configured network"), "{error:#}");
+    assert!(connect("testnet4")?.head(Duration::ZERO).await.is_err());
+
+    let client = connect("testnet4")?.with_confirmations(12);
+    let head = client.head(Duration::ZERO).await?;
+    assert_eq!((head.tip(), head.settled()), (block(8).block, block(2).block));
+    assert!(head.is_at(block(2)) && !head.is_at(block(1)) && !head.is_at(block(3)));
+    let mut waiting = block(2);
+    waiting.required = Some(block(7).block);
+    assert!(head.is_at(waiting));
+
+    // One more cheap block costs two requests and settles nothing.
+    mine(&mut state.lock().unwrap().0, 9, CHEAP);
+    calls();
+    let another = connect("testnet4")?.sharing_head_with(&client);
+    assert_eq!(another.head(Duration::from_secs(60)).await?.tip(), head.tip());
+    assert_eq!(calls(), Vec::<String>::new());
+    let head = another.head(Duration::ZERO).await?;
+    assert_eq!((head.tip(), head.settled()), (block(9).block, block(2).block));
+    assert_eq!(calls(), ["getbestblockhash", "getblockheader"]);
+
+    // A real block replaces three cheap ones, including the proposal that a saved position relied on.
+    {
+        let chain = &mut state.lock().unwrap().0;
+        chain.canonical.retain(|height, _| *height < 7);
+        mine(chain, 7, REAL);
+    }
+    let head = client.head(Duration::ZERO).await?;
+    assert_eq!((head.tip(), head.settled()), (block(7).block, block(5).block));
+    waiting.block = block(5).block;
+    assert!(!head.is_at(waiting));
+
+    // The last answer is still in memory, but it may not stand in for a missing one.
+    state.lock().unwrap().0.canonical.insert(7, BlockHash::all_zeros());
+    assert!(client.head(Duration::ZERO).await.is_err());
     Ok(())
 }

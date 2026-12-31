@@ -137,9 +137,10 @@ Under `[via_verifier]` in [`etc/env/base/via_verifier.toml`](../etc/env/base/via
 | `coordinator_public_key` | Empty; before enabling, set the coordinator's exact configured verifier public key |
 | `withdrawal_fulfillment_confirmations` | Unset; fulfillment stays off until an explicitly approved positive depth is supplied |
 
-No positive fulfillment depth has been selected here. This setting is independent of the watcher's ingestion cutoff;
-setting it does not enable signing. Conversely, enabling signing does not select a fulfillment policy. Disabled signing
-does not disable the verifier's withdrawal observation or wallet-boundary checks.
+No positive fulfillment depth has been selected here. The verifier counts it from the last block it has read, so 1 means
+a payment is final once its settled block is read. Setting it does not enable signing. Conversely, enabling signing does
+not select a fulfillment policy. Disabled signing does not disable the verifier's withdrawal observation or
+wallet-boundary checks.
 
 All participants must agree on the ordered, unique verifier public-key list, coordinator identity, Bitcoin network,
 chain ID, bridge script and taproot tweak. The coordinator's configured private key must derive its configured public
@@ -192,15 +193,15 @@ block hash. Writers validate observed hashes against the locally accepted Bitcoi
 unknown provenance cannot be upgraded by a duplicate proof or a later vote. Legacy and in-flight-at-migration rows
 without this coverage cannot authorize withdrawals and require historical reconstruction before activation. A fork that
 reaches a saved proof, vote or later proposal dependency stops the reader. The recovery marker blocks withdrawal
-admission. The reverter preserves votes, proofs, observations, signed attempts and holds. It may discard unread headers
-beyond all consumed evidence when no batch is affected and the saved chain still matches. See the
+admission. Votes, proofs, observations, signed attempts and holds stay as they are. See the
 [read-only checks](../docs/via_guides/reorg.md#read-only-checks).
 
 The signer rechecks the scan position and wallets before submitting a nonce or share. The voter checks the Bitcoin
 chain, scan position, wallets and proof link before sending the commit and again before revealing its vote. A proof
 replacement can stop the reveal even after the commit is mined. The voter holds the reader lock through the reveal
-request. Both roles use the last eligible block, `tip - block_confirmations`. A rotation can still be waiting for
-confirmations. A rotation or recovery marker cannot recall a message already handed to the network.
+request. Both roles act only while the saved position is the [settled
+block](../docs/via_guides/reorg.md#which-blocks-count). A rotation can still be waiting to settle. A rotation or
+recovery marker cannot recall a message already handed to the network.
 
 When a proof is missing, the reader can still record payments and hold the funds. While the
 [temporary payment position](../docs/via_guides/reorg.md#verifier-progress-and-proof-gap-pause) exists, the verifier

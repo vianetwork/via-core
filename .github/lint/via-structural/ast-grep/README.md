@@ -10,9 +10,6 @@ ast-grep provides fast, structural (tree-sitter based) pattern matching on Rust 
 
 | Rule File                    | ID                            | Purpose                                                                 | Status    |
 |------------------------------|-------------------------------|-------------------------------------------------------------------------|-----------|
-| `reorg-ordering.yml`         | `via-reorg-buffer-unordered`  | Flags `buffer_unordered` inside reorg detector crates. Results lose request order. | Advisory  |
-| `via-reorg-height-association-required.yml` | `via-reorg-height-association-required` | Targets common dangerous zip patterns after async fetches in reorg detectors (range zips, `.iter().zip`, `.into_iter().zip`, `.iter_mut().zip`). Includes suppression guidance (`// height-order-guaranteed`). Best used together with `via-reorg-buffer-unordered`. | Advisory |
-| `via-reorg-empty-l1-blocks-nonfatal.yml` | `via-reorg-empty-l1-blocks-nonfatal` | Flags fatal `get_last_l1_block()` empty-table handling in reorg detectors. Empty `via_l1_blocks` is a valid bootstrap / inconclusive state and should lazy-bootstrap or return successfully. | Advisory |
 | `via-da-batch-before-proof.yml` | `via-da-batch-before-proof` | Flags calls to `dispatch_real_proofs` in the DA dispatcher. Advisory heuristic for batch-before-proof ordering. Requires scoping and review. | Candidate / Advisory |
 | `via-avoid-duplicate-export.yml` | `via-avoid-duplicate-export` | Flags `pub use $B::$C` when `pub mod $B` is declared in the same file. Prevents unnecessary public API duplication and multiple canonical paths to the same item. | Advisory |
 
@@ -74,7 +71,7 @@ The `-p` / `--pattern` form (with `-r` for rewrite) is the quickest for one-off 
 
 ### Realistic Rust example — adding error context to fetch calls
 
-Both reorg detectors contain call sites like:
+Suppose two crates contain call sites like:
 
 ```rust
 let blocks = self
@@ -89,16 +86,16 @@ ast-grep run \
   -p 'self.fetch_blocks($FROM, $TO).await?' \
   -r 'self.fetch_blocks($FROM, $TO).await.with_context(|| format!("failed to fetch L1 blocks {}-{}", $FROM, $TO))?' \
   --lang rust \
-  core/node/via_main_node_reorg_detector/src/lib.rs \
-  via_verifier/node/via_reorg_detector/src/lib.rs
+  core/node/<crate>/src/lib.rs \
+  via_verifier/node/<crate>/src/lib.rs
 ```
 
-**Tested note**: The pattern and rewrite above were run against the current detector sources. The structural matcher successfully handled both single-line and multi-line call sites and correctly substituted the metavariables.
+**Tested note**: The structural matcher handled both single-line and multi-line call sites and correctly substituted the metavariables.
 
 ### Practical notes from testing
 
 - Multi-line call chains are collapsed into single lines. Run `zkstack dev fmt` (or rustfmt) afterward.
-- Rewrites using `.with_context(...)` require `use anyhow::Context;` in scope (already present in the reorg detectors).
+- Rewrites using `.with_context(...)` require `use anyhow::Context;` in scope.
 - The direct `-r` / replacement string form is convenient for exploration but easy to get slightly wrong on complex expressions. For any rewrite you actually intend to keep, use a rule file instead.
 
 ### Using a rewrite rule file (preferred for real changes)
@@ -153,16 +150,7 @@ candidate → fixture-tested → repo sweep + false-positive review → active (
 
 ## Fixtures
 
-Good and bad examples live under `fixtures/`:
-
-```text
-fixtures/
-  reorg/
-    zip_bad.rs     # positional zip after unordered fetch on height data
-    zip_good.rs    # explicit height-based re-association (HashMap or equivalent)
-    empty_l1_blocks_bad.rs   # fatal empty-table handling during detector bootstrap
-    empty_l1_blocks_good.rs  # lazy-bootstrap / inconclusive empty-table handling
-```
+Keep good and bad examples under `fixtures/<area>/`.
 
 When adding or changing a rule, add or update the corresponding fixtures.
 
@@ -176,20 +164,9 @@ Example (from current `sgconfig.yml`):
 
 ```yaml
 rules:
-  - include: "via-reorg-buffer-unordered"
+  - include: "via-da-batch-before-proof"
     glob:
-      - "core/node/via_main_node_reorg_detector/**/*.rs"
-      - "via_verifier/node/via_reorg_detector/**/*.rs"
-
-  - include: "via-reorg-height-association-required"
-    glob:
-      - "core/node/via_main_node_reorg_detector/**/*.rs"
-      - "via_verifier/node/via_reorg_detector/**/*.rs"
-
-  - include: "via-reorg-empty-l1-blocks-nonfatal"
-    glob:
-      - "core/node/via_main_node_reorg_detector/**/*.rs"
-      - "via_verifier/node/via_reorg_detector/**/*.rs"
+      - "core/node/via_da_dispatcher/**/*.rs"
 ```
 
 **Guideline for new rules:**

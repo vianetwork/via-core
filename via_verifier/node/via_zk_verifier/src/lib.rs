@@ -17,12 +17,11 @@ use via_da_client::{pubdata::Pubdata, types::L2_BOOTLOADER_CONTRACT_ADDR};
 use via_da_dispatcher_lib::blob::find_wrapped_proof;
 use via_verification::{decode_prove_batch_data, verify_proof, ProveBatchData};
 use via_verifier_dal::{
-    via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
-    Connection, ConnectionPool, Verifier, VerifierDal,
+    via_indexer_dal::BTC_WATCH_OWNER, Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_state::sync::ViaState;
 use via_verifier_types::protocol_version::check_if_supported_sequencer_version;
-use zksync_config::{ViaBtcWatchConfig, ViaVerifierConfig};
+use zksync_config::ViaVerifierConfig;
 use zksync_da_client::{types::InclusionData, DataAvailabilityClient};
 use zksync_object_store::{ObjectStore, ObjectStoreError};
 use zksync_types::{protocol_version::ProtocolSemanticVersion, ProtocolVersionId, H160, H256};
@@ -58,10 +57,9 @@ impl ViaVerifier {
         pool: ConnectionPool<Verifier>,
         da_client: Box<dyn DataAvailabilityClient>,
         btc_client: Arc<BitcoinClient>,
-        via_btc_watch_config: ViaBtcWatchConfig,
         blob_store: Arc<dyn ObjectStore>,
     ) -> anyhow::Result<Self> {
-        let state = ViaState::new(btc_client, via_btc_watch_config);
+        let state = ViaState::new(btc_client);
 
         Ok(Self {
             config: config.clone(),
@@ -100,8 +98,6 @@ impl ViaVerifier {
                         .map_or(NoVerdictReason::Unclassified, |nv| nv.reason);
                     METRICS.non_verdicts[&reason].inc();
                     tracing::error!("Failed to process via_zk_verifier: {err:#}");
-                    drop(storage);
-                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -129,10 +125,12 @@ impl ViaVerifier {
             result = report_watermarks(storage) => result?,
         };
 
-        let Some(checkpoint) = self.state.synchronized_checkpoint_until(storage, &mut stop).await?
-        else {
-            return Ok(());
+        let checkpoint = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = self.state.synchronized_checkpoint(storage) => result?,
         };
+        let Some(checkpoint) = checkpoint else { return Ok(()) };
         let pending = async {
             let wallets = storage.via_indexer_dal().wallets_at(checkpoint.block.height).await?;
             wallets.is_valid_verifier_address(self.config.wallet_address()?)?;
@@ -184,12 +182,11 @@ impl ViaVerifier {
 
             let write = async {
                 if owner.via_indexer_dal().ready_watch_checkpoint().await? != Some(checkpoint)
-                    || !self.state.is_caught_up(checkpoint).await?
+                    || !self.state.is_current(checkpoint).await?
                 {
                     return Ok::<_, anyhow::Error>(false);
                 }
                 // A verdict can wait on deposit or vote locks after the proof check.
-                // Keep the watch owner while undoing stale writes and recording a replacement.
                 let mut staged = owner.start_transaction().await?;
                 let approved = record_approval(
                     &mut staged,
@@ -201,7 +198,7 @@ impl ViaVerifier {
                     wallets.verifiers.len(),
                 )
                 .await?;
-                if !approved || !self.state.is_caught_up(checkpoint).await? {
+                if !approved || !self.state.is_current(checkpoint).await? {
                     return Ok(false);
                 }
                 staged.commit().await?;
@@ -212,12 +209,6 @@ impl ViaVerifier {
                 result = write => result,
                 _ = &mut stop => return Ok(()),
             };
-            if let Some(zksync_types::btc_block::ReplacedBlock(block)) =
-                result.as_ref().err().and_then(|error| error.downcast_ref())
-            {
-                ViaIndexerDal::commit_displacement(owner, *block).await?;
-                return result.map(|_| ());
-            }
             let committed = result?;
             owner.commit().await?;
             if committed {

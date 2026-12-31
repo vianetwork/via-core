@@ -15,17 +15,13 @@ use via_musig2::{
     Signer,
 };
 use via_verifier_dal::{
-    via_indexer_dal::ViaIndexerDal, withdrawals_dal::WithdrawalAttemptState, Connection,
-    ConnectionPool, Verifier, VerifierDal,
+    withdrawals_dal::WithdrawalAttemptState, Connection, ConnectionPool, Verifier, VerifierDal,
 };
 use via_verifier_state::sync::ViaState;
 use via_verifier_types::withdrawal::WithdrawalRequest;
 use via_withdrawal_client::client::WithdrawalClient;
-use zksync_config::{
-    configs::{
-        via_bridge::ViaBridgeConfig, via_verifier::ViaVerifierConfig, via_wallets::ViaWallet,
-    },
-    ViaBtcWatchConfig,
+use zksync_config::configs::{
+    via_bridge::ViaBridgeConfig, via_verifier::ViaVerifierConfig, via_wallets::ViaWallet,
 };
 use zksync_types::via_roles::ViaNodeRole;
 
@@ -88,7 +84,6 @@ impl ViaWithdrawalVerifier {
         btc_client: Arc<dyn BitcoinOps>,
         withdrawal_client: WithdrawalClient,
         via_bridge_config: ViaBridgeConfig,
-        via_btc_watch_config: ViaBtcWatchConfig,
     ) -> anyhow::Result<Self> {
         if verifier_config.withdrawal_signing_enabled {
             PublicKey::from_str(&verifier_config.coordinator_public_key)?;
@@ -110,7 +105,7 @@ impl ViaWithdrawalVerifier {
             Arc::new(TransactionBuilder::new(btc_client.clone())?),
             withdrawal_client,
         );
-        let state = ViaState::new(btc_client.clone(), via_btc_watch_config);
+        let state = ViaState::new(btc_client.clone());
         Ok(Self {
             verifier_config,
             wallet,
@@ -157,7 +152,6 @@ impl ViaWithdrawalVerifier {
             if let Err(error) = self.iteration(&mut owner, &wallet).await {
                 crate::metrics::METRICS.errors.inc();
                 tracing::error!("Withdrawal signing deferred: {error:#}");
-                ViaIndexerDal::retry_displacement(&pool, error, timer.period(), stop.changed()).await?;
             }
         }
         self.live = None;
@@ -222,7 +216,7 @@ impl ViaWithdrawalVerifier {
             );
             self.check_wallets(&mut tx, saved.block.height).await?;
             anyhow::ensure!(
-                self.state.is_caught_up(saved).await?,
+                self.state.is_current(saved).await?,
                 "Bitcoin reader fell behind before withdrawal submission"
             );
             // Hold the invalidation lock through the bounded request so a rollback cannot overtake the send.
@@ -250,13 +244,12 @@ impl ViaWithdrawalVerifier {
         .await;
         // The signer keeps this connection between polls. Release the admission locks on failure too.
         if let Err(error) = checked {
-            // Release the wallet and shared invalidation locks before taking reader ownership.
-            if let Err(rollback) = tx.rollback().await {
-                return Err(error
-                    .context(rollback)
-                    .context("Releasing withdrawal submission locks"));
-            }
-            return owner.via_indexer_dal().retain_displacement(Err(error)).await;
+            return Err(match tx.rollback().await {
+                Ok(()) => error,
+                Err(rollback) => {
+                    error.context(rollback).context("Releasing withdrawal submission locks")
+                }
+            });
         }
         tx.commit().await?;
         Ok(())
@@ -404,10 +397,6 @@ impl ViaWithdrawalVerifier {
                 }
                 .await;
                 if let Err(error) = recovered {
-                    // Retry a failed stop write even if Bitcoin switches back before the next poll.
-                    if error.is::<zksync_types::btc_block::ReplacedBlock>() {
-                        return Err(error);
-                    }
                     Self::check_owner(owner, wallet).await?;
                     crate::metrics::METRICS.errors.inc();
                     tracing::error!(round = %hex::encode(&record.round_id), "Withdrawal recovery deferred: {error:#}");

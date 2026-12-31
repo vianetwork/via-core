@@ -49,6 +49,7 @@ async fn resume_or_bootstrap(
     let (state, position) =
         ViaBootstrap::new(client.clone(), genesis).process_bootstrap_messages().await?;
     tx.via_indexer_dal().init_from_bootstrap(MODULE, &state, position).await?;
+    tx.via_l1_block_dal().save_l1_blocks(&[position.block]).await?;
     client.confirm_checkpoint(position).await?;
     tx.commit().await?;
     Ok(state.wallets)

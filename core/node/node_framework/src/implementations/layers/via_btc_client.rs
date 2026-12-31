@@ -17,6 +17,7 @@ pub struct BtcClientLayer {
     secrets: ViaL1Secrets,
     wallets: ViaWallets,
     bridge_address: Option<String>,
+    confirmations: Option<u32>,
     component: &'static str,
 }
 
@@ -38,8 +39,15 @@ impl BtcClientLayer {
             secrets,
             wallets,
             bridge_address,
+            confirmations: None,
             component: "client",
         }
+    }
+
+    /// Required for every process that acts on Bitcoin. Payment history only displays blocks.
+    pub fn with_confirmations(mut self, confirmations: u32) -> Self {
+        self.confirmations = Some(confirmations);
+        self
     }
 
     pub fn with_component(mut self, component: &'static str) -> Self {
@@ -58,35 +66,38 @@ impl WiringLayer for BtcClientLayer {
     }
 
     async fn wire(self, _: Self::Input) -> Result<Self::Output, WiringError> {
-        let client = |wallet: Option<String>| {
-            let url = match wallet {
-                Some(wallet) => self
-                    .via_btc_client
-                    .rpc_url(self.secrets.rpc_url.expose_str().to_string(), wallet),
-                None => self.secrets.rpc_url.expose_str().to_string(),
-            };
+        let connect = |url: String| {
             BitcoinClient::new_with_component(
                 &url,
                 self.secrets.auth_node(),
                 self.via_btc_client.clone(),
                 self.component,
             )
-            .map(Arc::new)
             .map_err(|err| WiringError::Internal(err.into()))
         };
-        let mut btc_client_resource = BtcClientResource::new(client(None)?);
+        let mut default = connect(self.secrets.rpc_url.expose_str().to_string())?;
+        if let Some(confirmations) = self.confirmations {
+            default = default.with_confirmations(confirmations);
+        }
+        let default = Arc::new(default);
+        let client = |wallet: String| {
+            let url =
+                self.via_btc_client.rpc_url(self.secrets.rpc_url.expose_str().to_string(), wallet);
+            Ok::<_, WiringError>(Arc::new(connect(url)?.sharing_head_with(&default)))
+        };
+        let mut btc_client_resource = BtcClientResource::new(default.clone());
         if let Some(wallet) = self.wallets.btc_sender {
-            btc_client_resource.sender_observer = client(Some(wallet.address.clone()))
+            btc_client_resource.sender_observer = client(wallet.address.clone())
                 .inspect_err(|_| tracing::warn!("Cannot initialize the inscription observer client"))
                 .ok();
             btc_client_resource =
-                btc_client_resource.with_btc_sender(client(Some(wallet.address))?);
+                btc_client_resource.with_btc_sender(client(wallet.address)?);
         }
         if let Some(wallet) = self.wallets.vote_operator {
-            btc_client_resource = btc_client_resource.with_verifier(client(Some(wallet.address))?);
+            btc_client_resource = btc_client_resource.with_verifier(client(wallet.address)?);
         }
         if let Some(address) = self.bridge_address {
-            btc_client_resource = btc_client_resource.with_bridge(client(Some(address))?);
+            btc_client_resource = btc_client_resource.with_bridge(client(address)?);
         }
 
         Ok(Output {

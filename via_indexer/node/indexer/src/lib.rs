@@ -157,7 +157,7 @@ impl L1Indexer {
         limit: u32,
     ) -> anyhow::Result<(ScanCheckpoint, bool)> {
         let tip = start.tip;
-        let end = start.end_height(0, limit);
+        let end = tip.min(saved.block.height.saturating_add(limit));
         if end == saved.block.height {
             return Ok((saved, false));
         }
@@ -167,7 +167,7 @@ impl L1Indexer {
             .scan(start, end, UpgradeScanMode::Ignore)
             .await?;
         let next = message_processors::store_scan(transaction, saved, scan).await?;
-        self.bootstrap.client.confirm_progress(Some(saved), next, 0).await?;
+        self.bootstrap.client.confirm_progress(Some(saved), next).await?;
         Ok((next, next.block.height < tip))
     }
 }

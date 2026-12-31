@@ -1,52 +1,33 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use via_btc_client::traits::BitcoinOps;
+use via_btc_client::{client::HEAD_MAX_AGE, traits::BitcoinOps};
 use via_verifier_dal::{Connection, Verifier, VerifierDal};
-use zksync_config::ViaBtcWatchConfig;
 use zksync_types::btc_block::ScanCheckpoint;
 
 #[derive(Debug, Clone)]
 pub struct ViaState {
     btc_client: Arc<dyn BitcoinOps>,
-    confirmations: u64,
 }
 
 impl ViaState {
-    pub fn new(btc_client: Arc<dyn BitcoinOps>, config: ViaBtcWatchConfig) -> Self {
-        Self { btc_client, confirmations: config.block_confirmations }
+    pub fn new(btc_client: Arc<dyn BitcoinOps>) -> Self {
+        Self { btc_client }
     }
 
-    /// Callers holding database locks must roll back staged writes before saving a replacement.
-    pub async fn is_caught_up(&self, saved: ScanCheckpoint) -> anyhow::Result<bool> {
-        let tip = self.btc_client.verified_tip(saved).await?;
-        Ok(saved.is_caught_up(tip, self.confirmations))
+    /// Ask Bitcoin again right before a signature, a saved verdict or a broadcast.
+    /// A mismatch only means waiting. The reader decides whether a block was replaced.
+    pub async fn is_current(&self, saved: ScanCheckpoint) -> anyhow::Result<bool> {
+        Ok(self.btc_client.head(Duration::ZERO).await?.is_at(saved))
     }
 
-    /// The caller can recheck the same position after slow proof or network work.
+    /// The saved position when work may start from it. The caller checks it again before acting.
     pub async fn synchronized_checkpoint(
         &self,
         storage: &mut Connection<'_, Verifier>,
     ) -> anyhow::Result<Option<ScanCheckpoint>> {
-        self.synchronized_checkpoint_until(storage, std::future::pending::<()>()).await
-    }
-
-    /// Shutdown may interrupt reads, but confirmed displacement must survive restart.
-    pub async fn synchronized_checkpoint_until(
-        &self,
-        storage: &mut Connection<'_, Verifier>,
-        stop: impl std::future::Future,
-    ) -> anyhow::Result<Option<ScanCheckpoint>> {
-        let check = async {
-            let Some(saved) = storage.via_indexer_dal().ready_watch_checkpoint().await? else {
-                return Ok(None);
-            };
-            Ok(self.is_caught_up(saved).await?.then_some(saved))
+        let Some(saved) = storage.via_indexer_dal().ready_watch_checkpoint().await? else {
+            return Ok(None);
         };
-        let result = tokio::select! {
-            biased;
-            result = check => result,
-            _ = stop => return Ok(None),
-        };
-        storage.via_indexer_dal().retain_displacement(result).await
+        Ok(self.btc_client.head(HEAD_MAX_AGE).await?.is_at(saved).then_some(saved))
     }
 }

@@ -11955,7 +11955,6 @@ dependencies = [
  "tracing",
  "via_btc_client",
  "via_consensus",
- "via_main_node_reorg_detector",
  "via_node_storage_init",
  "via_test_utils",
  "vise",
@@ -12250,23 +12249,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "via_main_node_reorg_detector"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bitcoin",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "via_btc_client",
- "vise",
- "zksync_config",
- "zksync_dal",
- "zksync_types",
-]
-
-[[package]]
 name = "via_mempool"
 version = "0.1.0"
 dependencies = [
@@ -12460,29 +12442,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "via_verifier_block_reverter"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bitcoin",
- "futures 0.3.31",
- "sqlx",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "via_btc_client",
- "via_consensus",
- "via_verifier_dal",
- "via_verifier_types",
- "vise",
- "zksync_config",
- "zksync_dal",
- "zksync_db_connection",
- "zksync_types",
-]
-
-[[package]]
 name = "via_verifier_btc_sender"
 version = "0.1.0"
 dependencies = [
@@ -12523,7 +12482,6 @@ dependencies = [
  "via_consensus",
  "via_musig2",
  "via_test_utils",
- "via_verifier_block_reverter",
  "via_verifier_dal",
  "via_verifier_types",
  "vise",
@@ -12592,25 +12550,6 @@ dependencies = [
  "via_verifier_types",
  "zksync_basic_types",
  "zksync_db_connection",
- "zksync_types",
-]
-
-[[package]]
-name = "via_verifier_reorg_detector"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bitcoin",
- "serde_json",
- "sqlx",
- "tokio",
- "tracing",
- "via_btc_client",
- "via_test_utils",
- "via_verifier_block_reverter",
- "via_verifier_dal",
- "vise",
- "zksync_config",
  "zksync_types",
 ]
 
@@ -14889,16 +14828,13 @@ dependencies = [
  "via_fee_model",
  "via_indexer",
  "via_indexer_dal",
- "via_main_node_reorg_detector",
  "via_musig2",
  "via_node_storage_init",
  "via_state_keeper",
- "via_verifier_block_reverter",
  "via_verifier_btc_sender",
  "via_verifier_btc_watch",
  "via_verifier_coordinator",
  "via_verifier_dal",
- "via_verifier_reorg_detector",
  "via_verifier_storage_init",
  "via_withdrawal_client",
  "via_zk_verifier",

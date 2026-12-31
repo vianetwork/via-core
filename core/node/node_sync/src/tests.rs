@@ -312,7 +312,7 @@ async fn via_sync_only_reports_committed_deposits_after_recovery_and_restart() -
         let sender = sender.with_bitcoin_reader(pool.clone());
         sender.push_actions(actions.clone()).await?;
         if stop_after_queue {
-            store.via_l1_block_dal().insert_reorg_metadata(5, 0).await?;
+            store.via_l1_block_dal().record_stop(5).await?;
         }
         let keeper = StateKeeperHandles::with_source(
             pool.clone(),
@@ -353,8 +353,8 @@ async fn via_sync_only_reports_committed_deposits_after_recovery_and_restart() -
             Some(H256::from_low_u64_be(7).as_bytes())
         );
         if stop_after_queue {
-            // Simulate recovery of headers above the watch, then reopen the unfinished batch.
-            store.via_l1_block_dal().delete_l1_reorg(4).await?;
+            // Simulate an operator's reconciliation, then reopen the unfinished batch.
+            sqlx::query("DELETE FROM via_l1_reorg").execute(store.conn()).await?;
         }
     }
     Ok(())

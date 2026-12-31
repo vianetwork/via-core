@@ -90,17 +90,13 @@ fn exported_metrics() -> String {
 }
 
 #[tokio::test]
-async fn hash_window_runs_in_parallel_while_health_and_metrics_stay_responsive() {
+async fn requests_run_in_parallel_while_health_and_metrics_stay_responsive() {
     let mut server = RpcServer::new().await;
-    let client = BitcoinClient::new_with_component(
-        &server.url,
-        NodeAuth::None,
-        ViaBtcClientConfig::for_tests(),
-        "window_test",
-    )
-    .unwrap();
+    let client = BitcoinRpcClient::new(&server.url, NodeAuth::None, "parallel_test").unwrap();
     let started = Instant::now();
-    let fetch = tokio::spawn(async move { client.fetch_hashes(100..=101, 2, |_, _| {}).await });
+    let fetch = tokio::spawn(async move {
+        tokio::try_join!(client.get_block_hash(100), client.get_block_hash(101))
+    });
     let first = server.next().await;
     let second = server.next().await;
     for (_, headers, request) in [&first, &second] {
@@ -117,15 +113,15 @@ async fn hash_window_runs_in_parallel_while_health_and_metrics_stay_responsive()
     assert!(!fetch.is_finished());
     assert!(started.elapsed() < Duration::from_secs(2));
 
-    // Later request completes first. Public result stays height ordered.
+    // The later request completes first.
     let hash = |height: u8| BlockHash::from_byte_array([height; 32]);
     let second_height = second.2["params"][0].as_u64().unwrap() as u8;
     respond(second, json!(hash(second_height)), Value::Null).await;
     let first_height = first.2["params"][0].as_u64().unwrap() as u8;
     respond(first, json!(hash(first_height)), Value::Null).await;
-    assert_eq!(fetch.await.unwrap().unwrap(), vec![(100, hash(100)), (101, hash(101))]);
+    assert_eq!(fetch.await.unwrap().unwrap(), (hash(100), hash(101)));
     let metrics = exported_metrics();
-    assert!(metrics.contains("via_btc_client_rpc_duration_seconds_count{method=\"getblockhash\",component=\"window_test\"} 2"));
+    assert!(metrics.contains("via_btc_client_rpc_duration_seconds_count{method=\"getblockhash\",component=\"parallel_test\"} 2"));
     for bucket in ["0.001", "30.0"] {
         assert!(metrics.lines().any(|line| {
             line.starts_with("via_btc_client_rpc_duration_seconds_bucket{")

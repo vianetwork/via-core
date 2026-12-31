@@ -17,9 +17,7 @@ use zksync_node_framework::{
         via_verifier::{
             coordinator_api::ViaCoordinatorApiLayer, verifier::ViaWithdrawalVerifierLayer,
         },
-        via_verifier_block_reverter::VerifierBlockReverterLayer,
         via_verifier_btc_watch::VerifierBtcWatchLayer,
-        via_verifier_reorg_detector::ViaVerifierReorgDetectorLayer,
         via_verifier_storage_init::ViaVerifierInitLayer,
         via_zk_verification::ViaBtcProofVerificationLayer,
     },
@@ -58,7 +56,8 @@ impl ViaNodeBuilder {
             self.configs.secrets.via_l1.clone().unwrap(),
             self.configs.wallets.clone(),
             Some(self.configs.via_bridge_config.bridge_address.clone()),
-        ).with_component(if self.is_coordinator { "coordinator" } else { "verifier" }));
+        ).with_component(if self.is_coordinator { "coordinator" } else { "verifier" })
+            .with_confirmations(self.configs.via_btc_watch_config.block_confirmations));
         Ok(self)
     }
 
@@ -104,7 +103,6 @@ impl ViaNodeBuilder {
         self.node.add_layer(ViaInscriptionManagerLayer {
             sender_config: self.configs.via_btc_sender_config.clone(),
             wallet,
-            watch_confirmations: self.configs.via_btc_watch_config.block_confirmations,
         });
         Ok(self)
     }
@@ -160,7 +158,6 @@ impl ViaNodeBuilder {
             self.configs.via_bridge_config.clone(),
             self.configs.via_btc_client_config.clone(),
             self.configs.via_verifier_config.clone(),
-            self.configs.via_btc_watch_config.clone(),
             wallet,
         ));
         Ok(self)
@@ -169,14 +166,6 @@ impl ViaNodeBuilder {
     fn add_zkp_verification_layer(mut self) -> anyhow::Result<Self> {
         self.node.add_layer(ViaBtcProofVerificationLayer::new(
             self.configs.via_verifier_config.clone(),
-            self.configs.via_btc_watch_config.clone(),
-        ));
-        Ok(self)
-    }
-
-    fn add_block_reverter_layer(mut self) -> anyhow::Result<Self> {
-        self.node.add_layer(VerifierBlockReverterLayer::new(
-            self.configs.via_reorg_detector_config.clone(),
         ));
         Ok(self)
     }
@@ -191,13 +180,6 @@ impl ViaNodeBuilder {
                 .proof_verification_dev_mode,
         };
         self.node.add_layer(layer);
-        Ok(self)
-    }
-
-    fn add_reorg_detector_layer(mut self) -> anyhow::Result<Self> {
-        self.node.add_layer(ViaVerifierReorgDetectorLayer::new(
-            self.configs.via_reorg_detector_config.clone(),
-        ));
         Ok(self)
     }
 
@@ -223,8 +205,6 @@ impl ViaNodeBuilder {
             .add_prometheus_exporter_layer()?
             .add_pools_layer()?
             .add_btc_client_layer()?
-            .add_block_reverter_layer()?
-            .add_reorg_detector_layer()?
             .add_storage_initialization_layer()?
             .add_btc_sender_layer()?
             .add_btc_watcher_layer()?

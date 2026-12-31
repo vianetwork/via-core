@@ -5,6 +5,9 @@ date: 2026-10-22
 
 # Observe Bitcoin at the tip and act only behind a maturity depth
 
+> [ADR 0030](0030-count-only-real-work-above-a-block.md) replaces the testnet4 depth of 100 blocks with two blocks that
+> carry real work, and readers scan only up to the settled block.
+
 ## In short
 
 The Bitcoin reader follows the chain tip and records there only facts it can

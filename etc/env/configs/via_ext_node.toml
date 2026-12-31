@@ -90,7 +90,7 @@ use_rpc_for_fee_rate = true
 [via_btc_watch]
 # The interval in milliseconds between btc sender cycles.
 poll_interval = 5000
-# The number of L1 block to mark the inscription as finalized. 
+# Blocks required above every block this node acts on. Testnet4 has its own rule and ignores this.
 block_confirmations = 0
 # Number of blocks that we should check when restarting the service.
 btc_blocks_lag = 1000
@@ -98,9 +98,6 @@ btc_blocks_lag = 1000
 start_l1_block_number = 1
 # A mismatch stops startup. This flag cannot move a saved Bitcoin checkpoint.
 restart_indexing = false
-
-[via_reorg_detector]
-poll_interval_ms = 5000
 
 [rust]
 # `RUST_LOG` environment variable for `env_logger`
@@ -135,7 +132,6 @@ loadnext=info,\
 vm=info,\
 zksync_external_node=info,\
 zksync_snapshots_applier=debug,\
-via_main_node_reorg_detector=info,\
 """
 
 # `RUST_BACKTRACE` variable

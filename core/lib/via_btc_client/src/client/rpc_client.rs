@@ -312,6 +312,14 @@ impl BitcoinRpc for BitcoinRpcClient {
     }
 
     #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
+    async fn get_best_block_hash(&self) -> BitcoinRpcResult<BlockHash> {
+        self.retry_rpc("getbestblockhash", |client| {
+            client.get_best_block_hash().map_err(Into::into)
+        })
+        .await
+    }
+
+    #[instrument(skip(self), target = "bitcoin_client::rpc_client")]
     async fn get_block_hash(&self, height: u64) -> BitcoinRpcResult<BlockHash> {
         self.retry_rpc("getblockhash", move |client| {
             client.get_block_hash(height).map_err(Into::into)

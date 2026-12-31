@@ -156,29 +156,14 @@ reviews:
         Review for explicit height/hash comparison; never rely on Vec position, zip order, or async completion order
         unless the ordering contract is proven and tested. Consider impact on sparse via_l1_blocks rows.
 
-    - path: "core/node/via_main_node_reorg_detector/**"
+    - path: "core/lib/via_btc_client/src/client/**"
       instructions: |
-        Main-node reorg detector. Review together with via_verifier/node/via_reorg_detector when behavior overlaps.
-        Enforce explicit height/hash identity. Audit sparse rows, async fetch ordering, and Vec/zip usage.
-
-        Before adding or modifying logic here, check whether equivalent behavior exists in via_verifier/node/via_reorg_detector/.
-        Follow the root AGENTS.md → "Reuse and duplication discipline". If duplication is being introduced, it must be explicitly justified with a clear invariant or ownership boundary.
-
-    - path: "via_verifier/node/via_reorg_detector/**"
-      instructions: |
-        Verifier reorg detector. Treat as sibling of the main-node version; check both when either changes.
-        Preserve explicit height/hash identity and DB ordering assumptions.
-
-        Before adding or modifying logic here, check whether equivalent behavior exists in core/node/via_main_node_reorg_detector/.
-        Follow the root AGENTS.md → "Reuse and duplication discipline". If duplication is being introduced, it must be explicitly justified with a clear invariant or ownership boundary.
+        Shared Bitcoin position and scanner. Every actor may act only at the settled block that `head` reports.
+        Enforce explicit height/hash identity. Only a reader may record that Bitcoin replaced a saved block.
 
     - path: "core/node/node_framework/src/implementations/layers/*reorg_detector*.rs"
       instructions: |
-        Node framework reorg detector layers for base, Via main-node, and verifier wiring.
-        Changes affect detector startup and dependency injection.
-
-        When modifying these layers, consider impact on both main-node and verifier reorg detectors.
-        Follow the root AGENTS.md → "Reuse and duplication discipline" if changes affect duplicated behavior.
+        Upstream reorg detector layer. The Via binaries do not wire it.
 
     - path: "core/lib/dal/src/via_l1_block_dal.rs"
       instructions: |

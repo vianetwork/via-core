@@ -13,8 +13,11 @@ use bitcoin::{
 };
 use bitcoincore_rpc::json::{FeeRatePercentiles, GetBlockStatsResult};
 
+use zksync_types::btc_block::BitcoinBlock;
+
 use super::Inscriber;
 use crate::{
+    client::Head,
     traits::{BitcoinOps, BitcoinSigner},
     types::{self, BitcoinClientResult, InscriberContext},
 };
@@ -59,6 +62,12 @@ impl MockBitcoinOpsConfig {
     pub fn set_utxos(&mut self, utxos: Vec<(OutPoint, TxOut)>) {
         self.utxos = utxos;
     }
+}
+
+/// The mock tip is settled. Its hash repeats its height.
+pub fn mock_head(height: u8) -> Head {
+    let hash = BlockHash::from_byte_array([height; 32]);
+    Head::for_tests([BitcoinBlock { height: height.into(), hash }])
 }
 
 #[derive(Debug, Default, Clone)]
@@ -127,15 +136,13 @@ impl BitcoinOps for MockBitcoinOps {
         Ok(self.config.tx_confirmation)
     }
 
-    async fn verified_tip(
-        &self,
-        checkpoint: zksync_types::btc_block::ScanCheckpoint,
-    ) -> anyhow::Result<u64> {
-        anyhow::ensure!(
-            self.config.block_height >= u64::from(checkpoint.through().height),
-            "Bitcoin tip below saved checkpoint"
-        );
-        Ok(self.config.block_height)
+    async fn head(&self, _max_age: std::time::Duration) -> anyhow::Result<Head> {
+        Ok(mock_head(self.config.block_height.try_into()?))
+    }
+
+    async fn is_settled(&self, _txid: &Txid) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.config.reveal_missing, "Unknown transaction");
+        Ok(self.config.tx_confirmation)
     }
 
     async fn fetch_block_height(&self) -> BitcoinClientResult<u64> {
