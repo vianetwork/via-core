@@ -346,6 +346,19 @@ async fn retries_preserve_auth_and_exact_broadcast_hex() {
 }
 
 #[tokio::test]
+async fn sending_a_mined_transaction_again_succeeds_without_a_retry() {
+    let mut server = RpcServer::new().await;
+    let tx = bitcoin::constants::genesis_block(bitcoin::Network::Testnet).txdata.remove(0);
+    let client = BitcoinRpcClient::new(&server.url, NodeAuth::None, "mined_test").unwrap();
+    let hex = bitcoin::consensus::encode::serialize_hex(&tx);
+    let call = tokio::spawn(async move { client.send_raw_transaction(&hex).await });
+    let error = json!({"code": -27, "message": "Transaction outputs already in utxo set"});
+    respond(server.next().await, Value::Null, error).await;
+    let reply = timeout(Duration::from_secs(3), call).await.unwrap().unwrap();
+    assert_eq!(reply.unwrap(), tx.compute_txid());
+}
+
+#[tokio::test]
 async fn blocking_panic_is_returned_without_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -1,7 +1,9 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use bitcoin::{Address, Block, BlockHash, OutPoint, Transaction, Txid};
+use bitcoin::{
+    consensus::encode::deserialize_hex, Address, Block, BlockHash, OutPoint, Transaction, Txid,
+};
 use bitcoincore_rpc::{
     bitcoincore_rpc_json::EstimateMode,
     json::{EstimateSmartFeeResult, GetBlockStatsResult, GetMempoolInfoResult, ScanTxOutRequest},
@@ -19,6 +21,9 @@ use crate::{
 
 const RPC_MAX_RETRIES: u8 = 3;
 const RPC_RETRY_DELAY_MS: u64 = 500;
+
+// https://github.com/bitcoin/bitcoin/blob/e8e7e91a1144c378dff4da2e2a562eb0f3f2e1d6/src/rpc/protocol.h#L74
+const RPC_ALREADY_MINED: i32 = -27;
 
 const RPC_CONCURRENCY: usize = 10;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -217,9 +222,20 @@ impl BitcoinRpc for BitcoinRpcClient {
         let tx_hex = tx_hex.to_owned();
         self.retry_rpc("sendrawtransaction", move |client| {
             debug!("Sending raw transaction");
-            client
-                .send_raw_transaction(tx_hex.as_str())
-                .map_err(|e| e.into())
+            match client.send_raw_transaction(tx_hex.as_str()) {
+                // Senders repeat a transaction until the delayed reader saves its block.
+                // Its outputs already exist, so this same transaction is mined.
+                // Adapted from Fedimint's submit_transaction (same code match). This also returns the ID.
+                // https://github.com/fedimint/fedimint/blob/2e882da5eb14a1b3b7bfdf49ea30896efed7223c/fedimint-server-bitcoin-rpc/src/bitcoind.rs#L90-L100
+                Err(bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(error)))
+                    if error.code == RPC_ALREADY_MINED =>
+                {
+                    let tx: Transaction = deserialize_hex(&tx_hex)
+                        .map_err(|e| BitcoinError::InvalidTransaction(e.to_string()))?;
+                    Ok(tx.compute_txid())
+                }
+                reply => Ok(reply?),
+            }
         })
         .await
     }
