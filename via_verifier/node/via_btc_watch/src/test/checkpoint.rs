@@ -1,9 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
 use bitcoin::{absolute, hashes::Hash, transaction, Transaction, TxIn};
-use via_verifier_block_reverter::ViaVerifierBlockReverter;
 use via_verifier_dal::{via_indexer_dal::BTC_WATCH_OWNER, BTC_WATCH_OWNER_LOCK_KEY};
-use zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig;
 
 use super::*;
 use crate::{message_processors::MessageProcessorError, metrics::METRICS};
@@ -94,25 +92,6 @@ async fn upgrade_approval_preserves_the_executed_version_through_restart() -> an
     Ok(())
 }
 
-async fn pending_first_proof(
-) -> anyhow::Result<(BitcoinFixture, ConnectionPool<Verifier>, Connection<'static, Verifier>)> {
-    let fixture = BitcoinFixture::new()?;
-    fixture.add_block(2, Some((1, H256::repeat_byte(1), H256::zero())));
-    fixture.add_block(3, None);
-    let (pool, storage) = fixture.seeded_store(1).await?;
-    Ok((fixture, pool, storage))
-}
-
-fn spawn_scan(
-    mut watcher: VerifierBtcWatch,
-    pool: ConnectionPool<Verifier>,
-) -> tokio::task::JoinHandle<Result<(), MessageProcessorError>> {
-    tokio::spawn(async move {
-        let mut storage = pool.connection().await?;
-        watcher.loop_iteration(&mut storage).await
-    })
-}
-
 async fn assert_progress(
     storage: &mut Connection<'_, Verifier>,
     height: u32,
@@ -149,7 +128,6 @@ async fn unavailable_vote_batch_retries_without_losing_the_proof() -> anyhow::Re
         chain.block(3, 0, vec![bitcoin_chain::vote_for(txid)]);
         batch
     };
-    fixture.sync_headers(&mut storage).await?;
     let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
     assert!(error.to_string().contains("Reading batch"), "{error:#}");
     assert_progress(&mut storage, 2, Some((1, 1))).await?;
@@ -199,7 +177,6 @@ async fn a_vote_counts_in_either_order_within_one_block() -> anyhow::Result<()> 
         for height in [3, 4] {
             if height == 4 {
                 fixture.add_block(4, None);
-                fixture.sync_headers(&mut storage).await?;
             }
             fixture.watcher(pool.clone())?.loop_iteration(&mut storage).await?;
             assert_progress(&mut storage, height, Some((1, 1))).await?;
@@ -225,8 +202,8 @@ async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_r
     let governance = chain.governance_update(&wallets.governance, &next);
     let (proposal, approval) =
         chain.bridge_update(&wallets.governance, &bridge, &wallets.verifiers);
-    let hash = chain.block(2, 0, vec![governance, approval, proposal]);
-    let following = chain.block(3, 0, vec![]);
+    chain.block(2, 0, vec![governance, approval, proposal]);
+    chain.block(3, 0, vec![]);
     let available = Arc::new(AtomicBool::new(false));
     let serve = available.clone();
     let server = BitcoinRpcServer::new(Some(Duration::from_secs(10)), false, move |_, req| {
@@ -242,8 +219,6 @@ async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_r
     let pool = ConnectionPool::<Verifier>::test_pool().await;
     let mut storage = pool.connection().await?;
     seed_wallets(&mut storage, &wallets, saved).await?;
-    storage.via_l1_block_dal().insert_l1_block(2, hash.to_string()).await?;
-    storage.via_l1_block_dal().insert_l1_block(3, following.to_string()).await?;
     let client = bitcoin_chain::regtest_client(&server.url("verifier"));
     let indexer = BitcoinInscriptionIndexer::new(client, Arc::new(wallets.clone()));
     let mut watcher = VerifierBtcWatch::new(ViaBtcWatchConfig::for_tests(), indexer, pool.clone())?;
@@ -268,91 +243,6 @@ async fn unavailable_bridge_proposal_rolls_back_governance_and_retries_without_r
     assert!(error.to_string().contains("withdrawal wallet changed"), "{error}");
     assert_eq!(observer.via_indexer_dal().watch_checkpoint().await?.block.height, 2);
     Ok(())
-}
-
-#[tokio::test]
-async fn later_detector_rows_must_match_an_existing_proposal_path() -> anyhow::Result<()> {
-    let fixture = BitcoinFixture::new()?;
-    let wallets = &fixture.wallets;
-    let (proposal, approval) = fixture.chain.lock().unwrap().bridge_update(
-        &wallets.governance,
-        &via_test_utils::utils::test_wallets().bridge,
-        &wallets.verifiers,
-    );
-    fixture.chain.lock().unwrap().block(2, 0, vec![approval]);
-    let (pool, mut storage) = fixture.seeded_store(1).await?;
-    let (approved, stale) = {
-        let mut chain = fixture.chain.lock().unwrap();
-        let (nearer, again) =
-            chain.bridge_update(&wallets.governance, &wallets.bridge, &wallets.verifiers);
-        let approved = chain.block(3, 0, vec![again]);
-        let stale = chain.block(4, 1, vec![]);
-        chain.block(4, 0, vec![nearer]);
-        chain.block(5, 0, vec![proposal]);
-        (approved, stale)
-    };
-    let mut watcher = fixture.watcher(pool.clone())?;
-    watcher.loop_iteration(&mut storage).await?;
-    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
-    assert_eq!((saved.block.height, saved.through().height), (2, 5));
-    storage.via_l1_block_dal().insert_l1_block(3, approved.to_string()).await?;
-    storage.via_l1_block_dal().insert_l1_block(4, stale.to_string()).await?;
-    let error = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(error.to_string().contains("disagree at block 4"), "{error:#}");
-    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?, saved);
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
-    storage.via_l1_block_dal().delete_l1_blocks(3).await?;
-    fixture.sync_headers(&mut storage).await?;
-    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
-    assert_progress(&mut storage, 3, None).await
-}
-
-#[tokio::test]
-async fn stale_headers_below_a_missing_proposal_row_roll_back_the_verifier_wallets(
-) -> anyhow::Result<()> {
-    let fixture = BitcoinFixture::new()?;
-    let old = &fixture.wallets;
-    let next = bitcoin_chain::p2wpkh(2);
-    let proposal = {
-        let mut chain = fixture.chain.lock().unwrap();
-        let (proposal, approval) = chain.bridge_update(
-            &old.governance,
-            &via_test_utils::utils::test_wallets().bridge,
-            &old.verifiers,
-        );
-        let governance = chain.governance_update(&old.governance, &next);
-        chain.block(2, 0, vec![governance, approval]);
-        chain.block(3, 0, vec![]);
-        chain.block(4, 0, vec![]);
-        chain.block(5, 0, vec![]);
-        chain.canonical.remove(&4);
-        proposal
-    };
-    let (pool, mut storage) = fixture.seeded_store(1).await?;
-    let required = {
-        let mut chain = fixture.chain.lock().unwrap();
-        chain.block(3, 1, vec![]);
-        let hash = chain.block(4, 1, vec![proposal]);
-        chain.block(5, 1, vec![]);
-        hash
-    };
-    let mut watcher = fixture.watcher(pool.clone())?;
-    let err = watcher.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(err.to_string().contains("disagree at block 3"), "{err:#}");
-    assert_progress(&mut storage, 1, None).await?;
-    assert_eq!(storage.via_indexer_dal().wallets_at(2).await?, *old);
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
-
-    recover(&pool, fixture.client.clone(), 3).await?;
-    fixture.sync_headers(&mut storage).await?;
-    watcher.loop_iteration(&mut storage).await?;
-    let saved = storage.via_indexer_dal().watch_checkpoint().await?;
-    assert_eq!(saved.block.height, 2);
-    assert_eq!(saved.required.unwrap().hash, required);
-    let wallets = storage.via_indexer_dal().wallets_at(2).await?;
-    assert_eq!((wallets.governance, wallets.bridge), (next, old.bridge.clone()));
-    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
-    assert_progress(&mut storage, 5, None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -447,11 +337,13 @@ async fn import_payment_source(
     Ok(())
 }
 
-async fn observed_payment(
+async fn payable_withdrawal(
 ) -> anyhow::Result<(BitcoinFixture, ConnectionPool<Verifier>, Connection<'static, Verifier>)> {
     let (fixture, pool, mut watcher) = BitcoinFixture::with_withdrawal().await?;
     let mut storage = pool.connection().await?;
     watcher.loop_iteration(&mut storage).await?;
+    let source = fixture.chain.lock().unwrap().canonical[&1];
+    import_payment_source(&mut storage, &fixture.wallets.bridge, source).await?;
     Ok((fixture, pool, storage))
 }
 
@@ -459,13 +351,10 @@ async fn observed_payment(
 async fn replacement_proof_prevents_confirmation_in_the_same_scan() -> anyhow::Result<()> {
     use via_musig2::types::TransactionBuilderConfig;
 
-    let (fixture, pool, mut storage) = observed_payment().await?;
-    let source = fixture.chain.lock().unwrap().canonical[&1];
+    let (fixture, pool, mut storage) = payable_withdrawal().await?;
     let bridge = &fixture.wallets.bridge;
-    import_payment_source(&mut storage, bridge, source).await?;
     fixture.add_block(3, Some((2, H256::repeat_byte(3), H256::repeat_byte(1))));
     fixture.add_block(4, None);
-    fixture.sync_headers(&mut storage).await?;
     let mut watcher = fixture
         .watcher(pool)?
         .with_withdrawal_fulfillment(TransactionBuilderConfig::withdrawal(bridge.clone()), 3)?;
@@ -482,55 +371,22 @@ async fn replacement_proof_prevents_confirmation_in_the_same_scan() -> anyhow::R
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fulfillment_without_a_scan_checks_new_rows_inside_the_saved_proposal_path(
-) -> anyhow::Result<()> {
+async fn a_payout_counts_once_its_block_is_read_even_without_a_new_block() -> anyhow::Result<()> {
     use via_musig2::types::TransactionBuilderConfig;
 
-    let (fixture, pool, mut storage) = observed_payment().await?;
-    let (source, saved, stale, active) = {
-        let mut chain = fixture.chain.lock().unwrap();
-        chain.block(3, 0, vec![]);
-        let stale = chain.block(4, 1, vec![]);
-        let active = chain.block(4, 0, vec![]);
-        chain.block(5, 0, vec![]);
-        let mut saved = chain.checkpoint(2);
-        saved.required = Some(chain.checkpoint(5).block);
-        (chain.canonical[&1], saved, stale, active)
-    };
-    storage
-        .via_indexer_dal()
-        .advance_checkpoint("via_btc_watch", saved, &Default::default())
-        .await?;
-    storage.via_l1_block_dal().insert_l1_block(4, stale.to_string()).await?;
-    let bridge = &fixture.wallets.bridge;
-    import_payment_source(&mut storage, bridge, source).await?;
-    let restart = || -> anyhow::Result<_> {
-        let mut reader = fixture.watcher(pool.clone())?;
-        reader.config.block_confirmations = 3;
-        reader.with_withdrawal_fulfillment(TransactionBuilderConfig::withdrawal(bridge.clone()), 3)
-    };
-    let accepted = "SELECT accepted_tip FROM via_withdrawal_fulfillments WHERE active";
-    for detector_tip in [4, 5] {
-        if detector_tip == 5 {
-            storage.via_l1_block_dal().insert_l1_block(5, saved.through().hash.to_string()).await?;
-        }
-        let error = restart()?.loop_iteration(&mut storage).await.unwrap_err();
-        assert!(error.to_string().contains("disagree at block 4"), "{error:#}");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(accepted).fetch_optional(storage.conn()).await?,
-            None
-        );
-        assert_eq!(storage.via_indexer_dal().ready_watch_checkpoint().await?, Some(saved));
-        fixture.assert_withdrawal_state(&mut storage, 2, Some(2)).await?;
+    // The source batch became final after the payout was already read.
+    let (fixture, pool, mut storage) = payable_withdrawal().await?;
+    for height in 3..=5 {
+        fixture.add_block(height, None);
     }
-    storage.via_l1_block_dal().delete_l1_blocks(2).await?;
-    storage.via_l1_block_dal().insert_l1_block(4, active.to_string()).await?;
-    storage.via_l1_block_dal().insert_l1_block(5, saved.through().hash.to_string()).await?;
-    let before = fixture.requests.load(Ordering::SeqCst);
-    restart()?.loop_iteration(&mut storage).await?;
-    assert_eq!(fixture.requests.load(Ordering::SeqCst) - before, 3);
-    assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_all(storage.conn()).await?, [5]);
-    assert_eq!(storage.via_indexer_dal().ready_watch_checkpoint().await?, Some(saved));
+    let bridge = &fixture.wallets.bridge;
+    let mut reader = fixture
+        .watcher_behind(pool, 3)?
+        .with_withdrawal_fulfillment(TransactionBuilderConfig::withdrawal(bridge.clone()), 1)?;
+    reader.loop_iteration(&mut storage).await?;
+    let accepted = "SELECT accepted_tip FROM via_withdrawal_fulfillments WHERE active";
+    assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_all(storage.conn()).await?, [2]);
+    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 2);
     Ok(())
 }
 
@@ -648,38 +504,12 @@ impl BitcoinFixture {
     }
 }
 
-async fn recover(
-    pool: &ConnectionPool<Verifier>,
-    client: Arc<BitcoinClient>,
-    divergence: i64,
-) -> anyhow::Result<()> {
-    pool.connection().await?.via_l1_block_dal().insert_reorg_metadata(divergence, 0).await?;
-    let (stop, receiver) = tokio::sync::watch::channel(false);
-    let runner = tokio::spawn(
-        ViaVerifierBlockReverter::new(pool.clone(), ViaReorgDetectorConfig { poll_interval_ms: 10 }, client).run(receiver),
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if pool.connection().await.unwrap().via_l1_block_dal().has_reorg_in_progress().await.unwrap().is_none() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    stop.send(true)?;
-    runner.await??;
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recovery_above_lagging_cursor_imports_the_previously_skipped_proof() -> anyhow::Result<()>
-{
+async fn a_lagging_reader_imports_the_proof_it_has_not_read() -> anyhow::Result<()> {
     let fixture = BitcoinFixture::new()?;
     fixture.add_block(156449, None);
     fixture.add_block(156450, None);
     fixture.add_block(156451, Some((266, H256::from_low_u64_be(266), H256::from_low_u64_be(265))));
-    fixture.add_block(156456, None);
     let (pool, mut storage) = fixture.seeded_store(156449).await?;
     for batch in 1..=265 {
         sqlx::query("INSERT INTO via_votable_transactions(l1_batch_number,l1_batch_hash,prev_l1_batch_hash,proof_blob_id,proof_reveal_tx_id,pubdata_blob_id,pubdata_reveal_tx_id,da_identifier) VALUES($1,$2,$3,$4,$2,$5,$5,'fixture')")
@@ -690,11 +520,7 @@ async fn recovery_above_lagging_cursor_imports_the_previously_skipped_proof() ->
             .bind(format!("batch-{batch}"))
             .execute(storage.conn()).await?;
     }
-    recover(&pool, fixture.client.clone(), 156456).await?;
-    assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 156449);
-    fixture.chain.lock().unwrap().canonical.remove(&156456);
-    let mut watcher = fixture.watcher(pool.clone())?;
-    watcher.loop_iteration(&mut storage).await?;
+    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
     assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 156451);
     assert_eq!(
         storage.via_votes_dal().get_last_batch_in_canonical_chain().await?,
@@ -719,20 +545,6 @@ async fn assert_gap_discarded(
 }
 
 #[tokio::test]
-async fn a_proof_gap_on_a_branch_the_detector_rejected_does_not_pause_retries() -> anyhow::Result<()>
-{
-    let fixture = BitcoinFixture::new()?;
-    let original = fixture.add_block(2, Some((1, H256::repeat_byte(1), H256::zero())));
-    let (pool, mut storage) = fixture.seeded_store(1).await?;
-    let mut watcher = fixture.watcher(pool)?;
-    fixture.add_block(2, Some((3, H256::repeat_byte(3), H256::repeat_byte(2))));
-    assert_gap_discarded(&mut watcher, &mut storage, "disagree at block 2").await?;
-    fixture.chain.lock().unwrap().canonical.insert(2, original);
-    watcher.loop_iteration(&mut storage).await?;
-    assert_progress(&mut storage, 2, Some((1, 1))).await
-}
-
-#[tokio::test]
 async fn a_discarded_proof_gap_does_not_pause_the_next_scan() -> anyhow::Result<()> {
     let mut fixture = BitcoinFixture::new()?;
     for h in 2..=4 {
@@ -754,8 +566,6 @@ async fn a_discarded_proof_gap_does_not_pause_the_next_scan() -> anyhow::Result<
     let mut watcher = fixture.watcher(pool)?;
     assert_gap_discarded(&mut watcher, &mut storage, &format!("Bitcoin block {fork} replaced"))
         .await?;
-    storage.via_l1_block_dal().delete_l1_blocks(4).await?;
-    fixture.sync_headers(&mut storage).await?;
     watcher.loop_iteration(&mut storage).await?;
     assert_progress(&mut storage, 5, Some((1, 1))).await
 }
@@ -815,7 +625,6 @@ async fn proof_gap_retains_payments_in_the_gap_scan_and_later_scans_across_resta
 
         if !payment_in_gap_scan {
             fixture.add_withdrawal(4)?;
-            fixture.sync_headers(&mut storage).await?;
         }
         watcher.loop_iteration(&mut storage).await?;
         fixture.assert_withdrawal_state(&mut storage, 1, Some(4)).await?;
@@ -842,10 +651,8 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
 ) -> anyhow::Result<()> {
     use via_musig2::types::TransactionBuilderConfig;
 
-    let (fixture, pool, mut db) = observed_payment().await?;
+    let (fixture, pool, mut db) = payable_withdrawal().await?;
     let bridge = &fixture.wallets.bridge;
-    let source = fixture.chain.lock().unwrap().canonical[&1];
-    import_payment_source(&mut db, bridge, source).await?;
     let restart = || {
         fixture
             .watcher(pool.clone())?
@@ -857,7 +664,6 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
     let mut healthy = restart()?;
     for (tip, expected) in [(3, None), (4, Some(4_i64))] {
         fixture.add_block(tip, None);
-        fixture.sync_headers(&mut control).await?;
         healthy.loop_iteration(&mut control).await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>(accepted).fetch_optional(control.conn()).await?,
@@ -868,7 +674,6 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
 
     fixture.add_block(3, Some((4, H256::repeat_byte(4), H256::repeat_byte(3))));
     fixture.add_block(4, None);
-    fixture.sync_headers(&mut db).await?;
     let mut reader = restart()?;
     assert!(matches!(
         reader.loop_iteration(&mut db).await,
@@ -876,7 +681,6 @@ async fn mature_payment_waits_for_a_repaired_proof_prefix_and_a_committed_rejoin
     ));
     assert_eq!(sqlx::query_scalar::<_, i64>(accepted).fetch_optional(db.conn()).await?, None);
     fixture.add_block(5, None);
-    fixture.sync_headers(&mut db).await?;
     reader.loop_iteration(&mut db).await?;
     let paid = fixture.chain.lock().unwrap().checkpoint(5);
     let split = db.via_indexer_dal().watch_positions().await?.unwrap();
@@ -1040,9 +844,7 @@ async fn rejoin_keeps_the_furthest_proposal_from_either_position() -> anyhow::Re
             .await?;
         tx.via_indexer_dal().advance_payments(paid, &Default::default()).await?;
         tx.commit().await?;
-        let mut reader = fixture.watcher(pool.clone())?;
-        reader.config.block_confirmations = 3;
-        reader.loop_iteration(&mut db).await?;
+        fixture.watcher_behind(pool.clone(), 3)?.loop_iteration(&mut db).await?;
         assert_eq!(db.via_indexer_dal().ready_watch_checkpoint().await?, Some(joined));
         fixture.chain.lock().unwrap().block(6, 1, vec![]);
         let error = fixture.watcher(pool)?.loop_iteration(&mut db).await.unwrap_err();
@@ -1055,34 +857,6 @@ async fn rejoin_keeps_the_furthest_proposal_from_either_position() -> anyhow::Re
         assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await?, Some((6, 0)));
         assert_eq!(db.via_indexer_dal().watch_checkpoint().await?, joined);
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn waiting_detector_cannot_clear_a_committed_scan_after_restart() -> anyhow::Result<()> {
-    let (fixture, pool, mut storage) = pending_first_proof().await?;
-    let (entered, fetched) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    *fixture.fetch_barrier.lock().unwrap() = Some((entered, wait));
-    let scan = spawn_scan(fixture.watcher(pool.clone())?, pool.clone());
-    fetched.await?;
-    let detector_pool = pool.clone();
-    let detector = tokio::spawn(async move {
-        let mut connection = detector_pool.connection().await?;
-        let mut owner = connection.start_transaction().await?;
-        owner.via_indexer_dal().lock_btc_watch().await?;
-        owner.via_indexer_dal().lock_withdrawal_invalidation().await?;
-        owner.via_l1_block_dal().insert_reorg_metadata(3, 0).await?;
-        owner.commit().await
-    });
-    wait_for_owner_waiters(&mut storage, 1).await?;
-    assert_progress(&mut storage, 1, None).await?;
-    release.send(())?;
-    scan.await??;
-    detector.await??;
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((3, 0)));
-    fixture.watcher(pool)?.loop_iteration(&mut storage).await?;
-    assert_progress(&mut storage, 3, Some((1, 1))).await?;
     Ok(())
 }
 
@@ -1113,7 +887,6 @@ async fn valid_fork_still_replaces_the_canonical_suffix() -> anyhow::Result<()> 
     let mut watcher = fixture.watcher(pool.clone())?;
     watcher.loop_iteration(&mut storage).await?;
     fixture.add_block(4, Some((2, H256::repeat_byte(4), H256::repeat_byte(1))));
-    fixture.sync_headers(&mut storage).await?;
     watcher.loop_iteration(&mut storage).await?;
     assert_progress(&mut storage, 4, Some((2, 4))).await?;
     assert!(!watcher.proofs_paused);
@@ -1134,24 +907,22 @@ async fn wait_for_owner_waiters(storage: &mut Connection<'_, Verifier>, count: i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recovery_owns_unchanged_height_before_scan_fetches() -> anyhow::Result<()> {
-    let (fixture, pool, mut storage) = pending_first_proof().await?;
+async fn a_scan_waits_for_the_owner_before_it_asks_bitcoin() -> anyhow::Result<()> {
+    let fixture = BitcoinFixture::new()?;
+    fixture.add_block(2, Some((1, H256::repeat_byte(1), H256::zero())));
+    fixture.add_block(3, None);
+    let (pool, mut storage) = fixture.seeded_store(1).await?;
     let mut owner_connection = pool.connection().await?;
     let mut owner = owner_connection.start_transaction().await?;
     owner.via_indexer_dal().lock_btc_watch().await?;
-    let recovery_pool = pool.clone();
-    let client = fixture.client.clone();
-    let recovery = tokio::spawn(async move { recover(&recovery_pool, client, 3).await });
+    let mut watcher = fixture.watcher(pool.clone())?;
+    let scan =
+        tokio::spawn(async move { watcher.loop_iteration(&mut pool.connection().await?).await });
     wait_for_owner_waiters(&mut storage, 1).await?;
-    let scan = spawn_scan(fixture.watcher(pool.clone())?, pool.clone());
-    wait_for_owner_waiters(&mut storage, 2).await?;
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
     owner.commit().await?;
-    recovery.await??;
     scan.await??;
-    assert_progress(&mut storage, 2, Some((1, 1))).await?;
-    assert!(storage.via_l1_block_dal().list_l1_blocks(3, 1).await?.is_empty());
-    Ok(())
+    assert_progress(&mut storage, 3, Some((1, 1))).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

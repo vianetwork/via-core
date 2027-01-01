@@ -6,9 +6,12 @@ depends on it. Restarting a service cannot establish which branch produced a pay
 
 ## Which blocks count
 
-The main node, external node and verifier process blocks through `tip - block_confirmations`, subject to their local
-header limits. A setting of 12 puts 12 more blocks above the last eligible block. Payment history reads through the tip.
-A one-block reorganization can therefore affect history.
+The main node, external node and verifier process blocks through the settled block, the highest one with enough blocks
+above it. On most networks `block_confirmations` sets how many. A setting of 12 puts 12 more blocks above the last
+eligible block. Testnet4 ignores the setting and requires two blocks with real work. Its minimum-difficulty blocks cost
+almost nothing to mine, so they do not count, except the first block of a difficulty period. See [ADR
+0030](../adr/0030-count-only-real-work-above-a-block.md). A few hours without a new settled block are normal on
+testnet4. Payment history reads through the tip. A one-block reorganization can therefore affect history.
 
 The reader saves a block's height and hash in the same transaction as the effects of the scan. A proposal mined after
 its approval matters even though the reader rejects it. For example, an approval in block 43 can be rejected because the
@@ -21,25 +24,20 @@ needs a new approval. If the proposal is unavailable or unmined, the reader wait
 
 - The running reader retries from its saved position if Bitcoin RPC is unavailable, if the tip falls during verification
   or if a scan cannot establish a single chain. A confirmed replacement of saved work takes precedence.
-- For a fork above the scan position and every saved dependency, the detector can discard unread headers after
-  rechecking the retained chain. The main and external nodes handle this in the detector. The verifier uses its
-  reverter. Both paths require a marker with no affected batch. Bitcoin must confirm the highest retained header within
-  the detector window. If none survives in that window, leave the marker in place and reconcile the store. The first
-  header mismatch can come after a gap. On main and external nodes, any executed deposit above the scan position or at
-  an unknown Bitcoin height blocks cleanup, even before it belongs to a batch. For example, an external node may have
-  executed a deposit from block 44 while its reader is at 43. If only 45 changes, the Bitcoin reader stays paused until
-  an operator reconciles the payment. The external node can serve its API, but sync waits at the first L2 block that
-  needs an unconfirmed deposit. A matching header for 44 alone cannot prove that the payment was in that block. Preserve
-  the marker.
-- If the fork reaches saved work, the nodes keep a recovery marker in `via_l1_reorg`. The running main node can still
+- A fork above the settled block usually touches nothing the node has read. It needs no recovery and leaves no marker.
+  The exception is a saved later proposal, which can be as high as the tip. Replacing it stops the reader.
+- If a fork replaces a saved block or a saved dependency, the reader keeps a recovery marker in `via_l1_reorg` and
+  stops. Only an operator can remove it. The reader writes it, and so does the same check at startup. The signer, the
+  proof verifier and the senders wait when Bitcoin disagrees with the saved position. The running main node can still
   execute deposits already in its queue. Reconcile those deposits along with work that was signed, sent or executed.
 - The [payment history reader](../../via_indexer/README.md#when-bitcoin-replaces-a-block) replaces its own records in
   one transaction and keeps no marker. The old records remain visible until it commits. It refuses a fork of more than
   100 saved blocks or a history that differs from its ledger, writes nothing and repeats the reason in its log.
-- If the main server or a default external node finds a replacement of saved work on startup, the process exits after
-  saving the stop. Its API stays unavailable, as does the main server's sequencer. This includes starting the state
-  keeper on its own. If the marker write fails, initialization retries that write with the original evidence. Avoid
-  interrupting the process while the write is pending. A restart can miss a branch that Bitcoin has switched back from.
+- If the main server or a default external node finds a marker or a replacement of saved work on startup, the process
+  exits. Its API stays unavailable, as does the main server's sequencer. This includes starting the state keeper on its
+  own. If a running reader cannot write the marker, it tries again first on its next poll, even without Bitcoin. After a
+  restart a lasting replacement is found again. If Bitcoin has returned to the saved block by then, the saved work is
+  valid and the node goes on.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy
   row. Stop all previous writers before migration and arrange a separately reviewed upgrade.
 
@@ -51,8 +49,7 @@ old image cannot restore the database. Rehearse the upgrade and a full restore o
 on an existing store.
 
 The main and external node migration builds two indexes on `transactions`. Allow time for two table scans while writes
-are blocked. The indexes speed up deposit replay and checks for executed deposits near a fork. A check covering the
-whole history can still read the entire table.
+are blocked. The indexes speed up deposit replay and the check for executed deposits below.
 
 Each database uses a transaction lock to coordinate the reader with initialization and recovery. These transactions
 require `READ COMMITTED` so a reader that waited for the lock sees the previous owner's writes. A slow Bitcoin RPC can
@@ -60,25 +57,32 @@ delay other work under that lock. The lock cannot prevent the Bitcoin chain from
 
 The external node checks every deposit before queuing the L2 block. When sealing it, the node checks again under the
 reader lock and keeps the lock through commit. If the evidence has changed, the block rolls back. Reconcile the reader
-before restarting sync. Older writers could leave an execution without a sealed block. Cleanup checks pending deposits
-again before committing because startup can return one of those executions to the queue.
+before restarting sync. Older writers could leave an execution without a sealed block.
+
+## Updating from 28.3 or older
+
+Update every node of a network in one stop, because versions act at different depths. Before starting the new version:
+
+- `via_l1_reorg` is empty on every node. The new version does not clear markers that older detectors left.
+- No inscription is unconfirmed, and no unconfirmed request has more than one saved attempt.
+- Each saved position is at or below the block that the new version calls settled. A higher position loses nothing, but
+  the node waits until Bitcoin gets there.
 
 ## A vote is waiting for Bitcoin
 
-The main and external nodes check whether the sender confirmed the proof. The verifier checks whether it recorded the
-proof for voting. If a reader knows the proof and Bitcoin cannot return it or its batch, the reader leaves the whole
-scan uncommitted and tries again on the next poll. Later deposits can wait behind that vote. Check the transaction ID in
-the error, Bitcoin RPC availability and the transaction index on the reader's Bitcoin node.
+The main and external nodes check whether this node sent the proof. The verifier checks whether it recorded the proof
+for voting. If a reader knows the proof and Bitcoin gives no usable answer about it or its batch, the reader leaves the
+whole scan uncommitted and tries again on the next poll. Later deposits can wait behind that vote. Check the transaction
+ID in the error, Bitcoin RPC availability and the transaction index on the reader's Bitcoin node.
 
-An unknown proof or a transaction of the wrong kind still gets skipped. The main and external nodes check local
-confirmation after the Bitcoin lookups. A confirmation that arrives during the lookup can count. A confirmation after
-the scan commits cannot recover that vote, even after restart. A vote for a different batch than the one recorded
-locally also gets skipped. The verifier counts a vote if its proof is already stored or appears anywhere in the same
-Bitcoin block. A vote mined in an earlier block than its proof is skipped.
+An unknown proof or a transaction of the wrong kind still gets skipped. So does a vote for a different batch than the
+one recorded locally. If one request has several saved attempts, only votes for the confirmed one count. A vote counts
+if its proof is mined in the same Bitcoin block or an earlier one. A vote mined before its proof is skipped. On the main
+node that includes a proof that Bitcoin no longer has at all, because the sender can publish it again only after the
+reader moves on. When the sender records its own confirmation makes no difference.
 
-Check outstanding proof inscriptions before retiring a sequencer. A main sender still configured with the retired
-address stops updating confirmations, even for inscriptions it already sent. The reader can keep advancing past votes
-for those proofs.
+Check outstanding proof inscriptions before retiring a sequencer. A sender with the retired address still records
+confirmations, but it cannot publish again an inscription that Bitcoin dropped.
 
 ## An inscription is overdue
 
@@ -95,12 +99,11 @@ unconfirmed request. Never delete an attempt to force a new signature.
 
 ## Read-only checks
 
-On each main, external or verifier database, inspect the scan position and any recovery marker. The reader records a
-displaced block with batch number zero. That number alone cannot establish that recovery is safe. The main and external
-detectors set the hard reorg gauge when the marker reaches saved work or an executed deposit blocks cleanup. The
-verifier detector reports the start height again when it sees a pending marker. It counts a newly detected replacement
-once. A restart or a marker written by another component can therefore leave the counters flat. Check the database even
-if no counter changed.
+On each main, external or verifier database, inspect the scan position and any recovery marker. A marker means that
+Bitcoin replaced saved work. This version always writes batch number zero, which does not say which batch is affected.
+The gauges `via_server_btc_watch_stopped_at` and `via_verifier_btc_watch_stopped_at` show the replaced height while the
+process runs, or zero. A process that finds a marker at startup exits, so watch the service as well. `settled_block`
+with the same prefixes shows the last settled height.
 
 ```sql
 SELECT module, last_indexer_l1_block, last_indexer_l1_hash, required_l1_block, required_l1_hash, updated_at
@@ -111,8 +114,8 @@ SELECT l1_block_number, l1_batch_number FROM via_l1_reorg ORDER BY l1_block_numb
 ```
 
 On the main or external node, check for executed priority transactions beyond the scan position or without a known
-Bitcoin height. A missing batch number can mean the miniblock has already been saved. A row here explains a pause even
-when the first header mismatch is higher.
+Bitcoin height. A missing batch number can mean the miniblock has already been saved. A row here needs reconciliation
+before any repair.
 
 ```sql
 SELECT l1_block_number, miniblock_number, l1_batch_number, priority_op_id
@@ -175,12 +178,12 @@ Find out which proof is missing and why. A restart retries proof history in grou
 at the start of each group. A persistent gap leaves the payment position intact and observation can continue. When both
 scans reach the same block, one transaction removes the temporary row and retains the furthest required block.
 Reconciliation can resume on the next poll. Never advance a position, delete the temporary row or mark a batch final by
-hand. Repairs to the stored prefix need separate approval and a rehearsal on a copy. See
-[ADR 0010](../adr/0010-commit-each-scan-group-with-its-position.md#interim-verifier-behavior).
+hand. Repairs to the stored prefix need separate approval and a rehearsal on a copy. See [ADR
+0010](../adr/0010-commit-each-scan-group-with-its-position.md#interim-verifier-behavior).
 
 If the verifier reports that it cannot locate an executed protocol upgrade, a replacement would remove verified batches
 and an older execution has no recorded batch. Keep the database and batch data intact. Check the first upgrade log
 against the registered transaction hash and the accepted proof history. Arrange a reviewed repair before resuming. Do
-not clear the execution flag or guess a batch number.
-[ADR 0026](../adr/0026-pause-new-patches-of-registered-protocol-versions.md) describes which execution records the
-verifier can safely rewind.
+not clear the execution flag or guess a batch number. [ADR
+0026](../adr/0026-pause-new-patches-of-registered-protocol-versions.md) describes which execution records the verifier
+can safely rewind.

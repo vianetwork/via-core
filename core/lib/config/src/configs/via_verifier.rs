@@ -12,7 +12,7 @@ use crate::{
     configs::{
         api::HealthCheckConfig, chain::CircuitBreakerConfig, via_bridge::ViaBridgeConfig,
         via_btc_client::ViaBtcClientConfig, via_consensus::ViaGenesisConfig,
-        via_reorg_detector::ViaReorgDetectorConfig, via_secrets::ViaSecrets,
+        via_secrets::ViaSecrets,
         via_wallets::ViaWallets, ObservabilityConfig, PrometheusConfig,
     },
     ObjectStoreConfig, PostgresConfig, ViaBtcSenderConfig, ViaBtcWatchConfig, ViaCelestiaConfig,
@@ -56,7 +56,7 @@ pub struct ViaVerifierConfig {
     #[serde(default)]
     pub coordinator_public_key: String,
 
-    /// Explicit fulfillment depth, independent of the watcher ingestion cutoff.
+    /// Unset keeps fulfillment off. Counts from the last block the verifier read, so 1 means final once read.
     #[serde(default)]
     pub withdrawal_fulfillment_confirmations: Option<u32>,
 
@@ -130,7 +130,6 @@ pub struct ViaGeneralVerifierConfig {
     pub via_btc_sender_config: ViaBtcSenderConfig,
     pub via_celestia_config: ViaCelestiaConfig,
     pub via_verifier_config: ViaVerifierConfig,
-    pub via_reorg_detector_config: ViaReorgDetectorConfig,
     pub observability_config: ObservabilityConfig,
     pub health_check: HealthCheckConfig,
     pub prometheus_config: PrometheusConfig,

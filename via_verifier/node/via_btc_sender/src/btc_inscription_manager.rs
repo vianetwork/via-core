@@ -23,12 +23,6 @@ impl ViaBtcInscriptionManager {
 
             if let Err(err) = self.loop_iteration(&mut storage).await {
                 tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
-                drop(storage);
-                via_verifier_dal::via_indexer_dal::ViaIndexerDal::retry_displacement(
-                    &self.pool, err, timer.period(), stop_receiver.changed(),
-                )
-                .await
-                .context("Verifier Bitcoin sender stopped before confirming the recovery marker")?;
             }
         }
 

@@ -23,6 +23,12 @@ pub struct ViaBtcWatcherMetrics {
 
     /// Counter to store the layer errors.
     pub errors: Counter,
+
+    /// The replaced block that stopped the reader until an operator reconciles it, otherwise 0.
+    pub stopped_at: Gauge<u64>,
+
+    /// The highest Bitcoin block with enough work above it.
+    pub settled_block: Gauge<u64>,
 }
 
 #[vise::register]

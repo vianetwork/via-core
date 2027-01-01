@@ -44,7 +44,8 @@ mod tests {
                 Ok(true)
             }
 
-            async fn verified_tip(&self, checkpoint: zksync_types::btc_block::ScanCheckpoint) -> anyhow::Result<u64>;
+            async fn head(&self, max_age: std::time::Duration) -> anyhow::Result<via_btc_client::client::Head>;
+            async fn is_settled(&self, txid: &Txid) -> anyhow::Result<bool>;
             async fn fetch_block_height(&self) -> Result<u64, BitcoinError> {
                 Ok(100000)
             }

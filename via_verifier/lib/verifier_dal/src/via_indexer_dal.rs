@@ -5,7 +5,10 @@ use zksync_db_connection::{
     error::DalResult,
     instrument::InstrumentExt,
 };
-use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWalletsDetails};
+use zksync_types::{
+    btc_block::{BitcoinBlock, ScanCheckpoint},
+    via_wallet::SystemWalletsDetails,
+};
 
 use crate::{Verifier, VerifierDal, BTC_WATCH_OWNER_LOCK_KEY, WITHDRAWAL_INVALIDATION_LOCK_KEY};
 
@@ -137,7 +140,7 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    /// Lets only one verifier scan, header update, initialization or recovery run at a time.
+    /// Lets only one verifier scan, initialization or admission run at a time.
     /// Call it inside the transaction that commits the work, before reading progress or fetching blocks.
     /// Work that can invalidate withdrawals must then call `lock_withdrawal_invalidation` before any wallet lock.
     // Graph-node's `rewind_or_truncate_with_conn` saves block pointer and indexed data in one transaction.
@@ -160,17 +163,12 @@ impl ViaIndexerDal<'_, '_> {
     }
 
     /// Commit the recovery marker before reporting the displaced block to the caller.
-    pub async fn stop_at_replaced_block(
-        &mut self,
-        block: zksync_types::btc_block::BitcoinBlock,
-    ) -> anyhow::Result<()> {
+    pub async fn stop_at(&mut self, block: BitcoinBlock) -> DalResult<()> {
         self.lock_withdrawal_invalidation().await?;
-        self.record_displaced_checkpoint(block).await?;
-        Ok(())
+        self.storage.via_l1_block_dal().record_stop(block.height).await
     }
 
-    /// A zero batch can also mean a deposit was observed but has no batch yet.
-    /// Header cleanup may proceed only when the checkpoint covers the reader's effects.
+    /// A resumed reader must find every stored effect at or below its saved position.
     pub async fn ensure_watch_coverage(&mut self, height: Option<u32>) -> anyhow::Result<()> {
         let payments = self.read_checkpoint(PAYMENT_MODULE).await?;
         let observed = payments.map(|saved| saved.block.height).or(height);
@@ -193,10 +191,5 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    zksync_db_connection::bitcoin_checkpoint_queries!(
-        watch,
-        Verifier,
-        stop_at_replaced_block,
-        PAYMENT_MODULE
-    );
+    zksync_db_connection::bitcoin_checkpoint_queries!(watch, Verifier, PAYMENT_MODULE);
 }

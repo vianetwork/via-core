@@ -1,27 +1,11 @@
 mod headers;
 mod sender;
 
-use std::{future::Future, time::Duration};
-
-// Callers await the first save without listening for shutdown, and come here only if it fails.
-// Every save here is a retry, so shutdown can drop it while it waits for a connection or lock.
-// `false` means unconfirmed, because PostgreSQL may still apply a commit that was already sent.
-pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
-    period: Duration,
-    stop: impl Future,
-    mut save: impl FnMut() -> F,
-) -> bool {
-    let saving = async {
-        while let Err(cause) = save().await {
-            tracing::error!("Failed to persist the Bitcoin recovery marker: {cause:#}");
-            tokio::time::sleep(period).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = saving => true,
-        _ = stop => false,
-    }
+pub fn report_stop(height: u64) -> u64 {
+    tracing::error!(
+        "Bitcoin reader stopped at replaced block {height}. Preserve history and reconcile."
+    );
+    height
 }
 
 // The sender owns the batch directly. The verifier reaches it through the vote request.
@@ -62,21 +46,13 @@ macro_rules! bitcoin_inscription_queries {
 /// Readers that sign or credit keep their stop in the reorg marker. The history reader decides again on every poll.
 #[macro_export]
 macro_rules! bitcoin_checkpoint_queries {
-    (watch, $db:ident, $stop:ident $(, $payments:ident)?) => {
+    (watch, $db:ident $(, $payments:ident)?) => {
         $crate::bitcoin_checkpoint_queries!("via_indexer_metadata", "FALSE");
 
-        pub async fn get_or_seed_detector_tip(
-            &mut self,
-            saved: Option<zksync_types::btc_block::ScanCheckpoint>,
-        ) -> $crate::error::DalResult<Option<i64>> {
-            if let Some((height, _)) = self.storage.via_l1_block_dal().get_last_l1_block().await? {
-                return Ok(Some(height));
-            }
-            // Looking up this height again could hide a replacement of the block the reader saved.
-            let Some(saved) = saved else { return Ok(None) };
-            let height = i64::from(saved.block.height);
-            self.storage.via_l1_block_dal().insert_l1_block(height, saved.block.hash.to_string()).await?;
-            Ok(Some(height))
+        /// The replaced block that stopped this reader, or zero. Only an operator can clear it.
+        pub async fn stopped_at(&mut self) -> $crate::error::DalResult<u64> {
+            let stop = self.storage.via_l1_block_dal().has_reorg_in_progress().await?;
+            Ok(stop.map_or(0, |(height, _)| $crate::via_btc::report_stop(height as u64)))
         }
 
         pub async fn watch_blocked(&mut self) -> $crate::error::DalResult<bool> {
@@ -101,29 +77,21 @@ macro_rules! bitcoin_checkpoint_queries {
             self.watch_checkpoint().await.map(Some)
         }
 
-        // A sender or verifier can see a replacement before the next scan.
-        // Persist only confirmed displacement, under the same locks as the reader.
-        pub async fn retain_displacement<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
-            use anyhow::Context as _;
-            use zksync_types::btc_block::ReplacedBlock;
-
-            if let Some(ReplacedBlock(block)) = result.as_ref().err().and_then(|err| err.downcast_ref()) {
-                self.persist_displacement(*block).await.context(ReplacedBlock(*block))?;
-            }
-            result
-        }
-
         // The owner has already rolled back any staged work.
-        // Preserve the observation even when PostgreSQL rejects the write or its commit.
+        // A caller that keeps running must write an `unsaved` block first, because Bitcoin may be unreachable by then.
         pub async fn commit_displacement(
             mut owner: $crate::connection::Connection<'_, $db>,
             block: zksync_types::btc_block::BitcoinBlock,
+            unsaved: &mut Option<zksync_types::btc_block::BitcoinBlock>,
         ) -> anyhow::Result<()> {
             use anyhow::Context as _;
             use zksync_types::btc_block::ReplacedBlock;
 
-            owner.via_indexer_dal().$stop(block).await.context(ReplacedBlock(block))?;
-            owner.commit().await.context(ReplacedBlock(block))
+            *unsaved = Some(block);
+            owner.via_indexer_dal().stop_at(block).await.context(ReplacedBlock(block))?;
+            owner.commit().await.context(ReplacedBlock(block))?;
+            *unsaved = None;
+            Ok(())
         }
 
         pub async fn resume_watch(
@@ -136,7 +104,7 @@ macro_rules! bitcoin_checkpoint_queries {
                 Ok(saved) => saved.block.height,
                 Err(error) => {
                     if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
-                        Self::commit_displacement(owner, block).await?;
+                        Self::commit_displacement(owner, block, &mut None).await?;
                     }
                     return Err(error);
                 }
@@ -145,58 +113,6 @@ macro_rules! bitcoin_checkpoint_queries {
             let wallets = owner.via_indexer_dal().wallets_at(height).await?;
             owner.commit().await?;
             Ok(wallets)
-        }
-
-        // A failed initialization releases its connection before any retry, even for a singleton pool.
-        pub async fn confirm_startup_stop(
-            pool: &$crate::connection_pool::ConnectionPool<$db>,
-            period: std::time::Duration,
-            result: anyhow::Result<zksync_types::via_wallet::SystemWallets>,
-        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
-            use zksync_types::btc_block::ReplacedBlock;
-
-            let Err(error) = result else { return result };
-            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
-            let Some(&ReplacedBlock(block)) = unsaved else { return Err(error) };
-            Self::retry_displacement(pool, error, period, std::future::pending::<()>()).await?;
-            Err(block.replaced())
-        }
-
-        // ReplacedBlock alone means persistence succeeded.
-        // Nested DAL errors indicate failed writes or commits.
-        // Rechecking Bitcoin risks missing displacement after branch restoration.
-        pub async fn retry_displacement(
-            pool: &$crate::connection_pool::ConnectionPool<$db>,
-            error: anyhow::Error,
-            period: std::time::Duration,
-            stop: impl std::future::Future,
-        ) -> anyhow::Result<()> {
-            use zksync_types::btc_block::ReplacedBlock;
-
-            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
-            let Some(&ReplacedBlock(block)) = unsaved else { return Ok(()) };
-            let save = || async {
-                let mut storage = pool.connection_tagged("via_btc_recovery").await?;
-                storage.via_indexer_dal().persist_displacement(block).await
-            };
-            if $crate::via_btc::retry_marker(period, stop, save).await {
-                Ok(())
-            } else {
-                Err(error.context("Bitcoin recovery marker unconfirmed. Reconcile before restart."))
-            }
-        }
-
-        async fn persist_displacement(
-            &mut self,
-            block: zksync_types::btc_block::BitcoinBlock,
-        ) -> anyhow::Result<()> {
-            let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
-            let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
-            if !matches!(pending, Some((height, _)) if height <= i64::from(block.height)) {
-                tx.via_indexer_dal().$stop(block).await?;
-            }
-            tx.commit().await?;
-            Ok(())
         }
 
         pub async fn inscription_source(
@@ -211,11 +127,8 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             saved: zksync_types::btc_block::ScanCheckpoint,
             wallets: &zksync_types::via_wallet::SystemWallets,
-            watch_confirmations: u64,
-            verified_tip: impl std::future::Future<Output = anyhow::Result<u64>>,
+            settled_tip: impl std::future::Future<Output = anyhow::Result<u32>>,
         ) -> anyhow::Result<($crate::connection::Connection<'_, $db>, i64)> {
-            use zksync_types::btc_block::ReplacedBlock;
-
             // Releasing a savepoint would let an outer rollback erase a published pair.
             anyhow::ensure!(!self.storage.in_transaction(), "Sending requires the outermost transaction");
             let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
@@ -225,53 +138,18 @@ macro_rules! bitcoin_checkpoint_queries {
             anyhow::ensure!(current, "Bitcoin recovery state, checkpoint or wallet changed before broadcast");
             // Poll only after acquiring reader ownership.
             // Bitcoin may change while waiting.
-            let tip = match verified_tip.await {
-                Ok(tip) => tip,
-                Err(error) => {
-                    if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
-                        Self::commit_displacement(tx, block).await?;
-                    }
-                    return Err(error);
-                }
-            };
-            anyhow::ensure!(
-                saved.is_caught_up(tip, watch_confirmations),
-                "Bitcoin reader at {} is not caught up to tip {tip} with {watch_confirmations} confirmations",
-                saved.block.height
-            );
+            let tip = settled_tip.await?;
             // The caller records the exact signed pair under this lock before publication.
-            Ok((tx, i64::try_from(tip)?))
-        }
-
-        // A deeper fork can displace the checkpoint while a marker for unread headers is pending.
-        // Batch zero has a single row. Keep the earliest affected height so recovery cannot clear the stop.
-        pub async fn record_displaced_checkpoint(
-            &mut self,
-            block: zksync_types::btc_block::BitcoinBlock,
-        ) -> $crate::error::DalResult<()> {
-            use $crate::instrument::InstrumentExt;
-
-            sqlx::query!(
-                r#"INSERT INTO via_l1_reorg (l1_block_number, l1_batch_number) VALUES ($1, 0)
-                   ON CONFLICT (l1_batch_number) DO UPDATE SET l1_block_number = EXCLUDED.l1_block_number
-                   WHERE via_l1_reorg.l1_block_number > EXCLUDED.l1_block_number"#,
-                i64::from(block.height),
-            )
-            .instrument("record_displaced_checkpoint")
-            .report_latency()
-            .execute(&mut *self.storage)
-            .await?;
-            Ok(())
+            Ok((tx, tip.into()))
         }
 
         pub async fn advance_watch(
             &mut self,
             checkpoint: zksync_types::btc_block::ScanCheckpoint,
             verified: &[zksync_types::btc_block::BitcoinBlock],
-            rows: Vec<(i64, String)>,
             wallets: &zksync_types::via_wallet::SystemWalletsDetails,
         ) -> anyhow::Result<()> {
-            self.store_watch_headers(checkpoint, verified, rows).await?;
+            self.store_watch_headers(checkpoint, verified).await?;
             self.advance_checkpoint("via_btc_watch", checkpoint, wallets).await?;
             Ok(())
         }
@@ -280,32 +158,9 @@ macro_rules! bitcoin_checkpoint_queries {
             &mut self,
             checkpoint: zksync_types::btc_block::ScanCheckpoint,
             verified: &[zksync_types::btc_block::BitcoinBlock],
-            mut rows: Vec<(i64, String)>,
         ) -> anyhow::Result<()> {
-            // Sparse first pages require reading only uncovered proposal heights.
-            let through = rows.last().map_or(0, |row| row.0);
-            let extra = &verified[verified.partition_point(|b| i64::from(b.height) <= through)..];
-            if let Some(first) = extra.first() {
-                rows.extend(
-                    self.storage
-                        .via_l1_block_dal()
-                        .list_l1_blocks(first.height.into(), extra.len().try_into()?)
-                        .await?,
-                );
-            }
-            // The detector only appends. Fill gaps from verified bodies under the same lock as its writes.
-            // A proposal above the scan can prove ancestry but cannot supply a missing body.
-            let mut rows = rows.into_iter().peekable();
-            for block in verified {
-                let height = i64::from(block.height);
-                if let Some((_, hash)) = rows.next_if(|row| row.0 == height) {
-                    block.check_detector(&hash)?;
-                } else if block.height <= checkpoint.block.height {
-                    self.storage.via_l1_block_dal().insert_l1_block(height, block.hash.to_string()).await?;
-                }
-            }
-            anyhow::ensure!(verified.contains(&checkpoint.block), "Missing verified Bitcoin scan endpoint");
-            Ok(())
+            anyhow::ensure!(verified.last() == Some(&checkpoint.block), "Missing verified Bitcoin scan endpoint");
+            Ok(self.storage.via_l1_block_dal().save_l1_blocks(verified).await?)
         }
 
         pub async fn watch_wallets(&mut self) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
@@ -511,29 +366,4 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok((!rows.is_empty()).then(|| rows.into_iter().map(|row| (row.role, row.address)).collect()))
         }
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::{pending, ready};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn shutdown_drops_a_waiting_retry_but_keeps_a_finished_save() {
-        let mut attempts = 0;
-        let waiting = retry_marker(Duration::ZERO, ready(()), || {
-            attempts += 1;
-            pending()
-        });
-        let interrupted = tokio::time::timeout(Duration::from_secs(5), waiting).await;
-        assert_eq!(interrupted, Ok(false));
-        assert_eq!(attempts, 1);
-
-        // Without `biased`, a saved marker would be reported as lost about half the time.
-        for _ in 0..32 {
-            let finished = retry_marker(Duration::ZERO, ready(()), || ready(Ok(())));
-            assert!(finished.await);
-        }
-    }
 }

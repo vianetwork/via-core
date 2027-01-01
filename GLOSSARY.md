@@ -41,9 +41,9 @@ in each Via node keeps its own. _Avoid_: cursor, checkpoint, bookmark, last proc
 **Fork point**: The last block that a Via node's stored chain shares with its authoritative Bitcoin node's chain after a
 reorg. _Avoid_: last valid block, and reorg height, which names the first replaced block.
 
-**Maturity depth**: The number of confirmations a Bitcoin block needs before a Via node takes an irreversible action,
-such as a vote, finalization or payout, based on it. The block itself counts as the first confirmation. Each network
-has its own. _Avoid_: block confirmations, finality depth, horizon.
+**Settled block**: The highest Bitcoin block with enough blocks above it for a Via node to act on it. On testnet4 only
+blocks with real work count. Every reader, sender and signer uses the same one. _Avoid_: block confirmations, finality
+depth, maturity depth, horizon.
 
 **Rollback-search limit**: The largest number of stored blocks a Bitcoin reader walks back to find a fork point before
 it stops recovery and waits for an operator. _Avoid_: reorg window, recovery bound, and repair boundary, which names

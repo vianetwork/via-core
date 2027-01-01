@@ -31,4 +31,3 @@ via_verifier_dal.workspace = true
 [dev-dependencies]
 via_test_utils.workspace = true
 serde_json.workspace = true
-via_verifier_block_reverter.workspace = true

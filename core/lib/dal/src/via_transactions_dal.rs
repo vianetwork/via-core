@@ -489,7 +489,7 @@ mod tests {
         }
         store
             .via_l1_block_dal()
-            .insert_reorg_metadata(44, 0)
+            .record_stop(44)
             .await?;
         assert!(
             !store
@@ -522,38 +522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_waits_for_the_external_block_to_commit_or_roll_back() -> anyhow::Result<()> {
-        for commit in [false, true] {
-            let (pool, mut writer, tx) = watched_deposit(44).await?;
-            let mut reader = pool.connection().await?;
-            let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(reader.conn())
-                .await?;
-            let mut block = writer.start_transaction().await?;
-            execute(&mut block, &[mock_execution_result(tx)]).await?;
-            let cleanup = tokio::spawn(async move {
-                let mut owner = BTC_WATCH_OWNER.begin(&mut reader).await?;
-                owner
-                    .via_l1_block_dal()
-                    .list_l1_batches_with_priority_txs(44)
-                    .await
-            });
-            wait_until_blocked(&mut block, pid, &cleanup).await?;
-            if commit {
-                block.commit().await?;
-            } else {
-                block.rollback().await?;
-            }
-            assert_eq!(
-                timeout(Duration::from_secs(8), cleanup).await???,
-                commit.then_some(0)
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn via_import_rechecks_after_a_queued_scan_or_cleanup_commits() -> anyhow::Result<()> {
+    async fn via_import_rechecks_after_a_queued_scan_or_stop_commits() -> anyhow::Result<()> {
         for scan in [false, true] {
             let pool = ConnectionPool::<Core>::test_pool().await;
             let mut watch = pool.connection().await?;
@@ -580,16 +549,8 @@ mod tests {
             } else {
                 owner
                     .via_l1_block_dal()
-                    .insert_reorg_metadata(44, 0)
+                    .record_stop(44)
                     .await?;
-                owner.via_l1_block_dal().delete_l1_reorg(43).await?;
-                assert_eq!(
-                    owner
-                        .via_l1_block_dal()
-                        .list_l1_batches_with_priority_txs(44)
-                        .await?,
-                    None
-                );
             }
 
             let write =
@@ -626,7 +587,7 @@ mod tests {
         let mut owner = BTC_WATCH_OWNER.begin(&mut reader).await?;
         owner
             .via_l1_block_dal()
-            .insert_reorg_metadata(44, 0)
+            .record_stop(44)
             .await?;
         owner.commit().await?;
 

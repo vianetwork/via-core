@@ -388,6 +388,9 @@ pub enum BitcoinError {
     #[error("RPC error: {0}")]
     Rpc(String),
 
+    #[error("Bitcoin has no transaction {0} in its mempool or active chain")]
+    UnknownTransaction(Txid),
+
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
 

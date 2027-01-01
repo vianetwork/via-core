@@ -11,7 +11,7 @@ use std::{
 use bitcoin::Address;
 use vise::{Collector, Metrics};
 
-use crate::traits::BitcoinOps;
+use crate::{client::HEAD_MAX_AGE, traits::BitcoinOps};
 
 #[derive(Debug)]
 struct Request {
@@ -87,8 +87,9 @@ impl SenderObserver {
             for request in receiver {
                 let result = runtime.block_on(async {
                     let balance = request.balance(client.as_ref(), &address).await?;
-                    let cutoff =
-                        i64::try_from(client.fetch_block_height().await?)? - i64::from(delay);
+                    // A send records the tip. It is late once blocks well above that have settled.
+                    let settled = client.head(HEAD_MAX_AGE).await?.settled().height;
+                    let cutoff = i64::from(settled) - i64::from(delay);
                     let pool = pool.get_or_try_init(&connect).await?;
                     measure(pool.clone(), usize::try_from(balance)?, cutoff).await
                 });
@@ -215,8 +216,14 @@ mod tests {
 
     use vise::{Format, Gauge, Registry};
 
+    use bitcoin::hashes::Hash as _;
+    use zksync_types::btc_block::BitcoinBlock;
+
     use super::*;
-    use crate::{inscriber::test_utils::get_mock_inscriber_and_conditions, traits::MockBitcoinOps};
+    use crate::{
+        client::Head, inscriber::test_utils::get_mock_inscriber_and_conditions,
+        traits::MockBitcoinOps,
+    };
 
     #[derive(Debug, Clone, Metrics)]
     struct Sample {
@@ -273,7 +280,10 @@ mod tests {
             entered.send(()).unwrap();
             wait.recv_timeout(LIMIT).unwrap()
         });
-        rpc.expect_fetch_block_height().return_const(Ok(7));
+        rpc.expect_head().returning(|_| {
+            let block = |height| BitcoinBlock { height, hash: bitcoin::BlockHash::all_zeros() };
+            Ok(Head::for_tests([block(9), block(7)]))
+        });
         let (measuring, queries) = channel();
         let (publish, response) = channel();
         let address =

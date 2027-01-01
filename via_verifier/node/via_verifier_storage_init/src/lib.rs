@@ -1,15 +1,19 @@
 use std::sync::Arc;
 
-use anyhow::{ensure, Context};
+use anyhow::ensure;
 use bitcoin::blockdata::constants::genesis_block;
-use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient, traits::BitcoinOps};
+use via_btc_client::{
+    bootstrap::ViaBootstrap,
+    client::{BitcoinClient, HEAD_MAX_AGE},
+    traits::BitcoinOps,
+};
 use via_verifier_dal::{
     via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
     via_store_mode_dal::StoreMode,
     ConnectionPool, Verifier, VerifierDal,
 };
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
-use zksync_types::{btc_block::ScanCheckpoint, via_wallet::SystemWallets, H256};
+use zksync_types::{via_wallet::SystemWallets, H256};
 
 const MODULE: &str = "via_btc_watch";
 
@@ -20,16 +24,10 @@ pub async fn initialize_storage(
     config: ViaBtcWatchConfig,
     proof_verification_dev_mode: bool,
 ) -> anyhow::Result<SystemWallets> {
-    // Runs on every start, before framework launches verifier tasks.
-    // Node's block 0 must match configured network, because unparseable network name falls back to regtest.
+    // The first answer also proves that Bitcoin serves the configured network, which this store records.
+    client.head(HEAD_MAX_AGE).await?;
     let network = client.get_network();
     let genesis_hash = genesis_block(network).block_hash();
-    // Regtest deployments share one genesis block. This check distinguishes networks only.
-    // Bitcoin Core also rejects stored chain data missing the configured network's genesis block.
-    // https://github.com/bitcoin/bitcoin/blob/d82283950f5ff3b2116e705f931c6e89e5fdd0be/src/node/chainstate.cpp#L70-L74
-    client.confirm_checkpoint(ScanCheckpoint::at(0, genesis_hash)).await.with_context(|| {
-        format!("Checking Bitcoin block zero against configured network {network} ({genesis_hash})")
-    })?;
     if pool
         .connection()
         .await?
@@ -47,9 +45,7 @@ pub async fn initialize_storage(
         );
     }
 
-    let period = config.poll_interval();
-    let result = resume_or_bootstrap(&pool, client, via_genesis_config, config).await;
-    ViaIndexerDal::confirm_startup_stop(&pool, period, result).await
+    resume_or_bootstrap(&pool, client, via_genesis_config, config).await
 }
 
 async fn resume_or_bootstrap(
@@ -100,6 +96,7 @@ async fn resume_or_bootstrap(
         .await?;
     tx.via_protocol_versions_dal().mark_upgrade_as_executed(H256::zero(), 0).await?;
     tx.via_indexer_dal().init_from_bootstrap(MODULE, &state, position).await?;
+    tx.via_l1_block_dal().save_l1_blocks(&[position.block]).await?;
     bootstrap.client.confirm_checkpoint(position).await?;
     tx.commit().await?;
     Ok(state.wallets)

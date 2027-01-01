@@ -305,7 +305,8 @@ impl ViaBlocksDal<'_, '_> {
         Ok(None)
     }
 
-    pub async fn confirmed_batch_for_proof(
+    /// Votes are counted per batch, so only the confirmed or the single attempt of a request may receive them.
+    pub async fn batch_for_sent_proof(
         &mut self,
         proof_reveal_tx_id: &[u8],
     ) -> DalResult<Option<i64>> {
@@ -320,13 +321,21 @@ impl ViaBlocksDal<'_, '_> {
                 ON batch.commit_proof_inscription_id = proof.id
             JOIN
                 via_btc_inscriptions_request_history history
-                ON history.id = proof.confirmed_inscriptions_request_history_id
+                ON history.inscription_request_id = proof.id
             WHERE
                 history.reveal_tx_id = $1
+                AND history.id = COALESCE(
+                    proof.confirmed_inscriptions_request_history_id,
+                    (
+                        SELECT MIN(id) FROM via_btc_inscriptions_request_history
+                        WHERE inscription_request_id = proof.id
+                        HAVING COUNT(*) = 1
+                    )
+                )
             "#,
             proof_reveal_tx_id
         )
-        .instrument("confirmed_batch_for_proof")
+        .instrument("batch_for_sent_proof")
         .report_latency()
         .fetch_optional(self.storage)
         .await

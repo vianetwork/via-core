@@ -1,20 +1,18 @@
 use std::sync::Arc;
 
-use anyhow::Context;
 use async_trait::async_trait;
-use bitcoin::{Address, BlockHash, Network, OutPoint, Transaction, TxOut, Txid};
+use bitcoin::{Address, Network, OutPoint, Transaction, TxOut, Txid};
 use bitcoincore_rpc::json::{EstimateMode, GetBlockStatsResult};
 use futures::future::join_all;
 use tracing::{debug, error, instrument};
 use zksync_config::configs::via_btc_client::ViaBtcClientConfig;
-use zksync_types::btc_block::ScanCheckpoint;
 
 mod chain;
-mod detector;
-pub use detector::{reorg_window_start, DetectorWindow, HeaderUpdate};
+mod head;
 pub use via_reorg::{ForkError, ROLLBACK_SEARCH_LIMIT};
 pub(crate) use chain::Branch;
 pub use chain::{ActiveCheckpoint, CheckpointStatus};
+pub use head::{Head, Inclusion, HEAD_MAX_AGE};
 mod fee_limits;
 mod rpc_client;
 
@@ -30,6 +28,7 @@ pub struct BitcoinClient {
     rpc: Arc<dyn BitcoinRpc>,
     pub config: ViaBtcClientConfig,
     links: Arc<std::sync::Mutex<Option<Arc<chain::SavedPath>>>>,
+    shared_head: Arc<head::SharedHead>,
 }
 
 impl BitcoinClient {
@@ -57,32 +56,9 @@ impl BitcoinClient {
         Ok(Self {
             rpc: Arc::new(rpc),
             links: Arc::default(),
+            shared_head: head::SharedHead::new(None),
             config,
         })
-    }
-
-    async fn fetch_hashes(
-        &self,
-        range: std::ops::RangeInclusive<i64>,
-        concurrency: usize,
-        observe: impl Fn(i64, BlockHash) + Sync,
-    ) -> anyhow::Result<Vec<(i64, BlockHash)>> {
-        use futures::{stream, StreamExt, TryStreamExt};
-
-        let observe = &observe;
-        stream::iter(range.clone())
-            .map(|height| async move {
-                let hash = self.rpc.get_block_hash(height as u64).await.with_context(|| {
-                    format!("Failed to fetch canonical block at height {height}")
-                })?;
-                // Record each reply before an earlier error can discard the buffered results.
-                observe(height, hash);
-                Ok::<_, anyhow::Error>((height, hash))
-            })
-            .buffered(concurrency)
-            .try_collect()
-            .await
-            .with_context(|| format!("Failed to fetch canonical L1 block window {range:?}"))
     }
 }
 
@@ -166,11 +142,12 @@ impl BitcoinOps for BitcoinClient {
         Ok(height)
     }
 
-    async fn verified_tip(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<u64> {
-        match self.check_checkpoint(checkpoint).await? {
-            CheckpointStatus::Active(start) => Ok(start.tip.into()),
-            CheckpointStatus::Replaced(block) => Err(block.replaced()),
-        }
+    async fn head(&self, max_age: std::time::Duration) -> anyhow::Result<Head> {
+        self.read_head(max_age).await
+    }
+
+    async fn is_settled(&self, txid: &Txid) -> anyhow::Result<bool> {
+        self.has_settled(txid).await
     }
 
     #[instrument(skip(self), target = "bitcoin_client")]
@@ -328,7 +305,9 @@ impl BitcoinOps for BitcoinClient {
 mod tests {
     use std::str::FromStr;
 
-    use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version, Amount, Block, Wtxid};
+    use bitcoin::{
+        absolute::LockTime, hashes::Hash, transaction::Version, Amount, Block, BlockHash, Wtxid,
+    };
     use bitcoincore_rpc::{
         json::{EstimateSmartFeeResult, GetMempoolInfoResult, GetRawTransactionResult},
     };
@@ -349,6 +328,7 @@ mod tests {
             async fn list_unspent(&self, address: &Address) -> BitcoinClientResult<Vec<OutPoint>>;
             async fn get_transaction(&self, txid: &Txid) -> BitcoinClientResult<Transaction>;
             async fn get_block_count(&self) -> BitcoinClientResult<u64>;
+            async fn get_best_block_hash(&self) -> BitcoinClientResult<BlockHash>;
             fn get_block_hash<'life0, 'async_trait>(
                 &'life0 self,
                 height: u64,
@@ -369,139 +349,9 @@ mod tests {
         BitcoinClient {
             rpc: Arc::new(mock_bitcoin_rpc),
             links: Arc::default(),
+            shared_head: head::SharedHead::new(None),
             config: ViaBtcClientConfig::for_tests(),
         }
-    }
-
-    fn hash_only_rpc() -> MockBitcoinRpc {
-        let mut rpc = MockBitcoinRpc::new();
-        rpc.expect_get_block_by_hash().never();
-        rpc
-    }
-
-    #[tokio::test]
-    async fn block_window_fetches_only_hashes_and_keeps_height_order() {
-        let later_started = Arc::new(tokio::sync::Notify::new());
-        let mut rpc = hash_only_rpc();
-        rpc.expect_get_block_hash().times(3).returning(move |height| {
-            let later_started = later_started.clone();
-            Box::pin(async move {
-                if height == 100 {
-                    later_started.notified().await;
-                } else {
-                    later_started.notify_one();
-                }
-                Ok(BlockHash::from_byte_array([height as u8; 32]))
-            })
-        });
-        let client = get_client_with_mock(rpc);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client.fetch_hashes(100..=102, 3, |_, _| {}),
-        )
-        .await
-        .expect("hash window must make progress")
-        .unwrap();
-        assert_eq!(
-            result,
-            vec![
-                (100, BlockHash::from_byte_array([100; 32])),
-                (101, BlockHash::from_byte_array([101; 32])),
-                (102, BlockHash::from_byte_array([102; 32])),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn block_window_stops_at_ordered_error_while_later_fetch_is_pending() {
-        let later_started = Arc::new(tokio::sync::Notify::new());
-        let (later_sender, mut later_dropped) = tokio::sync::oneshot::channel::<()>();
-        let mut later_sender = Some(later_sender);
-        let mut rpc = hash_only_rpc();
-        rpc.expect_get_block_hash().times(3).returning(move |height| {
-            let later_started = later_started.clone();
-            match height {
-                100 => Box::pin(async { Ok(BlockHash::from_byte_array([100; 32])) }),
-                101 => Box::pin(async move {
-                    later_started.notified().await;
-                    Err(BitcoinError::Rpc("height 101 failed".into()))
-                }),
-                102 => {
-                    let sender = later_sender.take().unwrap();
-                    Box::pin(async move {
-                        let _sender = sender;
-                        later_started.notify_one();
-                        futures::future::pending().await
-                    })
-                }
-                _ => panic!("unexpected block height {height}"),
-            }
-        });
-        let client = get_client_with_mock(rpc);
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            client.fetch_hashes(100..=102, 3, |_, _| {}),
-        )
-        .await
-        .expect("ordered error must not wait for the later fetch")
-        .unwrap_err();
-        assert_eq!(
-            error.chain().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "Failed to fetch canonical L1 block window 100..=102",
-                "Failed to fetch canonical block at height 101",
-                "RPC error: height 101 failed",
-            ]
-        );
-        assert_eq!(
-            later_dropped.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_window_keeps_an_already_observed_replacement_at_a_higher_height() {
-        let mut saved = ScanCheckpoint::at(101, BlockHash::all_zeros());
-        saved.required = Some(ScanCheckpoint::at(102, BlockHash::all_zeros()).block);
-        // Both saved heights disagree. The later one replies first, then the earliest request fails.
-        let ready = Arc::new([tokio::sync::Notify::new(), tokio::sync::Notify::new()]);
-        let mut rpc = hash_only_rpc();
-        rpc.expect_get_block_hash().times(3).returning(move |height| {
-            let ready = ready.clone();
-            Box::pin(async move {
-                match height {
-                    102 => ready[1].notify_one(),
-                    101 => {
-                        ready[1].notified().await;
-                        ready[0].notify_one();
-                    }
-                    _ => {
-                        ready[0].notified().await;
-                        return Err(BitcoinError::Rpc("height 100 failed".into()));
-                    }
-                }
-                Ok(BlockHash::from_byte_array([1; 32]))
-            })
-        });
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            DetectorWindow::default().check(
-                &get_client_with_mock(rpc),
-                &zksync_config::configs::via_reorg_detector::ViaReorgDetectorConfig::for_tests(),
-                100..=102,
-                &[],
-                Some(saved),
-            ),
-        )
-        .await
-        .expect("the higher reply must be able to finish first")
-        .err()
-        .expect("the failed window cannot supply headers");
-        assert_eq!(
-            error.downcast_ref::<zksync_types::btc_block::ReplacedBlock>().unwrap().0,
-            saved.block
-        );
-        assert!(format!("{error:#}").contains("height 100 failed"));
     }
 
     #[tokio::test]

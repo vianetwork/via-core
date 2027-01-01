@@ -189,19 +189,6 @@ impl ViaVotesDal<'_, '_> {
         Ok(())
     }
 
-    /// First batch whose proof or retained vote lies in the reverted suffix.
-    pub async fn get_l1_batch_number_affected_by_source_reorg(
-        &mut self,
-        last_retained_l1_block: i64,
-    ) -> DalResult<Option<i64>> {
-        sqlx::query("SELECT MIN(l1_batch_number) AS batch FROM via_votable_transactions WHERE source_l1_block_number > $1")
-            .bind(last_retained_l1_block)
-            .map(|row: sqlx::postgres::PgRow| row.get::<Option<i64>, _>("batch"))
-            .instrument("get_l1_batch_number_affected_by_source_reorg")
-            .fetch_one(self.storage)
-            .await
-    }
-
     /// Returns (not_ok_votes, ok_votes, total_votes) for the given `votable_transaction_id`.
     pub async fn get_vote_count(&mut self, id: i64) -> DalResult<(i64, i64, i64)> {
         let row = sqlx::query!(

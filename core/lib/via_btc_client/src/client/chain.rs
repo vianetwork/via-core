@@ -31,7 +31,6 @@ pub enum CheckpointStatus {
 pub struct ActiveCheckpoint {
     pub(crate) block: BitcoinBlock,
     pub(crate) branch: Branch,
-    hints: Vec<(i64, BlockHash)>,
     pub tip: u32,
 }
 
@@ -50,36 +49,9 @@ impl ActiveCheckpoint {
         Ok(path)
     }
 
-    /// Detector rows can locate headers. Only Bitcoin can establish active membership.
-    pub fn with_headers(mut self, rows: &[(i64, String)], tip: u32) -> Self {
-        self.branch.capture = Capture::Detector(tip);
-        if rows.len() >= 3 {
-            self.hints =
-                rows.iter().filter_map(|(h, hash)| Some((*h, hash.parse().ok()?))).collect();
-        }
-        self
-    }
-
-    pub fn end_height(&self, confirmations: u64, chunk: u32) -> u32 {
-        self.tip
-            .saturating_sub(u32::try_from(confirmations).unwrap_or(u32::MAX))
-            .min(self.block.height.saturating_add(chunk))
-    }
-
-    /// Sparse detector pages can include rows beyond the saved proposal.
-    pub fn check_saved_headers(&self, rows: Vec<(i64, String)>) -> anyhow::Result<()> {
-        let end =
-            self.branch.saved.and_then(|s| s.required).context("Missing saved Bitcoin path")?;
-        for (number, recorded) in rows {
-            if number > i64::from(end.height) {
-                break;
-            }
-            let height = u32::try_from(number)?;
-            let hash =
-                self.branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
-            BitcoinBlock { height, hash }.check_detector(&recorded)?;
-        }
-        Ok(())
+    /// Holds only for blocks up to the saved proposal, whose ancestry was just proved.
+    pub fn descends_from(&self, block: BitcoinBlock) -> bool {
+        self.branch.path_hash(block.height) == Some(block.hash)
     }
 }
 
@@ -124,16 +96,9 @@ pub(crate) struct Branch {
     anchors: BTreeMap<u32, BlockHash>,
     // The path and anchors already record the hash at each inclusion height.
     inclusion_heights: Option<(u32, u32)>,
-    capture: Capture,
+    // History also stores the path from the scan to a later proposal.
+    keeps_path: bool,
     pub(crate) verified: Vec<BitcoinBlock>,
-}
-
-#[derive(Debug, Default, PartialEq)]
-enum Capture {
-    #[default]
-    None,
-    Detector(u32),
-    History,
 }
 
 enum HeaderSource {
@@ -144,11 +109,12 @@ enum HeaderSource {
 pub(super) struct ActiveHeader {
     pub block: BitcoinBlock,
     pub parent: BlockHash,
+    pub bits: u32,
     pub next: Option<BlockHash>,
     pub tip: u32,
 }
 
-pub(super) fn checked_parent(raw: &GetBlockHeaderResult) -> anyhow::Result<BlockHash> {
+fn checked_header(raw: &GetBlockHeaderResult) -> anyhow::Result<Header> {
     let header = Header {
         version: raw.version,
         prev_blockhash: raw.previous_block_hash.context("Missing Bitcoin parent")?,
@@ -158,7 +124,7 @@ pub(super) fn checked_parent(raw: &GetBlockHeaderResult) -> anyhow::Result<Block
         nonce: raw.nonce,
     };
     ensure!(header.block_hash() == raw.hash, "Invalid Bitcoin header for {}", raw.hash);
-    Ok(header.prev_blockhash)
+    Ok(header)
 }
 
 impl ActiveHeader {
@@ -172,14 +138,20 @@ impl ActiveHeader {
             raw.hash == hash && expected.unwrap_or(height) == height && raw.confirmations > 0,
             "Inconsistent Bitcoin header for {hash} at {height}"
         );
-        let parent = checked_parent(raw)?;
+        let header = checked_header(raw)?;
         let tip =
             height.checked_add(raw.confirmations as u32 - 1).context("Bitcoin tip overflow")?;
-        Ok(Self { block: BitcoinBlock { height, hash }, parent, next: raw.next_block_hash, tip })
+        Ok(Self {
+            block: BitcoinBlock { height, hash },
+            parent: header.prev_blockhash,
+            bits: header.bits.to_consensus(),
+            next: raw.next_block_hash,
+            tip,
+        })
     }
 
     // The parent is committed by the header, but the successor is a separate claim about the active tip.
-    pub(super) fn checked_successor(&self) -> anyhow::Result<Option<BlockHash>> {
+    fn checked_successor(&self) -> anyhow::Result<Option<BlockHash>> {
         let height = self.block.height;
         ensure!(
             (self.tip == height) == self.next.is_none(),
@@ -249,10 +221,10 @@ impl BitcoinClient {
         &self,
         saved: ScanCheckpoint,
         config: &zksync_config::ViaBtcWatchConfig,
-        first_replaced: Option<i64>,
+        stopped: Option<i64>,
     ) -> anyhow::Result<ScanCheckpoint> {
-        if let Some(height) = first_replaced {
-            saved.ensure_unaffected(height)?;
+        if let Some(height) = stopped {
+            anyhow::bail!("Bitcoin reader stopped at replaced block {height}. Preserve the stop and reconcile.");
         }
         let height = saved.block.height;
         ensure!(
@@ -270,7 +242,7 @@ impl BitcoinClient {
         &self,
         saved: ScanCheckpoint,
     ) -> anyhow::Result<CheckpointStatus> {
-        self.check_branch(saved, Capture::None).await
+        self.check_branch(saved, false).await
     }
 
     /// History already stores the opening path, so the scan returns only new evidence.
@@ -278,28 +250,30 @@ impl BitcoinClient {
         &self,
         saved: ScanCheckpoint,
     ) -> anyhow::Result<CheckpointStatus> {
-        self.check_branch(saved, Capture::History).await
+        self.check_branch(saved, true).await
     }
 
     async fn check_branch(
         &self,
         saved: ScanCheckpoint,
-        capture: Capture,
+        keeps_path: bool,
     ) -> anyhow::Result<CheckpointStatus> {
-        let branch = match self.open_path(saved, capture).await {
+        let branch = match self.open_path(saved, keeps_path).await {
             Ok(branch) => branch,
             Err(err) => return Ok(CheckpointStatus::Replaced(err.downcast::<ReplacedBlock>()?.0)),
         };
-        let start =
-            ActiveCheckpoint { block: saved.block, tip: branch.tip, branch, hints: Vec::new() };
-        Ok(CheckpointStatus::Active(start))
+        Ok(CheckpointStatus::Active(ActiveCheckpoint {
+            block: saved.block,
+            tip: branch.tip,
+            branch,
+        }))
     }
 
-    async fn open_path(&self, saved: ScanCheckpoint, capture: Capture) -> anyhow::Result<Branch> {
+    async fn open_path(&self, saved: ScanCheckpoint, keeps_path: bool) -> anyhow::Result<Branch> {
         let block = saved.block;
         let end = saved.through();
         let mut branch =
-            Branch { saved: Some(saved), tip: end.height, capture, ..Branch::default() };
+            Branch { saved: Some(saved), tip: end.height, keeps_path, ..Branch::default() };
         branch.observe(block)?;
         branch.observe(end)?;
         let cached = self.links.try_lock().ok().and_then(|mut links| {
@@ -415,11 +389,11 @@ impl BitcoinClient {
             // An inactive header can prove its parent but never an active successor.
             // Only a saved block has an independently known height if its header is malformed.
             let parent = match source {
-                HeaderSource::Transaction { confirmed: true, .. } => Some(checked_parent(&raw)?),
+                HeaderSource::Transaction { confirmed: true, .. } => Some(checked_header(&raw)?.prev_blockhash),
                 HeaderSource::Block(_)
                     if branch.saved.is_some_and(|s| height <= s.through().height) =>
                 {
-                    checked_parent(&raw).ok()
+                    checked_header(&raw).ok().map(|header| header.prev_blockhash)
                 }
                 _ => None,
             };
@@ -479,33 +453,26 @@ impl BitcoinClient {
                 // The child has been checked against its parent's active successor.
                 branch.anchors.remove(&child);
             }
-            match branch.capture {
-                Capture::None => {}
-                Capture::Detector(tip) if last.height > tip => {}
-                _ => push_link(&mut branch.verified, last, last.height - first)?,
+            if branch.keeps_path {
+                push_link(&mut branch.verified, last, last.height - first)?;
             }
             last = BitcoinBlock { height: last.height - 1, hash: header.parent };
         }
         Ok(())
     }
 
-    // One active header names three consecutive blocks. A missing or stale hint proves nothing.
+    // One active header names three consecutive blocks. A failed lookup only loses the shortcut.
     async fn neighbors(
         &self,
         branch: &mut Branch,
         height: u32,
-        hint: Option<BlockHash>,
     ) -> anyhow::Result<Option<BlockHash>> {
-        let hash = match hint {
-            Some(hash) => hash,
-            None => {
-                let Ok(block) = self.block_at(height).await else { return Ok(None) };
-                branch.observe(block)?;
-                block.hash
-            }
+        let Ok(block) = self.block_at(height).await else { return Ok(None) };
+        branch.observe(block)?;
+        let Ok(raw) = self.rpc.get_block_header_info(&block.hash).await else { return Ok(None) };
+        let Ok(header) = ActiveHeader::check(&raw, block.hash, Some(height)) else {
+            return Ok(None);
         };
-        let Ok(raw) = self.rpc.get_block_header_info(&hash).await else { return Ok(None) };
-        let Ok(header) = ActiveHeader::check(&raw, hash, Some(height)) else { return Ok(None) };
         branch.observe_header(&header)?;
         Ok(Some(header.parent))
     }
@@ -527,18 +494,7 @@ impl BitcoinClient {
             Some(hash) => Some(hash),
             // Leave a single spare lookup at the front. An early wallet change then costs no lookahead.
             None if remaining >= 3 && remaining % 3 != 1 => {
-                let middle = height + 1;
-                let hint = start
-                    .hints
-                    .binary_search_by_key(&i64::from(middle), |r| r.0)
-                    .ok()
-                    .map(|i| start.hints[i].1);
-                let parent = self.neighbors(branch, middle, hint).await?;
-                if hint.is_some() && parent.is_none() {
-                    // One stale branch can otherwise cost a full set of RPC retries at every probe.
-                    start.hints.clear();
-                }
-                parent
+                self.neighbors(branch, height + 1).await?
             }
             None => None,
         };
@@ -547,15 +503,13 @@ impl BitcoinClient {
             None => self.block_at(height).await?,
         };
         let body = self.checked_block(branch, block).await?;
-        if branch.capture != Capture::None {
-            branch.verified.push(block);
-        }
+        branch.verified.push(block);
         Ok((block, body))
     }
 
     /// Check the end of the proved path after staging effects, immediately before commit.
     pub async fn confirm_checkpoint(&self, checkpoint: ScanCheckpoint) -> anyhow::Result<()> {
-        self.confirm_progress(None, checkpoint, 0).await
+        self.confirm_progress(None, checkpoint).await
     }
 
     /// Losing a staged block only aborts this scan. Losing saved evidence also prevents a restart.
@@ -563,16 +517,8 @@ impl BitcoinClient {
         &self,
         saved: Option<ScanCheckpoint>,
         next: ScanCheckpoint,
-        minimum_tip: u64,
     ) -> anyhow::Result<()> {
         let last = next.through();
-        // Separate tip and hash reads could describe different chains.
-        if minimum_tip > u64::from(last.height) {
-            let mut check = Branch { saved, tip: minimum_tip.try_into()?, ..Branch::default() };
-            check.observe(last)?;
-            self.header(&mut check, HeaderSource::Block(last)).await?;
-            return Ok(());
-        }
         let active = self.rpc.get_block_hash(last.height.into()).await?;
         if active != last.hash {
             if Some(last) == saved.map(ScanCheckpoint::through) {
@@ -689,20 +635,11 @@ impl BitcoinClient {
         };
         let scanned = branch.verified.len();
         self.walk(branch, last, end.height).await?;
-        // Detector rows may arrive between scans of one saved path.
-        let capture = std::mem::take(&mut branch.capture);
-        if let Capture::Detector(tip) = capture {
-            for height in (block.height..end.height.min(tip)).rev() {
-                let height = height + 1;
-                let hash = branch.path_hash(height).context("Missing verified Bitcoin ancestor")?;
-                let remaining = height - block.height;
-                push_link(&mut branch.verified, BitcoinBlock { height, hash }, remaining)?;
-            }
-        }
+        let keeps_path = std::mem::take(&mut branch.keeps_path);
         branch.verified[scanned..].reverse();
         self.walk(branch, saved.block, first).await?;
         // A new dependency extends the stored path above its previous endpoint.
-        if capture == Capture::History && last.height > end.height {
+        if keeps_path && last.height > end.height {
             let count = CACHED_HASHES.min((last.height - block.height) as usize);
             let mut parents = Vec::with_capacity(count);
             let extension = branch.verified[scanned..].iter().rev().chain([&end]);
@@ -716,29 +653,28 @@ impl BitcoinClient {
 }
 
 #[test]
-fn detector_checks_links_below_the_retained_prefix() -> anyhow::Result<()> {
+fn ancestry_covers_links_below_the_retained_prefix() {
     use bitcoin::hashes::Hash;
 
-    let hash = |height| BlockHash::from_byte_array([height; 32]);
-    let path = SavedPath {
-        end: BitcoinBlock { height: 5, hash: hash(5) },
-        parents: vec![hash(4), hash(3)],
+    let block = |height: u8| BitcoinBlock {
+        height: height.into(),
+        hash: BlockHash::from_byte_array([height; 32]),
     };
-    let block = BitcoinBlock { height: 1, hash: hash(1) };
-    let required = Some(BitcoinBlock { height: 4, hash: hash(4) });
+    let path = SavedPath { end: block(5), parents: vec![block(4).hash, block(3).hash] };
+    let saved = ScanCheckpoint { block: block(1), required: Some(block(4)) };
     let active = ActiveCheckpoint {
-        block,
+        block: block(1),
         tip: 4,
         branch: Branch {
-            saved: Some(ScanCheckpoint { block, required }),
+            saved: Some(saved),
             path: Some(Arc::new(path)),
-            uncached: vec![hash(2), hash(1)],
+            uncached: vec![block(2).hash, block(1).hash],
             ..Branch::default()
         },
-        hints: vec![],
     };
-    assert_eq!(active.branch.path_hash(5), None);
-    active.check_saved_headers((1..=4).map(|h| (i64::from(h), hash(h).to_string())).collect())?;
-    assert!(active.check_saved_headers(vec![(2, hash(3).to_string())]).is_err());
-    Ok(())
+    for height in 1..=4 {
+        assert!(active.descends_from(block(height)));
+    }
+    assert!(!active.descends_from(block(5)));
+    assert!(!active.descends_from(BitcoinBlock { height: 2, ..block(3) }));
 }

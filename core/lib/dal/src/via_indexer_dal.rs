@@ -1,8 +1,10 @@
 use zksync_db_connection::{
     advisory_lock::{AdvisoryLockKey, TransactionAdvisoryLock},
     connection::Connection,
+    error::DalResult,
     instrument::InstrumentExt,
 };
+use zksync_types::btc_block::BitcoinBlock;
 
 use crate::{Core, CoreDal};
 
@@ -46,7 +48,7 @@ impl ViaIndexerDal<'_, '_> {
         Ok(())
     }
 
-    /// Lets only one main-node Bitcoin scan, header update, initialization or recovery run at a time.
+    /// Lets only one main-node Bitcoin scan, initialization or admission run at a time.
     /// Call it inside the transaction that commits the work, before reading progress, fetching blocks or taking other locks.
     /// The key is a two-integer pair with its own first number, so it collides neither with the verifier's
     /// bigint keys nor with its two-integer wallet-session keys.
@@ -60,5 +62,12 @@ impl ViaIndexerDal<'_, '_> {
             .map_err(Into::into)
     }
 
-    zksync_db_connection::bitcoin_checkpoint_queries!(watch, Core, record_displaced_checkpoint);
+    pub async fn stop_at(&mut self, block: BitcoinBlock) -> DalResult<()> {
+        self.storage
+            .via_l1_block_dal()
+            .record_stop(block.height)
+            .await
+    }
+
+    zksync_db_connection::bitcoin_checkpoint_queries!(watch, Core);
 }

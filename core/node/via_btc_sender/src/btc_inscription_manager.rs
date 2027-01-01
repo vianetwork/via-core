@@ -29,12 +29,6 @@ impl ViaBtcInscriptionManager {
             if let Err(err) = self.loop_iteration(&mut storage).await {
                 METRICS.manager_errors.inc();
                 tracing::error!("Failed to process btc_sender_inscription_manager: {err:#}");
-                drop(storage);
-                zksync_dal::via_indexer_dal::ViaIndexerDal::retry_displacement(
-                    &self.pool, err, timer.period(), stop_receiver.changed(),
-                )
-                .await
-                .context("Main Bitcoin sender stopped before confirming the recovery marker")?;
             }
         }
 
@@ -60,10 +54,6 @@ impl ViaBtcInscriptionManager {
         request: &ViaBtcInscriptionRequest,
         pair: &ViaBtcInscriptionRequestHistory,
     ) -> anyhow::Result<()> {
-        let (saved, wallets) = storage.via_indexer_dal().inscription_source().await?;
-        wallets.is_valid_sequencer_address(self.inscriber.inscriber_address()?)?;
-        let tip = self.inscriber.verified_tip(saved).await;
-        storage.via_indexer_dal().retain_displacement(tip).await?;
         if storage.btc_sender_dal().confirm_inscription(request.id, pair.id).await? {
             if let Ok(kind) = request.request_type.parse::<ViaBtcInscriptionRequestType>() {
                 record_batch(request.id, BlockL1Stage::Mined, kind);

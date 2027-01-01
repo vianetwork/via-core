@@ -11,8 +11,9 @@ pub struct ViaBtcWatchConfig {
     /// Service interval in milliseconds.
     pub poll_interval: u64,
 
-    /// Blocks required above the node's scan position. The history indexer follows the tip.
-    pub block_confirmations: u64,
+    /// Blocks required above every block this node acts on. The history indexer follows the tip.
+    /// Testnet4 ignores this number and requires two blocks with real work.
+    pub block_confirmations: u32,
 
     /// A node restart can only assert its existing checkpoint. History ignores this height.
     pub start_l1_block_number: u32,

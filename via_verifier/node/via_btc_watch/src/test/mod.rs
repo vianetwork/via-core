@@ -25,8 +25,6 @@ use crate::VerifierBtcWatch;
 mod checkpoint;
 mod verifier;
 
-type FetchBarrier = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
-
 async fn seed_wallets(
     storage: &mut Connection<'_, Verifier>,
     wallets: &SystemWallets,
@@ -43,7 +41,6 @@ struct BitcoinFixture {
     chain: Arc<Mutex<bitcoin_chain::Chain>>,
     payment_hash: Option<BlockHash>,
     requests: Arc<AtomicUsize>,
-    fetch_barrier: Arc<Mutex<Option<FetchBarrier>>>,
     _server: BitcoinRpcServer,
     wallets: SystemWallets,
 }
@@ -54,20 +51,11 @@ impl BitcoinFixture {
         chain.block(1, 0, vec![]);
         let chain = Arc::new(Mutex::new(chain));
         let requests = Arc::new(AtomicUsize::new(0));
-        let fetch_barrier = Arc::new(Mutex::new(None::<FetchBarrier>));
         let server = {
             let chain = chain.clone();
             let requests = requests.clone();
-            let fetch_barrier = fetch_barrier.clone();
             BitcoinRpcServer::new(Some(Duration::from_secs(5)), false, move |_, request| {
                 requests.fetch_add(1, Ordering::SeqCst);
-                if request["method"] == "getblock" {
-                    let barrier = fetch_barrier.lock().unwrap().take();
-                    if let Some((entered, release)) = barrier {
-                        entered.send(()).unwrap();
-                        release.recv_timeout(Duration::from_secs(20)).unwrap();
-                    }
-                }
                 chain.lock().unwrap().answer(&request)
             })?
         };
@@ -78,7 +66,6 @@ impl BitcoinFixture {
             chain,
             payment_hash: None,
             requests,
-            fetch_barrier,
             _server: server,
             wallets,
         })
@@ -95,11 +82,18 @@ impl BitcoinFixture {
     }
 
     fn watcher(&self, pool: ConnectionPool<Verifier>) -> anyhow::Result<VerifierBtcWatch> {
-        let client = self.client.clone();
-        let indexer = BitcoinInscriptionIndexer::new(client, Arc::new(self.wallets.clone()));
-        let mut config = ViaBtcWatchConfig::for_tests();
-        config.block_confirmations = 0;
-        VerifierBtcWatch::new(config, indexer, pool)
+        self.watcher_behind(pool, 0)
+    }
+
+    fn watcher_behind(
+        &self,
+        pool: ConnectionPool<Verifier>,
+        confirmations: u32,
+    ) -> anyhow::Result<VerifierBtcWatch> {
+        let client = (*self.client).clone().with_confirmations(confirmations);
+        let indexer =
+            BitcoinInscriptionIndexer::new(Arc::new(client), Arc::new(self.wallets.clone()));
+        VerifierBtcWatch::new(ViaBtcWatchConfig::for_tests(), indexer, pool)
     }
 
     async fn seeded_store(
@@ -119,14 +113,7 @@ impl BitcoinFixture {
     ) -> anyhow::Result<()> {
         let saved = self.chain.lock().unwrap().checkpoint(cursor);
         seed_wallets(storage, &self.wallets, saved).await?;
-        self.sync_headers(storage).await
-    }
-
-    async fn sync_headers(&self, storage: &mut Connection<'_, Verifier>) -> anyhow::Result<()> {
-        let blocks = self.chain.lock().unwrap().canonical.clone();
-        for (height, hash) in blocks {
-            storage.via_l1_block_dal().insert_l1_block(i64::from(height), hash.to_string()).await?;
-        }
+        storage.via_l1_block_dal().save_l1_blocks(&[saved.block]).await?;
         Ok(())
     }
 }
@@ -136,12 +123,12 @@ async fn rotated_wallet_stops_reconciliation_after_checkpoint_verification() -> 
     use via_test_utils::utils::test_wallets;
 
     let mut chain = bitcoin_chain::Chain::default();
-    let hash = chain.block(1, 0, vec![]);
+    chain.block(1, 0, vec![]);
     let saved = chain.checkpoint(1);
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let server = BitcoinRpcServer::new(None, false, move |_, request| {
-        assert_eq!(request["method"], "getblockheader");
+        assert_ne!(request["method"], "getblock");
         count.fetch_add(1, Ordering::SeqCst);
         chain.answer(&request)
     })?;
@@ -158,7 +145,7 @@ async fn rotated_wallet_stops_reconciliation_after_checkpoint_verification() -> 
         let fulfillment_wallet = if initialized { wallets.bridge.clone() } else { original };
         storage.via_indexer_dal().insert_wallets(&SystemWalletsDetails::try_from(wallets.clone())?, 1).await?;
         storage.via_indexer_dal().init_checkpoint("via_btc_watch", saved).await?;
-        storage.via_l1_block_dal().insert_l1_block(1, hash.to_string()).await?;
+        storage.via_l1_block_dal().save_l1_blocks(&[saved.block]).await?;
         let indexer = BitcoinInscriptionIndexer::new(client.clone(), Arc::new(wallets));
         let mut watcher =
             crate::VerifierBtcWatch::new(ViaBtcWatchConfig::for_tests(), indexer, pool.clone())?
@@ -169,7 +156,7 @@ async fn rotated_wallet_stops_reconciliation_after_checkpoint_verification() -> 
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(2), watcher.loop_iteration(&mut storage)).await;
         assert!(result?.is_err(), "a rotated wallet must stop the watcher");
-        assert_eq!(requests.swap(0, Ordering::SeqCst), 1);
+        assert_ne!(requests.swap(0, Ordering::SeqCst), 0);
         assert_eq!(storage.via_indexer_dal().watch_checkpoint().await?.block.height, 1);
     }
     Ok(())

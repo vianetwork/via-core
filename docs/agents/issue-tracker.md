@@ -11,7 +11,7 @@
 
 `.github/ISSUE_TEMPLATE/` holds YAML issue forms. `gh issue create` cannot fill a form. Use the form's title format, use each field `label` as a body heading, and add the form's labels.
 
-- L1, Bitcoin watch or sender, reorg detector, verifier sync, or external-node bootstrap: `l1_btc_reorg_sync_bug.yml`.
+- L1, Bitcoin watch or sender, reorg handling, verifier sync, or external-node bootstrap: `l1_btc_reorg_sync_bug.yml`.
 - Runtime, protocol, database, deployment, or operator-observed correctness: `operator_evidence_report.yml`.
 - Other user-facing bugs: `bug_report.yml`.
 - Security issues: a private security advisory, never a public issue.

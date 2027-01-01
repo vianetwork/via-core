@@ -3,7 +3,7 @@ use std::{fmt::Debug, sync::Arc, time::Duration};
 use anyhow::Context;
 use bitcoin::{absolute::LockTime, secp256k1::Secp256k1, Address, Network, Transaction};
 use serde_json::{json, Value};
-use via_btc_client::{bootstrap::ViaBootstrap, traits::BitcoinOps, types::BitcoinError};
+use via_btc_client::{bootstrap::ViaBootstrap, types::BitcoinError};
 use via_indexer_dal::{via_indexer_dal::HISTORY_OWNER, ConnectionPool, Indexer, IndexerDal};
 use via_test_utils::{
     bitcoin_chain::{self, fixture_wallets, keypair, p2wpkh, Chain},
@@ -800,32 +800,11 @@ async fn a_confirmed_proposal_can_prove_displacement_even_after_switchback() -> 
 }
 
 #[tokio::test]
-async fn a_growing_tip_cannot_admit_a_replaced_proposal_during_the_first_walk() -> anyhow::Result<()>
-{
-    let (fixture, source) = Fixture::late_proposal(5).await?;
-    let saved = fixture.position().await?;
-    let common = json!(source.lock().unwrap().canonical[&3]);
-    let server = reply_to(source, "getblockheader", common, |chain, req| {
-        chain.block(5, 1, vec![]);
-        chain.block(6, 1, vec![]);
-        chain.answer(req)
-    })?;
-    let client = bitcoin_chain::regtest_client(&server.url("admission"));
-    let error = client.verified_tip(saved).await.unwrap_err();
-    assert_eq!(error.downcast::<ReplacedBlock>()?.0, saved.through());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_shorter_tip_during_the_saved_walk_pauses_admission_and_history() -> anyhow::Result<()> {
+async fn a_shorter_tip_during_the_saved_walk_pauses_history() -> anyhow::Result<()> {
     let (fixture, source) = Fixture::late_proposal(4).await?;
-    let saved = fixture.position().await?;
     // The dependency at 4 is active when checked. Its parent then reports a tip of 3.
     let server = stale_tip(source, 3)?;
-    let client = bitcoin_chain::regtest_client(&server.url("admission"));
-    let reason = "Bitcoin tip 3 is below 4";
-    assert_retry(client.verified_tip(saved).await, reason);
-    assert_retry(fixture.poll_at(&server.url("reader")).await, reason);
+    assert_retry(fixture.poll_at(&server.url("reader")).await, "Bitcoin tip 3 is below 4");
     assert_eq!(fixture.checkpoint().await?, 2);
     assert!(fixture.deposits().await?.is_empty());
     assert_eq!(fixture.reopen_wallets().await?, fixture_wallets());

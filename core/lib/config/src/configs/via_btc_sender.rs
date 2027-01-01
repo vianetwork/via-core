@@ -18,9 +18,6 @@ pub struct ViaBtcSenderConfig {
     // The max number of inscription in flight
     pub max_txs_in_flight: i64,
 
-    /// Number of block confirmations required to mark the inscription request as confirmed.
-    pub block_confirmations: u32,
-
     /// The identifier of the DA layer.
     pub da_identifier: Option<String>,
 
@@ -70,7 +67,6 @@ impl ViaBtcSenderConfig {
             max_aggregated_blocks_to_commit: 1,
             max_aggregated_proofs_to_commit: 1,
             max_txs_in_flight: 1,
-            block_confirmations: 0,
             da_identifier: None,
             wallet_address: "".into(),
             block_time_to_commit: None,

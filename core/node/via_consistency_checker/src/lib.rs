@@ -326,11 +326,12 @@ async fn commitment_sequencer(
         block.height
     );
     let rows = storage.via_l1_block_dal().list_l1_blocks(block.height.into(), 1).await?;
-    let (_, hash) = rows
-        .first()
-        .filter(|row| row.0 == i64::from(block.height))
-        .with_context(|| format!("Missing Bitcoin header at {}", block.height))?;
-    block.check_detector(hash)?;
+    anyhow::ensure!(
+        rows.first() == Some(&(block.height.into(), block.hash.to_string())),
+        "Bitcoin reader has not saved block {} ({}). Retry after it catches up.",
+        block.height,
+        block.hash
+    );
     Ok(storage.via_indexer_dal().wallets_at(opening).await?.sequencer)
 }
 
@@ -391,7 +392,7 @@ async fn delayed_checks_use_the_sequencer_at_the_opening_of_the_mined_block() ->
     let rotation = ScanCheckpoint::at(2, BlockHash::from_byte_array([2; 32]));
     let next = ScanCheckpoint::at(3, BlockHash::from_byte_array([3; 32]));
     for block in [rotation.block, next.block] {
-        db.via_l1_block_dal().insert_l1_block(block.height.into(), block.hash.to_string()).await?;
+        db.via_l1_block_dal().save_l1_blocks(&[block]).await?;
     }
     db.via_indexer_dal().init_checkpoint("via_btc_watch", rotation).await?;
     assert!(commitment_sequencer(&pool, next.block).await.is_err());
@@ -400,7 +401,7 @@ async fn delayed_checks_use_the_sequencer_at_the_opening_of_the_mined_block() ->
     assert_eq!(commitment_sequencer(&pool, rotation.block).await?, address(1));
     let replaced = BitcoinBlock { hash: next.block.hash, ..rotation.block };
     assert!(commitment_sequencer(&pool, replaced).await.is_err());
-    db.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
+    db.via_l1_block_dal().record_stop(2).await?;
     assert!(commitment_sequencer(&pool, rotation.block).await.is_err());
     Ok(())
 }

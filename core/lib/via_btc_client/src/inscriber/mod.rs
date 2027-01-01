@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{collections::HashSet, future::Future, sync::Arc};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use bitcoin::{
@@ -196,13 +196,19 @@ impl Inscriber {
         self.publish_inscription(input, inscriber_info).await
     }
 
-    // Keep the tip check lazy so the reader lock is acquired before the first RPC.
-    pub fn verified_tip(
-        &self,
-        saved: ScanCheckpoint,
-    ) -> impl Future<Output = Result<u64>> + 'static {
+    /// The tip to record with a send, or an error unless the reader is at the settled block.
+    // Keep the check lazy so the reader lock is acquired before the first RPC.
+    pub fn tip_above(&self, saved: ScanCheckpoint) -> impl Future<Output = Result<u32>> + 'static {
         let client = self.client.clone();
-        async move { client.verified_tip(saved).await }
+        async move {
+            let head = client.head(Duration::ZERO).await?;
+            let (at, settled) = (saved.block.height, head.settled().height);
+            anyhow::ensure!(
+                head.is_at(saved),
+                "Bitcoin reader at {at} is not at settled block {settled}"
+            );
+            Ok(head.tip().height)
+        }
     }
 
     async fn publish_inscription(

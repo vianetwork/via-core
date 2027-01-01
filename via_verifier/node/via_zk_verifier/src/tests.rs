@@ -19,6 +19,7 @@ use via_verification::{
     version_28::types::ProveBatches as ProveBatchesV28,
 };
 use via_verifier_dal::{via_store_mode_dal::StoreMode, via_transactions_dal::L1ToL2Transaction};
+use zksync_config::ViaBtcWatchConfig;
 use zksync_object_store::{Bucket, MockObjectStore, ObjectStore, ObjectStoreError, StoredObject};
 use zksync_types::{
     protocol_version::{ProtocolSemanticVersion, VersionPatch},
@@ -341,7 +342,7 @@ async fn a_strict_store_rolls_back_a_development_approval() {
 #[tokio::test]
 async fn a_reorg_before_commit_writes_nothing() {
     let (mut storage, tx_id, deposit, pubdata) = approval_fixture(false, false).await;
-    storage.via_l1_block_dal().insert_reorg_metadata(1, BATCH).await.unwrap();
+    storage.via_l1_block_dal().record_stop(1).await.unwrap();
     let committed =
         record_approval(&mut storage, BATCH, tx_id, Approval::Verified, &pubdata, None, 1)
             .await
@@ -493,7 +494,7 @@ async fn lifecycle_fixture_with_genesis(
     let mut chain = Chain::default();
     chain.canonical.insert(0, genesis.block_hash());
     let included = chain.block(1, 0, vec![batch_tx.clone(), proof_tx.clone()]);
-    storage.via_l1_block_dal().insert_l1_block(1, included.to_string()).await.unwrap();
+    storage.via_l1_block_dal().save_l1_blocks(&[chain.checkpoint(1).block]).await.unwrap();
     storage.via_indexer_dal().init_checkpoint("via_btc_watch", chain.checkpoint(1)).await.unwrap();
     let version = v28_patches(&[0])[0];
     storage
@@ -608,7 +609,6 @@ async fn lifecycle_fixture_with_genesis(
             pubdata: pubdata.encode_pubdata(),
         }),
         client.clone(),
-        ViaBtcWatchConfig::for_tests(),
         store.clone(),
     )
     .await
@@ -624,12 +624,13 @@ async fn the_same_height_on_a_different_branch_cannot_authorize_a_vote() {
         let saved = db.via_indexer_dal().watch_checkpoint().await.unwrap().block;
         fixture.replace_saved_block(during_verification);
         let before = durable_effects(&mut db).await;
-        let error = fixture.verifier.loop_iteration(&mut db).await.unwrap_err();
-        assert!(error.to_string().contains("replaced"), "{error:#}");
-        assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), Some((1, 0)));
-        fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
         fixture.verifier.loop_iteration(&mut db).await.unwrap();
         assert_eq!(durable_effects(&mut db).await, before);
+        // Only the reader may decide that Bitcoin replaced the block. The verifier waits.
+        assert_eq!(db.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), None);
+        fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
+        fixture.verifier.loop_iteration(&mut db).await.unwrap();
+        assert_ne!(durable_effects(&mut db).await, before);
     }
 }
 
@@ -669,7 +670,7 @@ async fn restart_cannot_authorize_an_earlier_proof_with_a_new_verifier_set() -> 
         chain.checkpoint(2)
     };
     let mut scan = BTC_WATCH_OWNER.begin(&mut db).await?;
-    scan.via_l1_block_dal().insert_l1_block(2, saved.block.hash.to_string()).await?;
+    scan.via_l1_block_dal().save_l1_blocks(&[saved.block]).await?;
     scan.via_indexer_dal()
         .advance_checkpoint("via_btc_watch", saved, &rotated.clone().try_into()?)
         .await?;
@@ -726,7 +727,7 @@ async fn restoring_the_original_verifiers_does_not_authorize_an_intervening_vote
         }
         let mut scan = BTC_WATCH_OWNER.begin(&mut db).await?;
         scan.via_l1_block_dal()
-            .insert_l1_block(height.into(), saved.block.hash.to_string())
+            .save_l1_blocks(&[saved.block])
             .await?;
         if height == 3 {
             scan.via_votes_dal()
@@ -758,8 +759,12 @@ async fn restoring_the_original_verifiers_does_not_authorize_an_intervening_vote
 async fn incomplete_proof_evidence_cannot_authorize_a_verdict() -> anyhow::Result<()> {
     let mut fixture = lifecycle_fixture(true, false).await;
     let mut db = fixture.verifier.pool.connection().await?;
-    // The detector may already know a header the reader has not reached.
-    db.via_l1_block_dal().insert_l1_block(2, "0".repeat(64)).await?;
+    // An earlier release could store a header that the reader has not reached.
+    let unread = zksync_types::btc_block::BitcoinBlock {
+        height: 2,
+        hash: bitcoin::hashes::Hash::all_zeros(),
+    };
+    db.via_l1_block_dal().save_l1_blocks(&[unread]).await?;
     for (change, reason) in [
         ("proof_l1_block_hash=repeat('0', 64)", "uncovered proof inclusion"),
         (
@@ -947,7 +952,7 @@ async fn a_later_database_error_rolls_back_the_development_marker_and_effects() 
 #[tokio::test]
 async fn a_development_reorg_rolls_back_the_marker_and_deposit_effects() {
     let (mut storage, tx_id, deposit, pubdata) = approval_fixture(true, false).await;
-    storage.via_l1_block_dal().insert_reorg_metadata(1, BATCH).await.unwrap();
+    storage.via_l1_block_dal().record_stop(1).await.unwrap();
     let before = durable_effects(&mut storage).await;
     assert!(
         !record_approval(&mut storage, BATCH, tx_id, Approval::DevAccepted, &pubdata, None, 1,)
@@ -990,7 +995,7 @@ async fn stop_releases_reader_ownership_while_bitcoin_is_still_checking() {
         let blocked = Mutex::new(blocked);
         let calls = AtomicUsize::new(0);
         let server = BitcoinRpcServer::new(None, true, move |_, request| {
-            if request["method"] == "getblockheader"
+            if request["method"] == "getbestblockhash"
                 && calls.fetch_add(1, Ordering::SeqCst) + 1 == delayed
             {
                 waiting.notify_one();
@@ -999,8 +1004,7 @@ async fn stop_releases_reader_ownership_while_bitcoin_is_still_checking() {
             chain.lock().unwrap().answer(&request)
         })
         .unwrap();
-        fixture.verifier.state =
-            ViaState::new(regtest_client(&server.url("")), ViaBtcWatchConfig::for_tests());
+        fixture.verifier.state = ViaState::new(regtest_client(&server.url("")));
         let (stop, run) = start_verifier(fixture.verifier);
         tokio::pin!(run);
         run_until_waiting(&mut run, &entered).await;
@@ -1011,7 +1015,7 @@ async fn stop_releases_reader_ownership_while_bitcoin_is_still_checking() {
         })
         .await;
         drop(release);
-        assert!(done.is_ok(), "shutdown waited for header {delayed}");
+        assert!(done.is_ok(), "shutdown waited for tip {delayed}");
         assert_eq!(durable_effects(&mut observer).await, before);
         assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), None);
     }
@@ -1113,32 +1117,6 @@ async fn shutdown_does_not_wait_for_a_blocked_checkpoint_read_after_proof_work()
     assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap(), None);
 }
 
-#[tokio::test]
-async fn shutdown_preserves_a_replacement_seen_before_or_after_proof_verification() {
-    for during_verification in [false, true] {
-        let fixture = lifecycle_fixture(true, false).await;
-        let mut observer = fixture.verifier.pool.connection().await.unwrap();
-        let mut blocker = fixture.verifier.pool.connection().await.unwrap();
-        let before = durable_effects(&mut observer).await;
-        let saved = observer.via_indexer_dal().watch_checkpoint().await.unwrap().block;
-        fixture.replace_saved_block(during_verification);
-        let mut lock = blocker.start_transaction().await.unwrap();
-        lock.via_indexer_dal().lock_withdrawal_invalidation().await.unwrap();
-        let (stop, run) = start_verifier(fixture.verifier);
-        tokio::pin!(run);
-        wait_for_blocked_query(&mut run, &mut observer, &mut lock, "%pg_advisory_xact_lock%").await;
-        stop.send(true).unwrap();
-        fixture.chain.lock().unwrap().canonical.insert(saved.height, saved.hash);
-        lock.commit().await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), run).await.unwrap().unwrap();
-        let marker = observer.via_l1_block_dal().has_reorg_in_progress().await.unwrap();
-        assert_eq!(marker, Some((1, 0)), "during verification: {during_verification}");
-        let restarted = ViaState::new(fixture.client, ViaBtcWatchConfig::for_tests());
-        assert!(restarted.synchronized_checkpoint(&mut observer).await.unwrap().is_none());
-        assert_eq!(durable_effects(&mut observer).await, before);
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_rechecks_bitcoin_after_waiting_to_write_the_deposit() -> anyhow::Result<()> {
     for replaced in [false, true] {
@@ -1161,16 +1139,8 @@ async fn verifier_rechecks_bitcoin_after_waiting_to_write_the_deposit() -> anyho
             fixture.chain.lock().unwrap().block(2, 0, vec![]);
         }
         lock.commit().await?;
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), attempt).await?;
-        if replaced {
-            assert!(result.unwrap_err().is::<zksync_types::btc_block::ReplacedBlock>());
-        } else {
-            result?;
-        }
-        assert_eq!(
-            observer.via_l1_block_dal().has_reorg_in_progress().await?,
-            replaced.then_some((1, 0))
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), attempt).await??;
+        assert_eq!(observer.via_l1_block_dal().has_reorg_in_progress().await?, None);
         assert_eq!(durable_effects(&mut observer).await, before);
     }
     Ok(())
@@ -1321,9 +1291,12 @@ async fn initializer_checks_actual_genesis_and_network_before_designating_the_st
         config.network = network.into();
         let client = Arc::new(
             BitcoinClient::new(&fixture.endpoint, via_btc_client::types::NodeAuth::None, config)
-                .unwrap(),
+                .unwrap()
+                .with_confirmations(0),
         );
-        assert!(initialize(pool.clone(), client, true).await.is_err());
+        let error = format!("{:#}", initialize(pool.clone(), client, true).await.unwrap_err());
+        // The endpoint serves mainnet, where development mode is refused for another reason.
+        assert_eq!(error.contains("configured network"), network != "bitcoin", "{error}");
         let mut storage = pool.connection().await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM via_verifier_store_mode")
             .fetch_one(storage.conn())

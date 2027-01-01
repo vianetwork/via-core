@@ -119,7 +119,6 @@ macro_rules! inscription_manager {
             inscriber: $crate::inscriber::Inscriber,
             observer: Option<$crate::inscriber::observer::SenderObserver>,
             config: zksync_config::ViaBtcSenderConfig,
-            watch_confirmations: u64,
             pool: ConnectionPool<$db>,
         }
 
@@ -128,11 +127,10 @@ macro_rules! inscription_manager {
                 inscriber: $crate::inscriber::Inscriber,
                 pool: ConnectionPool<$db>,
                 config: zksync_config::ViaBtcSenderConfig,
-                watch_confirmations: u64,
                 observer_client: Option<std::sync::Arc<dyn $crate::traits::BitcoinOps>>,
             ) -> Self {
                 let observer = start_observer(observer_client, &inscriber, &pool, &config);
-                Self { inscriber, observer, config, pool, watch_confirmations }
+                Self { inscriber, observer, config, pool }
             }
 
             pub(crate) async fn loop_iteration(
@@ -148,9 +146,7 @@ macro_rules! inscription_manager {
                 let result = self.process_next(storage).await;
                 // Unacknowledged attempts must stay visible to the overdue alert.
                 if let Some(observer) = &self.observer {
-                    if !result.as_ref().is_err_and(|e| e.is::<zksync_types::btc_block::ReplacedBlock>()) {
-                        observer.refresh(result.as_ref().ok().and_then(Option::as_ref), self.config.poll_interval());
-                    }
+                    observer.refresh(result.as_ref().ok().and_then(Option::as_ref), self.config.poll_interval());
                 }
                 result.map(drop)
             }
@@ -161,7 +157,7 @@ macro_rules! inscription_manager {
                 };
                 if let Some(pair) = &saved {
                     let client = self.inscriber.get_client().await;
-                    match client.check_tx_confirmation(&pair.reveal_tx_id, self.config.block_confirmations).await {
+                    match client.is_settled(&pair.reveal_tx_id).await {
                         Ok(confirmed) => {
                             let reveal = SignedInscription::saved_reveal(pair)?;
                             if !confirmed {
@@ -192,10 +188,9 @@ macro_rules! inscription_manager {
                     Some(row) => self.inscriber.restore_request(request, row)?,
                     None => self.prepare(storage, request).await?,
                 };
-                let check_tip = || self.inscriber.verified_tip(saved);
                 let mut indexer = storage.via_indexer_dal();
                 let (mut tx, height) = indexer
-                    .admit_inscription(saved, &wallets, self.watch_confirmations, check_tip())
+                    .admit_inscription(saved, &wallets, self.inscriber.tip_above(saved))
                     .await?;
                 // A competing sender may have saved a pair, or a proof replacement removed this vote.
                 if !matches!(tx.$dal().next_inscription().await?,
@@ -226,7 +221,7 @@ macro_rules! inscription_manager {
                 // The proof can be replaced while Bitcoin handles the commit.
                 // Recheck before publishing the reveal and keep the lock through the handoff.
                 let (mut tx, _) = indexer
-                    .admit_inscription(saved, &wallets, self.watch_confirmations, check_tip())
+                    .admit_inscription(saved, &wallets, self.inscriber.tip_above(saved))
                     .await?;
                 if !matches!(tx.$dal().next_inscription().await?,
                     Some((r, Some(row))) if r == *request && row.id == attempt

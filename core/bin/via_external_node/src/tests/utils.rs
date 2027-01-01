@@ -6,8 +6,7 @@ use via_test_utils::{bitcoin_chain::Chain, bitcoin_rpc::BitcoinRpcServer, utils:
 use zksync_config::{
     configs::{
         via_bridge::ViaBridgeConfig, via_btc_client::ViaBtcClientConfig,
-        via_consensus::ViaGenesisConfig, via_reorg_detector::ViaReorgDetectorConfig,
-        via_secrets::ViaL1Secrets,
+        via_consensus::ViaGenesisConfig, via_secrets::ViaL1Secrets,
     },
     ViaBtcWatchConfig,
 };
@@ -114,7 +113,6 @@ impl TestEnvironment {
         });
         config.via_btc_client_config = Some(ViaBtcClientConfig::for_tests());
         config.via_btc_watch_config = Some(ViaBtcWatchConfig::for_tests());
-        config.via_reorg_detector_config = Some(ViaReorgDetectorConfig::for_tests());
         if components.0.contains(&Component::TreeApi) {
             config.tree_component.api_port = Some(0);
         }

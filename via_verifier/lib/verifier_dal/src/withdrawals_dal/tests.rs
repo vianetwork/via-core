@@ -4,7 +4,7 @@ use bitcoin::{
 };
 use via_verifier_types::withdrawal_observation::ObservedWithdrawal;
 use zksync_types::{
-    btc_block::ScanCheckpoint,
+    btc_block::{BitcoinBlock, ScanCheckpoint},
     via_wallet::{SystemWallets, SystemWalletsDetails},
     Address as L2Address, H256,
 };
@@ -183,7 +183,15 @@ async fn record_canonical_payment(storage: &mut Connection<'_, Verifier>) -> Wit
 async fn canonical(storage: &mut Connection<'_, Verifier>, height: u32, hash: BlockHash) {
     storage
         .via_l1_block_dal()
-        .insert_l1_block(i64::from(height), hash.to_string())
+        .save_l1_blocks(&[BitcoinBlock { height, hash }])
+        .await
+        .unwrap();
+}
+
+async fn forget_blocks_above(storage: &mut Connection<'_, Verifier>, height: i64) {
+    sqlx::query("DELETE FROM via_l1_blocks WHERE number > $1")
+        .bind(height)
+        .execute(storage.conn())
         .await
         .unwrap();
 }
@@ -243,7 +251,7 @@ async fn admission_observes_committed_payments_reorgs_and_rotations() -> anyhow:
         outer.via_indexer_dal().lock_btc_watch().await?;
         outer.via_indexer_dal().lock_withdrawal_invalidation().await?;
         match change {
-            Change::Reorg => outer.via_l1_block_dal().insert_reorg_metadata(10, 0).await?,
+            Change::Reorg => outer.via_l1_block_dal().record_stop(10).await?,
             Change::Rotation => rotate_bridge(&mut outer).await?,
             Change::Observation => {
                 outer
@@ -764,11 +772,7 @@ async fn fulfillment_requires_canonical_inclusion_and_reorg_never_releases_payme
         .fulfill_withdrawal_observation(wallet().as_bytes(), &observed, &batch.withdrawals, 11, 2)
         .await
         .unwrap());
-    storage
-        .via_l1_block_dal()
-        .delete_l1_blocks(9)
-        .await
-        .unwrap();
+    forget_blocks_above(&mut storage, 9).await;
     canonical(&mut storage, 10, block).await;
     canonical(&mut storage, 11, BlockHash::from_byte_array([12; 32])).await;
     assert!(!storage
@@ -786,7 +790,7 @@ async fn fulfillment_requires_canonical_inclusion_and_reorg_never_releases_payme
         .fulfill_withdrawal_observation(wallet().as_bytes(), &observed, &batch.withdrawals, 11, 2)
         .await
         .unwrap());
-    storage.via_l1_block_dal().insert_reorg_metadata(10, 0).await.unwrap();
+    storage.via_l1_block_dal().record_stop(10).await.unwrap();
     let error = storage
         .via_withdrawal_dal()
         .fulfill_withdrawal_observation(wallet().as_bytes(), &observed, &batch.withdrawals, 11, 2)
@@ -1519,18 +1523,14 @@ async fn rebroadcast_inclusion_tracks_canonical_hash_and_height_without_fulfillm
         .observed_withdrawal_transaction_has_canonical_inclusion(bridge.as_bytes(), &txid)
         .await
         .unwrap());
-    storage
-        .via_l1_block_dal()
-        .delete_l1_blocks(8)
-        .await
-        .unwrap();
+    forget_blocks_above(&mut storage, 8).await;
     canonical(&mut storage, 10, hash).await;
     assert!(storage
         .via_withdrawal_dal()
         .observed_withdrawal_transaction_has_canonical_inclusion(bridge.as_bytes(), &txid)
         .await
         .unwrap());
-    storage.via_l1_block_dal().delete_l1_blocks(9).await.unwrap();
+    forget_blocks_above(&mut storage, 9).await;
     assert!(!storage
         .via_withdrawal_dal()
         .observed_withdrawal_transaction_has_canonical_inclusion(bridge.as_bytes(), &txid)
@@ -1982,11 +1982,7 @@ async fn recovery_listing_excludes_canonical_payments_and_restores_them_after_re
         .await
         .unwrap()
         .is_empty());
-    storage
-        .via_l1_block_dal()
-        .delete_l1_blocks(9)
-        .await
-        .unwrap();
+    forget_blocks_above(&mut storage, 9).await;
     assert_eq!(
         storage
             .via_withdrawal_dal()
@@ -2266,78 +2262,29 @@ async fn proof_at(
 }
 
 #[tokio::test]
-async fn source_reorg_boundary_covers_proof_and_latest_inserted_vote() {
+async fn the_source_of_a_batch_is_its_proof_or_its_latest_vote() -> anyhow::Result<()> {
     let pool = ConnectionPool::<Verifier>::test_pool().await;
-    let mut db = pool.connection().await.unwrap();
+    let mut db = pool.connection().await?;
     let hash = BlockHash::from_byte_array([10; 32]);
     let later = BlockHash::from_byte_array([20; 32]);
     canonical(&mut db, 10, hash).await;
     canonical(&mut db, 20, later).await;
     let candidate = batch(2, vec![]);
-    proof_at(&mut db, &candidate, Some((10, hash))).await.unwrap();
+    proof_at(&mut db, &candidate, Some((10, hash))).await?;
     // Replaying the same proof at a later height cannot move its original inclusion.
-    proof_at(&mut db, &candidate, Some((20, later))).await.unwrap();
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(9)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(10)
-            .await
-            .unwrap(),
-        None
-    );
-    let id = db
-        .via_votes_dal()
-        .get_votable_transaction_id(H256::from_low_u64_be(2).as_bytes())
-        .await
-        .unwrap()
-        .unwrap();
-    db.via_votes_dal()
-        .insert_vote(id, "first", true, Some((20, later)))
-        .await
-        .unwrap();
-    db.via_votes_dal()
-        .insert_vote(id, "older", false, Some((10, hash)))
-        .await
-        .unwrap();
+    proof_at(&mut db, &candidate, Some((20, later))).await?;
+    let source = "SELECT source_l1_block_number FROM via_votable_transactions";
+    assert_eq!(sqlx::query_scalar::<_, i64>(source).fetch_all(db.conn()).await?, [10]);
+    let proof = H256::from_low_u64_be(2);
+    let mut votes = db.via_votes_dal();
+    let id = votes.get_votable_transaction_id(proof.as_bytes()).await?.unwrap();
+    votes.insert_vote(id, "first", true, Some((20, later))).await?;
+    votes.insert_vote(id, "older", false, Some((10, hash))).await?;
     // Duplicate observations do not replace a retained vote or erase coverage.
-    db.via_votes_dal()
-        .insert_vote(id, "first", false, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.via_votes_dal().get_vote_count(id).await.unwrap(),
-        (1, 1, 2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(19)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(20)
-            .await
-            .unwrap(),
-        None
-    );
-    proof_at(&mut db, &batch(1, vec![]), Some((20, later)))
-        .await
-        .unwrap();
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(19)
-            .await
-            .unwrap(),
-        Some(1)
-    );
+    votes.insert_vote(id, "first", false, None).await?;
+    assert_eq!(votes.get_vote_count(id).await?, (1, 1, 2));
+    assert_eq!(sqlx::query_scalar::<_, i64>(source).fetch_all(db.conn()).await?, [20]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -2437,7 +2384,7 @@ async fn stale_scans_and_stale_parent_cannot_write_source_votes() {
         .insert_vote(id, "stale", true, Some((10, old)))
         .await
         .is_err());
-    db.via_l1_block_dal().delete_l1_blocks(9).await.unwrap();
+    forget_blocks_above(&mut db, 9).await;
     canonical(&mut db, 20, old).await;
     assert!(db
         .via_votes_dal()
@@ -2469,7 +2416,7 @@ async fn missing_or_changed_source_blocks_import_replay_and_signing() {
             .persist_withdrawal_nonces(wallet().as_bytes(), &[2; 32], b"admitted", b"nonces")
             .await
             .unwrap();
-        db.via_l1_block_dal().delete_l1_blocks(-1).await.unwrap();
+        forget_blocks_above(&mut db, -1).await;
         if let Some(hash) = replacement {
             canonical(&mut db, 0, hash).await;
         }

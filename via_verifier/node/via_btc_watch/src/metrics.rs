@@ -30,6 +30,12 @@ pub struct ViaVerifierBtcWatcherMetrics {
     /// Errors
     pub errors: Counter,
 
+    /// The replaced block that stopped the reader until an operator reconciles it, otherwise 0.
+    pub stopped_at: Gauge<u64>,
+
+    /// The highest Bitcoin block with enough work above it.
+    pub settled_block: Gauge<u64>,
+
     /// 1 while the payment position is ahead of proofs, including during replay, otherwise 0.
     pub proof_continuity_blocked: Gauge,
 }

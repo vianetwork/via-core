@@ -4,10 +4,11 @@ mod metrics;
 use anyhow::Context;
 use tokio::sync::watch;
 use via_btc_client::{
-    client::CheckpointStatus,
+    client::{CheckpointStatus, HEAD_MAX_AGE},
     indexer::{BitcoinInscriptionIndexer, UpgradeScanMode, WithdrawalScanMode},
+    traits::BitcoinOps,
 };
-use zksync_types::btc_block::ReplacedBlock;
+use zksync_types::btc_block::{BitcoinBlock, ReplacedBlock};
 use zksync_config::{configs::via_btc_watch::L1_BLOCKS_CHUNK, ViaBtcWatchConfig};
 use zksync_dal::{
     via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
@@ -25,6 +26,8 @@ pub struct BtcWatch {
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Core>,
     upgrades: UpgradeScanMode,
+    // A replacement that the database has not accepted yet.
+    unsaved_stop: Option<BitcoinBlock>,
 }
 
 impl BtcWatch {
@@ -50,6 +53,7 @@ impl BtcWatch {
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Ignore),
             pool,
             upgrades: if is_main_node { UpgradeScanMode::Required } else { UpgradeScanMode::Ignore },
+            unsaved_stop: None,
         })
     }
 
@@ -69,8 +73,6 @@ impl BtcWatch {
                 Err(err) => {
                     METRICS.errors.inc();
                     tracing::error!("Failed to process new blocks: {err:#}");
-                    drop(storage);
-                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }
@@ -81,37 +83,36 @@ impl BtcWatch {
 
     async fn loop_iteration(&mut self, storage: &mut Connection<'_, Core>) -> anyhow::Result<()> {
         let mut tx = BTC_WATCH_OWNER.begin(storage).await?;
-        let Some(saved) = tx.via_indexer_dal().ready_watch_checkpoint().await? else {
+        let stopped = tx.via_indexer_dal().stopped_at().await?;
+        METRICS.stopped_at.set(stopped);
+        if stopped > 0 {
             return tx.commit().await.map_err(Into::into);
-        };
-        let start = match self.indexer.client().check_checkpoint(saved).await? {
+        }
+        if let Some(block) = self.unsaved_stop {
+            return self.stop(tx, block).await;
+        }
+        let saved = tx.via_indexer_dal().watch_checkpoint().await?;
+        let client = self.indexer.client().clone();
+        let head = client.head(HEAD_MAX_AGE).await?;
+        METRICS.settled_block.set(head.settled().height.into());
+        if head.is_at(saved) {
+            return tx.commit().await.map_err(Into::into);
+        }
+        let start = match client.check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
-            CheckpointStatus::Replaced(block) => {
-                ViaIndexerDal::commit_displacement(tx, block).await?;
-                return Err(block.replaced());
-            }
+            CheckpointStatus::Replaced(block) => return self.stop(tx, block).await,
         };
         let height = saved.block.height;
-        let end = start.end_height(self.btc_watch_config.block_confirmations, L1_BLOCKS_CHUNK);
+        let end = head.settled().height.min(height.saturating_add(L1_BLOCKS_CHUNK));
         if end <= height {
             return tx.commit().await.map_err(Into::into);
         }
-        let hint_end = if end < saved.through().height { height } else { end };
-        let Some((limit, rows)) = tx
-            .via_l1_block_dal()
-            .scan_headers(height, hint_end)
-            .await?
-            .filter(|(limit, _)| *limit > height)
-        else {
-            return tx.commit().await.map_err(Into::into);
-        };
-        let start = start.with_headers(&rows, limit);
         let wallets = tx.via_indexer_dal().wallets_at(height).await?;
         self.indexer.update_system_wallets(wallets);
         let mut owner = tx;
         let mut progress = metrics::ScanProgress::new();
         let staged: anyhow::Result<_> = async {
-            let mut scan = self.indexer.scan(start, end.min(limit), self.upgrades).await?;
+            let mut scan = self.indexer.scan(start, end, self.upgrades).await?;
             let mut tx = owner.start_transaction().await?;
             let deposits = message_processors::enqueue_deposits(&mut tx, &scan.messages).await?;
             message_processors::process_votes(
@@ -129,24 +130,18 @@ impl BtcWatch {
             .await?;
 
             tx.via_indexer_dal()
-                .advance_watch(scan.checkpoint, &scan.verified, rows, &scan.wallets)
+                .advance_watch(scan.checkpoint, &scan.verified, &scan.wallets)
                 .await?;
-            let minimum_tip =
-                u64::from(scan.checkpoint.block.height) + self.btc_watch_config.block_confirmations;
-            self.indexer
-                .client()
-                .confirm_progress(Some(saved), scan.checkpoint, minimum_tip)
-                .await?;
+            client.confirm_scan(saved, scan.checkpoint).await?;
             tx.commit().await?;
             Ok((scan, deposits))
         }
         .await;
         if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
         {
-            ViaIndexerDal::commit_displacement(owner, *block).await?;
-        } else {
-            owner.commit().await?;
+            return self.stop(owner, *block).await;
         }
+        owner.commit().await?;
         let (scan, deposits) = staged?;
         for (stage, value) in progress {
             METRICS.inscriptions_processed[&stage].set(value);
@@ -158,6 +153,16 @@ impl BtcWatch {
         }
         tracing::info!("The btc_watch processed blocks from {} to {}", height + 1, last.height);
         Ok(())
+    }
+
+    async fn stop(
+        &mut self,
+        owner: Connection<'_, Core>,
+        block: BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        ViaIndexerDal::commit_displacement(owner, block, &mut self.unsaved_stop).await?;
+        METRICS.stopped_at.set(block.height.into());
+        Err(block.replaced())
     }
 
     fn module_name() -> &'static str {

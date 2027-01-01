@@ -98,7 +98,7 @@ impl VoteWallet {
         let (creator, _, _) = verified_vote(&pool, &mut db).await?;
         let network = Arc::new(MockBroadcasts { lost_replies, ..Default::default() });
         let source = MockBitcoinOpsConfig {
-            block_height: 2,
+            block_height: 1,
             broadcasts: Some(network.clone()),
             reveal_missing: true,
             ..Default::default()
@@ -119,7 +119,6 @@ impl VoteWallet {
             get_mock_inscriber_and_conditions(self.source.clone()),
             self.pool.clone(),
             ViaBtcSenderConfig::for_tests(),
-            1,
             None,
         )
     }
@@ -131,7 +130,7 @@ async fn payment_progress_alone_blocks_new_and_saved_votes_even_if_the_tip_shrin
     let (wallet, mut db, mut creator) = VoteWallet::new(vec![]).await?;
     let proof = db.via_indexer_dal().watch_checkpoint().await?;
     let payment = ScanCheckpoint::at(3, BlockHash::from_byte_array([3; 32]));
-    assert!(proof.is_caught_up(wallet.source.block_height, 1));
+    assert_eq!(u64::from(proof.block.height), wallet.source.block_height);
     let mut split = BTC_WATCH_OWNER.begin(&mut db).await?;
     split.via_indexer_dal().advance_payments(payment, &Default::default()).await?;
     creator.loop_iteration(&mut split).await?;
@@ -243,7 +242,7 @@ async fn vote_retry_rechecks_the_message_and_current_wallet() -> anyhow::Result<
     let mut tx = BTC_WATCH_OWNER.begin(&mut db).await?;
     tx.via_indexer_dal().advance_checkpoint("via_btc_watch", next, &rotated.try_into()?).await?;
     tx.commit().await?;
-    wallet.source.set_block_height(3);
+    wallet.source.set_block_height(2);
     let retired = wallet.restart().loop_iteration(&mut db).await.unwrap_err();
     assert!(retired.to_string().contains("Verifier address not found"), "{retired:#}");
     assert!(
@@ -310,56 +309,6 @@ async fn a_replaced_vote_keeps_its_inputs_but_allows_a_new_vote_with_free_funds(
 }
 
 #[tokio::test]
-async fn refused_stop_commits_keep_the_original_replacement_until_it_is_saved() -> anyhow::Result<()>
-{
-    use std::time::Duration;
-
-    use via_verifier_dal::via_indexer_dal::ViaIndexerDal;
-    use zksync_types::btc_block::ReplacedBlock;
-
-    let pool = ConnectionPool::<Verifier>::constrained_test_pool(1).await;
-    let mut storage = pool.connection().await?;
-    let address = get_mock_inscriber_and_conditions(Default::default()).inscriber_address()?;
-    let (saved, wallets) = seed_reader(&mut storage, address).await?;
-    // Sequence increments survive transaction rollback.
-    sqlx::raw_sql(
-        "CREATE SEQUENCE marker_attempts;
-         CREATE FUNCTION refuse_twice() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             IF nextval('marker_attempts') <= 2 THEN RAISE EXCEPTION 'marker refused'; END IF;
-             RETURN NEW;
-         END $$;
-         CREATE CONSTRAINT TRIGGER refuse_twice AFTER INSERT OR UPDATE ON via_l1_reorg
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.l1_block_number = 1)
-         EXECUTE FUNCTION refuse_twice()",
-    )
-    .execute(storage.conn())
-    .await?;
-    let failed = storage
-        .via_indexer_dal()
-        .admit_inscription(saved, &wallets, 1, async { Err(saved.block.replaced()) })
-        .await
-        .unwrap_err();
-    assert!(format!("{failed:#}").contains("marker refused"));
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
-    storage.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
-
-    let period = Duration::from_millis(10);
-    let interrupted =
-        ViaIndexerDal::retry_displacement(&pool, failed, period, std::future::ready(()));
-    let pending = tokio::time::timeout(Duration::from_secs(2), interrupted).await?.unwrap_err();
-    assert_eq!(pending.downcast_ref::<ReplacedBlock>().unwrap().0, saved.block);
-    drop(storage);
-    let retry =
-        ViaIndexerDal::retry_displacement(&pool, pending, period, std::future::pending::<()>());
-    tokio::time::timeout(Duration::from_secs(5), retry).await??;
-    let mut storage = pool.connection().await?;
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
-    assert!(storage.via_indexer_dal().inscription_source().await.is_err());
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::Result<()> {
     let pool = ConnectionPool::<Verifier>::test_pool().await;
     let mut storage = pool.connection().await?;
@@ -370,14 +319,13 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     let config = ViaBtcSenderConfig::for_tests();
     let network = Arc::new(MockBroadcasts::default());
     let mut source = MockBitcoinOpsConfig {
-        block_height: 3,
+        block_height: 2,
         broadcasts: Some(network.clone()),
         ..Default::default()
     };
     let inscriber = get_mock_inscriber_and_conditions(source.clone());
     let address = inscriber.inscriber_address()?;
-    let mut manager =
-        ViaBtcInscriptionManager::new(inscriber, pool.clone(), config.clone(), 1, None);
+    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool.clone(), config.clone(), None);
     let missing = manager.send_inscription_tx(&mut storage, pending, None).await.unwrap_err();
     assert!(format!("{missing:#}").contains("no checkpoint"), "{missing:#}");
 
@@ -385,7 +333,7 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     // Recovery can commit after the sender reads the wallets but before it hands off the vote.
     let mut writer = pool.connection().await?;
     let mut owner = via_verifier_dal::via_indexer_dal::BTC_WATCH_OWNER.begin(&mut writer).await?;
-    owner.via_l1_block_dal().insert_reorg_metadata(2, 0).await?;
+    owner.via_l1_block_dal().record_stop(2).await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(storage.conn()).await?;
     let (sent, committed) =
         tokio::join!(manager.send_inscription_tx(&mut storage, pending, None), async {
@@ -412,9 +360,9 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     assert!(blocked.to_string().contains("recovery"), "{blocked:#}");
     assert!(storage.via_btc_sender_dal().saved_inscription(pending.id).await?.is_none());
 
-    storage.via_l1_block_dal().delete_l1_reorg(1).await?;
+    sqlx::query("DELETE FROM via_l1_reorg").execute(storage.conn()).await?;
     let stale = manager.send_inscription_tx(&mut storage, pending, None).await.unwrap_err();
-    assert!(format!("{stale:#}").contains("not caught up"), "{stale:#}");
+    assert!(format!("{stale:#}").contains("not at settled block"), "{stale:#}");
     assert!(network.sent.lock().unwrap().is_empty());
     assert!(storage.via_btc_sender_dal().saved_inscription(pending.id).await?.is_none());
     let checkpoint = ScanCheckpoint::at(2, BlockHash::from_byte_array([2; 32]));
@@ -450,7 +398,7 @@ async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::
     source.set_block_height(11);
     source.set_tx_confirmation(true);
     let inscriber = get_mock_inscriber_and_conditions(source);
-    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool, config, 1, None);
+    let mut manager = ViaBtcInscriptionManager::new(inscriber, pool, config, None);
     manager.loop_iteration(&mut storage).await?;
     manager.loop_iteration(&mut storage).await?;
     let mut sender = storage.via_btc_sender_dal();
