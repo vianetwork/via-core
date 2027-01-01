@@ -78,13 +78,20 @@ macro_rules! bitcoin_checkpoint_queries {
         }
 
         // The owner has already rolled back any staged work.
-        // A failed write loses nothing, because the next poll or start finds a lasting replacement again.
+        // A caller that keeps running must write an `unsaved` block first, because Bitcoin may be unreachable by then.
         pub async fn commit_displacement(
             mut owner: $crate::connection::Connection<'_, $db>,
             block: zksync_types::btc_block::BitcoinBlock,
+            unsaved: &mut Option<zksync_types::btc_block::BitcoinBlock>,
         ) -> anyhow::Result<()> {
-            owner.via_indexer_dal().stop_at(block).await?;
-            Ok(owner.commit().await?)
+            use anyhow::Context as _;
+            use zksync_types::btc_block::ReplacedBlock;
+
+            *unsaved = Some(block);
+            owner.via_indexer_dal().stop_at(block).await.context(ReplacedBlock(block))?;
+            owner.commit().await.context(ReplacedBlock(block))?;
+            *unsaved = None;
+            Ok(())
         }
 
         pub async fn resume_watch(
@@ -97,7 +104,7 @@ macro_rules! bitcoin_checkpoint_queries {
                 Ok(saved) => saved.block.height,
                 Err(error) => {
                     if let Some(&ReplacedBlock(block)) = error.downcast_ref() {
-                        Self::commit_displacement(owner, block).await?;
+                        Self::commit_displacement(owner, block, &mut None).await?;
                     }
                     return Err(error);
                 }

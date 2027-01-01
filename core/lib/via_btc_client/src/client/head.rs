@@ -62,7 +62,7 @@ pub enum Inclusion {
     Missing,
 }
 
-/// Clients of one process share this, so a new block costs one header request per process.
+/// Clients of one process share this, so a new block costs one header request for all of them.
 #[derive(Debug)]
 pub(super) struct SharedHead {
     /// A missing depth must fail. Any default could let an actor sign on an unsettled block.
@@ -136,7 +136,7 @@ impl BitcoinClient {
             if above >= depth.required() {
                 break;
             }
-            ensure!(link.block.height > 0, "No Bitcoin block is settled yet");
+            ensure!(link.block.height > 1, "No Bitcoin block is settled yet");
             above += u32::from(depth.counts(link.block.height, link.bits));
             next = link.parent;
         }

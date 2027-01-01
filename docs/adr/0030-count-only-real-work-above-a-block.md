@@ -35,7 +35,8 @@ accumulated difficulty, not in blocks. Bitcoin Core likewise compares the work o
    20-minute exception does not apply. The rule is fixed in code. On other networks every block counts and
    `block_confirmations` sets the number, as before.
 2. **One answer per process.** `BitcoinClient::head` keeps the headers from the tip down to the settled block. The
-   clients of one process share it, so a new block costs one header request. It fails when Bitcoin does not answer and
+   clients of one process share it, so a new block costs them one header request. The sender's metrics keep their own,
+   as [ADR 0001](0001-isolate-btc-inscription-observability.md) requires. It fails when Bitcoin does not answer and
    never returns an answer that was older than the caller allows when it asked. It also checks that Bitcoin serves the
    configured network.
 3. **Readers judge, others wait.** A reader scans up to the settled block. Only a reader, or the same check at startup,

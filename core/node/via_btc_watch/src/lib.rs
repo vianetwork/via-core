@@ -26,6 +26,8 @@ pub struct BtcWatch {
     indexer: BitcoinInscriptionIndexer,
     pool: ConnectionPool<Core>,
     upgrades: UpgradeScanMode,
+    // A replacement that the database has not accepted yet.
+    unsaved_stop: Option<BitcoinBlock>,
 }
 
 impl BtcWatch {
@@ -51,6 +53,7 @@ impl BtcWatch {
             indexer: indexer.with_withdrawal_mode(WithdrawalScanMode::Ignore),
             pool,
             upgrades: if is_main_node { UpgradeScanMode::Required } else { UpgradeScanMode::Ignore },
+            unsaved_stop: None,
         })
     }
 
@@ -85,6 +88,9 @@ impl BtcWatch {
         if stopped > 0 {
             return tx.commit().await.map_err(Into::into);
         }
+        if let Some(block) = self.unsaved_stop {
+            return self.stop(tx, block).await;
+        }
         let saved = tx.via_indexer_dal().watch_checkpoint().await?;
         let client = self.indexer.client().clone();
         let head = client.head(HEAD_MAX_AGE).await?;
@@ -94,7 +100,7 @@ impl BtcWatch {
         }
         let start = match client.check_checkpoint(saved).await? {
             CheckpointStatus::Active(start) => start,
-            CheckpointStatus::Replaced(block) => return Self::stop(tx, block).await,
+            CheckpointStatus::Replaced(block) => return self.stop(tx, block).await,
         };
         let height = saved.block.height;
         let end = head.settled().height.min(height.saturating_add(L1_BLOCKS_CHUNK));
@@ -133,7 +139,7 @@ impl BtcWatch {
         .await;
         if let Some(ReplacedBlock(block)) = staged.as_ref().err().and_then(|err| err.downcast_ref())
         {
-            return Self::stop(owner, *block).await;
+            return self.stop(owner, *block).await;
         }
         owner.commit().await?;
         let (scan, deposits) = staged?;
@@ -149,8 +155,12 @@ impl BtcWatch {
         Ok(())
     }
 
-    async fn stop(owner: Connection<'_, Core>, block: BitcoinBlock) -> anyhow::Result<()> {
-        ViaIndexerDal::commit_displacement(owner, block).await?;
+    async fn stop(
+        &mut self,
+        owner: Connection<'_, Core>,
+        block: BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        ViaIndexerDal::commit_displacement(owner, block, &mut self.unsaved_stop).await?;
         METRICS.stopped_at.set(block.height.into());
         Err(block.replaced())
     }

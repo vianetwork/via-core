@@ -35,8 +35,9 @@ needs a new approval. If the proposal is unavailable or unmined, the reader wait
   100 saved blocks or a history that differs from its ledger, writes nothing and repeats the reason in its log.
 - If the main server or a default external node finds a marker or a replacement of saved work on startup, the process
   exits. Its API stays unavailable, as does the main server's sequencer. This includes starting the state keeper on its
-  own. If the marker write fails, the next poll or start finds a lasting replacement again. If Bitcoin has returned to
-  the saved block by then, the saved work is valid and the node goes on.
+  own. If a running reader cannot write the marker, it tries again first on its next poll, even without Bitcoin. After a
+  restart a lasting replacement is found again. If Bitcoin has returned to the saved block by then, the saved work is
+  valid and the node goes on.
 - If a store has only a height, startup cannot establish its branch. Do not copy the current block hash into a legacy
   row. Stop all previous writers before migration and arrange a separately reviewed upgrade.
 

@@ -35,6 +35,8 @@ pub struct VerifierBtcWatch {
     withdrawal_fulfillment: Option<WithdrawalFulfillment>,
     // Retry a known gap on restart, without replaying it on every payment poll.
     proofs_paused: bool,
+    // A replacement that the database has not accepted yet.
+    unsaved_stop: Option<BitcoinBlock>,
 }
 
 struct WithdrawalFulfillment {
@@ -65,6 +67,7 @@ impl VerifierBtcWatch {
             withdrawal_builder,
             withdrawal_fulfillment: None,
             proofs_paused: false,
+            unsaved_stop: None,
         })
     }
 
@@ -194,6 +197,9 @@ impl VerifierBtcWatch {
             return tx.commit().await.map_err(Into::into);
         }
         // jscpd:ignore-end
+        if let Some(block) = self.unsaved_stop {
+            return Ok(self.stop(tx, block).await?);
+        }
         let positions = tx
             .via_indexer_dal()
             .watch_positions()
@@ -215,7 +221,7 @@ impl VerifierBtcWatch {
             Ok(opened) => opened,
             Err(err) => {
                 if let Some(&ReplacedBlock(block)) = err.downcast_ref() {
-                    Self::stop(tx, block).await?;
+                    self.stop(tx, block).await?;
                 }
                 return Err(err.into());
             }
@@ -346,7 +352,7 @@ impl VerifierBtcWatch {
                 _ => None,
             };
             if let Some(ReplacedBlock(block)) = replaced {
-                Self::stop(owner, *block).await?;
+                self.stop(owner, *block).await?;
             } else {
                 owner.commit().await?;
             }
@@ -386,8 +392,12 @@ impl VerifierBtcWatch {
         Ok(())
     }
 
-    async fn stop(owner: Connection<'_, Verifier>, block: BitcoinBlock) -> anyhow::Result<()> {
-        ViaIndexerDal::commit_displacement(owner, block).await?;
+    async fn stop(
+        &mut self,
+        owner: Connection<'_, Verifier>,
+        block: BitcoinBlock,
+    ) -> anyhow::Result<()> {
+        ViaIndexerDal::commit_displacement(owner, block, &mut self.unsaved_stop).await?;
         METRICS.stopped_at.set(block.height.into());
         Ok(())
     }

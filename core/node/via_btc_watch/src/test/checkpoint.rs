@@ -5,8 +5,7 @@ use std::{
 
 use bitcoin::{hashes::Hash, Address, BlockHash, Transaction, Txid};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, watch};
-use tokio::time::timeout;
+use tokio::sync::oneshot;
 use via_btc_client::{client::BitcoinClient, indexer::BitcoinInscriptionIndexer};
 use via_test_utils::{bitcoin_chain, bitcoin_rpc::BitcoinRpcServer};
 use zksync_config::ViaBtcWatchConfig;
@@ -277,11 +276,17 @@ async fn a_stopped_reader_stays_stopped_after_a_restart() -> anyhow::Result<()> 
     let (pool, mut storage, mut reader) = fixture.seeded_reader(true).await?;
     reader.loop_iteration(&mut storage).await?;
     fixture.block(3, 1, vec![]);
-    let error = reader.loop_iteration(&mut storage).await.unwrap_err();
-    assert!(error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
+    sqlx::query("ALTER TABLE via_l1_reorg ADD CONSTRAINT refuse CHECK (false)")
+        .execute(storage.conn())
+        .await?;
+    reader.loop_iteration(&mut storage).await.unwrap_err();
+    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
+    sqlx::query("ALTER TABLE via_l1_reorg DROP CONSTRAINT refuse").execute(storage.conn()).await?;
 
     // Bitcoin can return to the old block. Only an operator can tell what the other branch caused.
     fixture.block(3, 0, vec![]);
+    let error = reader.loop_iteration(&mut storage).await.unwrap_err();
+    assert!(error.is::<zksync_types::btc_block::ReplacedBlock>(), "{error:#}");
     let requests = fixture.chain.lock().unwrap().requests.len();
     reader.loop_iteration(&mut storage).await?;
     assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
