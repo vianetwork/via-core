@@ -1,5 +1,17 @@
 # Changelog
 
+## [28.4.0](https://github.com/vianetwork/via-core/compare/core-v28.3.0...core-v28.4.0) (2027-01-01)
+
+
+### Features
+
+* **via-reorg:** act only on Bitcoin blocks with real work above them ([#501](https://github.com/vianetwork/via-core/issues/501)) ([72a6262](https://github.com/vianetwork/via-core/commit/72a626290dfe5a9ebf0c27afad36a09b88a35917))
+
+
+### Bug Fixes
+
+* **via-btc:** accept a mined transaction that is sent again ([#499](https://github.com/vianetwork/via-core/issues/499)) ([a6824c7](https://github.com/vianetwork/via-core/commit/a6824c73aa3e5236afc42002049bbf52844ba26b))
+
 ## [28.3.0](https://github.com/vianetwork/via-core/compare/core-v28.2.0...core-v28.3.0) (2026-12-29)
 
 
