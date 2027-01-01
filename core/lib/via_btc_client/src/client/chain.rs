@@ -110,7 +110,7 @@ pub(super) struct ActiveHeader {
     pub block: BitcoinBlock,
     pub parent: BlockHash,
     pub bits: u32,
-    next: Option<BlockHash>,
+    pub next: Option<BlockHash>,
     pub tip: u32,
 }
 

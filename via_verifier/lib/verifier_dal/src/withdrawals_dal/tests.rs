@@ -2262,78 +2262,29 @@ async fn proof_at(
 }
 
 #[tokio::test]
-async fn source_reorg_boundary_covers_proof_and_latest_inserted_vote() {
+async fn the_source_of_a_batch_is_its_proof_or_its_latest_vote() -> anyhow::Result<()> {
     let pool = ConnectionPool::<Verifier>::test_pool().await;
-    let mut db = pool.connection().await.unwrap();
+    let mut db = pool.connection().await?;
     let hash = BlockHash::from_byte_array([10; 32]);
     let later = BlockHash::from_byte_array([20; 32]);
     canonical(&mut db, 10, hash).await;
     canonical(&mut db, 20, later).await;
     let candidate = batch(2, vec![]);
-    proof_at(&mut db, &candidate, Some((10, hash))).await.unwrap();
+    proof_at(&mut db, &candidate, Some((10, hash))).await?;
     // Replaying the same proof at a later height cannot move its original inclusion.
-    proof_at(&mut db, &candidate, Some((20, later))).await.unwrap();
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(9)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(10)
-            .await
-            .unwrap(),
-        None
-    );
-    let id = db
-        .via_votes_dal()
-        .get_votable_transaction_id(H256::from_low_u64_be(2).as_bytes())
-        .await
-        .unwrap()
-        .unwrap();
-    db.via_votes_dal()
-        .insert_vote(id, "first", true, Some((20, later)))
-        .await
-        .unwrap();
-    db.via_votes_dal()
-        .insert_vote(id, "older", false, Some((10, hash)))
-        .await
-        .unwrap();
+    proof_at(&mut db, &candidate, Some((20, later))).await?;
+    let source = "SELECT source_l1_block_number FROM via_votable_transactions";
+    assert_eq!(sqlx::query_scalar::<_, i64>(source).fetch_all(db.conn()).await?, [10]);
+    let proof = H256::from_low_u64_be(2);
+    let mut votes = db.via_votes_dal();
+    let id = votes.get_votable_transaction_id(proof.as_bytes()).await?.unwrap();
+    votes.insert_vote(id, "first", true, Some((20, later))).await?;
+    votes.insert_vote(id, "older", false, Some((10, hash))).await?;
     // Duplicate observations do not replace a retained vote or erase coverage.
-    db.via_votes_dal()
-        .insert_vote(id, "first", false, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.via_votes_dal().get_vote_count(id).await.unwrap(),
-        (1, 1, 2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(19)
-            .await
-            .unwrap(),
-        Some(2)
-    );
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(20)
-            .await
-            .unwrap(),
-        None
-    );
-    proof_at(&mut db, &batch(1, vec![]), Some((20, later)))
-        .await
-        .unwrap();
-    assert_eq!(
-        db.via_votes_dal()
-            .get_l1_batch_number_affected_by_source_reorg(19)
-            .await
-            .unwrap(),
-        Some(1)
-    );
+    votes.insert_vote(id, "first", false, None).await?;
+    assert_eq!(votes.get_vote_count(id).await?, (1, 1, 2));
+    assert_eq!(sqlx::query_scalar::<_, i64>(source).fetch_all(db.conn()).await?, [20]);
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,29 +1,6 @@
 mod headers;
 mod sender;
 
-use std::{future::Future, time::Duration};
-
-// Callers await the first save without listening for shutdown, and come here only if it fails.
-// Every save here is a retry, so shutdown can drop it while it waits for a connection or lock.
-// `false` means unconfirmed, because PostgreSQL may still apply a commit that was already sent.
-pub async fn retry_marker<F: Future<Output = anyhow::Result<()>>>(
-    period: Duration,
-    stop: impl Future,
-    mut save: impl FnMut() -> F,
-) -> bool {
-    let saving = async {
-        while let Err(cause) = save().await {
-            tracing::error!("Failed to persist the Bitcoin recovery marker: {cause:#}");
-            tokio::time::sleep(period).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = saving => true,
-        _ = stop => false,
-    }
-}
-
 pub fn report_stop(height: u64) -> u64 {
     tracing::error!(
         "Bitcoin reader stopped at replaced block {height}. Preserve history and reconcile."
@@ -101,16 +78,13 @@ macro_rules! bitcoin_checkpoint_queries {
         }
 
         // The owner has already rolled back any staged work.
-        // Preserve the observation even when PostgreSQL rejects the write or its commit.
+        // A failed write loses nothing, because the next poll or start finds a lasting replacement again.
         pub async fn commit_displacement(
             mut owner: $crate::connection::Connection<'_, $db>,
             block: zksync_types::btc_block::BitcoinBlock,
         ) -> anyhow::Result<()> {
-            use anyhow::Context as _;
-            use zksync_types::btc_block::ReplacedBlock;
-
-            owner.via_indexer_dal().stop_at(block).await.context(ReplacedBlock(block))?;
-            owner.commit().await.context(ReplacedBlock(block))
+            owner.via_indexer_dal().stop_at(block).await?;
+            Ok(owner.commit().await?)
         }
 
         pub async fn resume_watch(
@@ -132,58 +106,6 @@ macro_rules! bitcoin_checkpoint_queries {
             let wallets = owner.via_indexer_dal().wallets_at(height).await?;
             owner.commit().await?;
             Ok(wallets)
-        }
-
-        // A failed initialization releases its connection before any retry, even for a singleton pool.
-        pub async fn confirm_startup_stop(
-            pool: &$crate::connection_pool::ConnectionPool<$db>,
-            period: std::time::Duration,
-            result: anyhow::Result<zksync_types::via_wallet::SystemWallets>,
-        ) -> anyhow::Result<zksync_types::via_wallet::SystemWallets> {
-            use zksync_types::btc_block::ReplacedBlock;
-
-            let Err(error) = result else { return result };
-            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
-            let Some(&ReplacedBlock(block)) = unsaved else { return Err(error) };
-            Self::retry_displacement(pool, error, period, std::future::pending::<()>()).await?;
-            Err(block.replaced())
-        }
-
-        // ReplacedBlock alone means persistence succeeded.
-        // Nested DAL errors indicate failed writes or commits.
-        // Rechecking Bitcoin risks missing displacement after branch restoration.
-        pub async fn retry_displacement(
-            pool: &$crate::connection_pool::ConnectionPool<$db>,
-            error: anyhow::Error,
-            period: std::time::Duration,
-            stop: impl std::future::Future,
-        ) -> anyhow::Result<()> {
-            use zksync_types::btc_block::ReplacedBlock;
-
-            let unsaved = error.downcast_ref().filter(|_| error.is::<$crate::error::DalError>());
-            let Some(&ReplacedBlock(block)) = unsaved else { return Ok(()) };
-            let save = || async {
-                let mut storage = pool.connection_tagged("via_btc_recovery").await?;
-                storage.via_indexer_dal().persist_displacement(block).await
-            };
-            if $crate::via_btc::retry_marker(period, stop, save).await {
-                Ok(())
-            } else {
-                Err(error.context("Bitcoin recovery marker unconfirmed. Reconcile before restart."))
-            }
-        }
-
-        async fn persist_displacement(
-            &mut self,
-            block: zksync_types::btc_block::BitcoinBlock,
-        ) -> anyhow::Result<()> {
-            let mut tx = BTC_WATCH_OWNER.begin(self.storage).await?;
-            let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
-            if !matches!(pending, Some((height, _)) if height <= i64::from(block.height)) {
-                tx.via_indexer_dal().stop_at(block).await?;
-            }
-            tx.commit().await?;
-            Ok(())
         }
 
         pub async fn inscription_source(
@@ -437,29 +359,4 @@ macro_rules! bitcoin_checkpoint_queries {
             Ok((!rows.is_empty()).then(|| rows.into_iter().map(|row| (row.role, row.address)).collect()))
         }
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::{pending, ready};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn shutdown_drops_a_waiting_retry_but_keeps_a_finished_save() {
-        let mut attempts = 0;
-        let waiting = retry_marker(Duration::ZERO, ready(()), || {
-            attempts += 1;
-            pending()
-        });
-        let interrupted = tokio::time::timeout(Duration::from_secs(5), waiting).await;
-        assert_eq!(interrupted, Ok(false));
-        assert_eq!(attempts, 1);
-
-        // Without `biased`, a saved marker would be reported as lost about half the time.
-        for _ in 0..32 {
-            let finished = retry_marker(Duration::ZERO, ready(()), || ready(Ok(())));
-            assert!(finished.await);
-        }
-    }
 }

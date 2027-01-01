@@ -66,28 +66,31 @@ impl WiringLayer for BtcClientLayer {
     }
 
     async fn wire(self, _: Self::Input) -> Result<Self::Output, WiringError> {
+        let base_url = || self.secrets.rpc_url.expose_str().to_string();
         let connect = |url: String| {
-            BitcoinClient::new_with_component(
+            let client = BitcoinClient::new_with_component(
                 &url,
                 self.secrets.auth_node(),
                 self.via_btc_client.clone(),
                 self.component,
             )
-            .map_err(|err| WiringError::Internal(err.into()))
+            .map_err(|err| WiringError::Internal(err.into()))?;
+            Ok::<_, WiringError>(match self.confirmations {
+                Some(confirmations) => client.with_confirmations(confirmations),
+                None => client,
+            })
         };
-        let mut default = connect(self.secrets.rpc_url.expose_str().to_string())?;
-        if let Some(confirmations) = self.confirmations {
-            default = default.with_confirmations(confirmations);
-        }
-        let default = Arc::new(default);
+        let wallet_url = |wallet: String| self.via_btc_client.rpc_url(base_url(), wallet);
+        let default = Arc::new(connect(base_url())?);
         let client = |wallet: String| {
-            let url =
-                self.via_btc_client.rpc_url(self.secrets.rpc_url.expose_str().to_string(), wallet);
-            Ok::<_, WiringError>(Arc::new(connect(url)?.sharing_head_with(&default)))
+            let client = connect(wallet_url(wallet))?.sharing_head_with(&default);
+            Ok::<_, WiringError>(Arc::new(client))
         };
         let mut btc_client_resource = BtcClientResource::new(default.clone());
         if let Some(wallet) = self.wallets.btc_sender {
-            btc_client_resource.sender_observer = client(wallet.address.clone())
+            // Sharing the head would let a slow observation delay the sender.
+            btc_client_resource.sender_observer = connect(wallet_url(wallet.address.clone()))
+                .map(Arc::new)
                 .inspect_err(|_| tracing::warn!("Cannot initialize the inscription observer client"))
                 .ok();
             btc_client_resource =

@@ -22,17 +22,6 @@ pub async fn initialize_storage(
     genesis: Option<ViaGenesisConfig>,
     config: ViaBtcWatchConfig,
 ) -> anyhow::Result<SystemWallets> {
-    let period = config.poll_interval();
-    let result = resume_or_bootstrap(&pool, client, genesis, config).await;
-    ViaIndexerDal::confirm_startup_stop(&pool, period, result).await
-}
-
-async fn resume_or_bootstrap(
-    pool: &ConnectionPool<Core>,
-    client: Arc<BitcoinClient>,
-    genesis: Option<ViaGenesisConfig>,
-    config: ViaBtcWatchConfig,
-) -> anyhow::Result<SystemWallets> {
     let mut storage = pool.connection().await?;
     let mut tx = BTC_WATCH_OWNER.begin(&mut storage).await?;
     // The first answer also proves that Bitcoin serves the configured network.

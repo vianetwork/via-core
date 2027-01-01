@@ -112,48 +112,6 @@ impl ViaTransactionsDal<'_, '_> {
         Ok(())
     }
 
-    /// First batch containing a deposit / priority transaction removed by a reorg.
-    /// `l1_block_number` is the last retained Bitcoin height, not the first removed height.
-    pub async fn get_l1_batch_number_affected_by_reorg(
-        &mut self,
-        l1_block_number: i64,
-    ) -> DalResult<Option<i64>> {
-        sqlx::query_scalar(
-            r#"
-            SELECT MIN(l1_batch_number)
-            FROM via_transactions
-            WHERE l1_block_number > $1
-            "#,
-        )
-        .bind(l1_block_number)
-        .instrument("get_l1_batch_number_affected_by_reorg")
-        .with_arg("last_retained_l1_block", &l1_block_number)
-        .report_latency()
-        .fetch_one(self.storage)
-        .await
-    }
-
-    pub async fn get_not_finalized_transactions(&mut self, l1_block_number: i64) -> DalResult<i64> {
-        let record = sqlx::query!(
-            r#"
-            SELECT
-                COUNT(l1_block_number) AS "count!"
-            FROM
-                via_transactions
-            WHERE
-                l1_batch_number IS NULL
-                AND l1_block_number > $1
-            "#,
-            l1_block_number,
-        )
-        .instrument("get_not_finalized_transactions")
-        .report_latency()
-        .fetch_one(self.storage)
-        .await?;
-
-        Ok(record.count)
-    }
-
     pub async fn reset_transactions(&mut self, l1_batch_number: i64) -> DalResult<()> {
         sqlx::query_scalar!(
             r#"

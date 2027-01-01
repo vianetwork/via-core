@@ -195,7 +195,7 @@ async fn only_a_complete_index_proves_that_a_transaction_is_missing() {
     ] {
         let client = client.clone();
         let call = tokio::spawn(async move { client.inclusion(&Txid::all_zeros()).await });
-        for _ in 0..=RPC_MAX_RETRIES {
+        for _ in 0..=if missing { 0 } else { RPC_MAX_RETRIES } {
             let request = server.next().await;
             respond(request, Value::Null, json!({"code": -5, "message": message})).await;
         }

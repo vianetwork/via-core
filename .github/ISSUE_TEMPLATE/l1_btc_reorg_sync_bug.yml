@@ -1,5 +1,5 @@
 name: L1 / BTC / reorg / sync bug
-description: Use for via_l1_blocks, BTC watch/sender, reorg detector, verifier sync, or external-node bootstrap issues
+description: Use for via_l1_blocks, BTC watch/sender, reorg handling, verifier sync, or external-node bootstrap issues
 title: "bug: l1-btc: <component>: <symptom>"
 labels:
   - bug
@@ -59,7 +59,7 @@ body:
       description: Describe the observed L1/BTC/reorg/sync failure.
       placeholder: |
         Example:
-        The reorg detector reported a reorg at height 100891 during external-node
+        The Bitcoin reader stopped at height 100891 during external-node
         bootstrap even though the canonical Bitcoin hash for height 100891 matched
         the DB row when checked directly.
     validations:
@@ -137,7 +137,7 @@ body:
     id: observed_logs
     attributes:
       label: Observed logs
-      description: Paste exact detector / btc_watch / btc_sender / verifier / external-node logs.
+      description: Paste exact btc_watch / btc_sender / verifier / external-node logs.
       render: text
       placeholder: "Paste logs here."
     validations:
@@ -208,7 +208,7 @@ body:
         - [ ] sparse `via_l1_blocks` rows cannot cause height/hash miscomparison
         - [ ] canonical hashes are compared by explicit height
         - [ ] out-of-order async block fetch completion cannot corrupt comparison or insertion
-        - [ ] `sync_l1_blocks` cannot insert a hash under the wrong height
+        - [ ] no block can be saved under the wrong height
         - [ ] verifier and main/external-node readers are covered or explicitly ruled out
 
         Old-code failure:

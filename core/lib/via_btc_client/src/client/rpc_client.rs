@@ -167,6 +167,7 @@ impl BitcoinRpcClient {
 
             match result {
                 Ok(value) => return Ok(value),
+                Err(err @ BitcoinError::UnknownTransaction(_)) => return Err(err),
                 Err(err) if attempt < RPC_MAX_RETRIES => {
                     tracing::warn!(error = ?err, retries = attempt, method, "RPC call failed, retrying");
                     attempt += 1;

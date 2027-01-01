@@ -122,9 +122,13 @@ impl BitcoinClient {
                     let height = chain.last().map(|child| child.block.height - 1);
                     let raw = self.rpc.get_block_header_info(&next).await?;
                     let header = ActiveHeader::check(&raw, next, height)?;
-                    // Blocks counted so far may have left the chain while this walk continued.
-                    let counted = chain.first().map_or(0, |tip| tip.block.height);
-                    ensure!(header.tip >= counted, "Bitcoin replaced its tip. Retry the check.");
+                    // Every answer must describe the chain that this walk started from.
+                    let tip = chain.first().map_or(header.block.height, |tip| tip.block.height);
+                    let child = chain.last().map(|child| child.block.hash);
+                    ensure!(
+                        header.tip == tip && header.next == child,
+                        "Bitcoin's chain changed during the check. Retry."
+                    );
                     Link { block: header.block, parent: header.parent, bits: header.bits }
                 }
             };
@@ -132,6 +136,7 @@ impl BitcoinClient {
             if above >= depth.required() {
                 break;
             }
+            ensure!(link.block.height > 0, "No Bitcoin block is settled yet");
             above += u32::from(depth.counts(link.block.height, link.bits));
             next = link.parent;
         }
@@ -181,11 +186,12 @@ impl BitcoinClient {
         }
         let settled = self.head(Duration::ZERO).await?.settled();
         // A fork can replace the block after the lookup, so its height alone proves nothing.
-        Ok(block.height <= settled.height && self.block_at(block.height).await? == block)
+        Ok(block == settled
+            || (block.height < settled.height && self.block_at(block.height).await? == block))
     }
 
     /// Checks a finished scan just before it commits.
-    /// Two real blocks would have to disappear and return within one scan to pass this unseen.
+    /// As many blocks as the depth requires would have to disappear and return within one scan to pass this unseen.
     pub async fn confirm_scan(
         &self,
         saved: ScanCheckpoint,

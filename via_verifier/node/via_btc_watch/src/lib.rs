@@ -136,10 +136,6 @@ impl VerifierBtcWatch {
                 Err(err) => {
                     METRICS.errors.inc();
                     tracing::error!("Error processing new blocks: {err:?}");
-                    if let MessageProcessorError::Internal(err) = err {
-                        drop(storage);
-                        ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
-                    }
                 }
             }
         }
@@ -258,7 +254,11 @@ impl VerifierBtcWatch {
         tx.via_indexer_dal().lock_withdrawal_invalidation().await?;
         let wallet = wallets.bridge.script_pubkey();
         // An unread proof can still invalidate the source of a payment seen during a gap.
-        let pending = if self.withdrawal_fulfillment.is_some() && positions.payments.is_none() {
+        // Nothing is final while the saved position itself is not settled.
+        let pending = if self.withdrawal_fulfillment.is_some()
+            && positions.payments.is_none()
+            && height <= settled
+        {
             tx.via_withdrawal_dal().pending_withdrawal_observations(wallet.as_bytes()).await?
         } else {
             Vec::new()
@@ -333,7 +333,7 @@ impl VerifierBtcWatch {
             // A proof on a discarded fork must not pause the verifier until restart.
             client.confirm_scan(saved, scan.checkpoint).await?;
             // Proofs from another branch must not replace the blocks that payments were read from.
-            if let Some(paid) = positions.payments {
+            if let Some(paid) = positions.payments.filter(|_| reads_proofs) {
                 client.confirm_progress(Some(paid), paid).await?;
             }
             tx.commit().await?;

@@ -70,8 +70,6 @@ impl BtcWatch {
                 Err(err) => {
                     METRICS.errors.inc();
                     tracing::error!("Failed to process new blocks: {err:#}");
-                    drop(storage);
-                    ViaIndexerDal::retry_displacement(&pool, err, timer.period(), stop_receiver.changed()).await?;
                 }
             }
         }

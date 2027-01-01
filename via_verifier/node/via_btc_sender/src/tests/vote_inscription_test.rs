@@ -309,53 +309,6 @@ async fn a_replaced_vote_keeps_its_inputs_but_allows_a_new_vote_with_free_funds(
 }
 
 #[tokio::test]
-async fn refused_stop_commits_keep_the_original_replacement_until_it_is_saved() -> anyhow::Result<()>
-{
-    use std::time::Duration;
-
-    use via_verifier_dal::via_indexer_dal::ViaIndexerDal;
-    use zksync_types::btc_block::ReplacedBlock;
-
-    let pool = ConnectionPool::<Verifier>::constrained_test_pool(1).await;
-    let mut storage = pool.connection().await?;
-    let address = get_mock_inscriber_and_conditions(Default::default()).inscriber_address()?;
-    let (saved, _) = seed_reader(&mut storage, address).await?;
-    // Sequence increments survive transaction rollback.
-    sqlx::raw_sql(
-        "CREATE SEQUENCE marker_attempts;
-         CREATE FUNCTION refuse_twice() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-             IF nextval('marker_attempts') <= 2 THEN RAISE EXCEPTION 'marker refused'; END IF;
-             RETURN NEW;
-         END $$;
-         CREATE CONSTRAINT TRIGGER refuse_twice AFTER INSERT OR UPDATE ON via_l1_reorg
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.l1_block_number = 1)
-         EXECUTE FUNCTION refuse_twice()",
-    )
-    .execute(storage.conn())
-    .await?;
-    let owner = BTC_WATCH_OWNER.begin(&mut storage).await?;
-    let failed = ViaIndexerDal::commit_displacement(owner, saved.block).await.unwrap_err();
-    assert!(format!("{failed:#}").contains("marker refused"));
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, None);
-    storage.via_l1_block_dal().record_stop(2).await?;
-
-    let period = Duration::from_millis(10);
-    let interrupted =
-        ViaIndexerDal::retry_displacement(&pool, failed, period, std::future::ready(()));
-    let pending = tokio::time::timeout(Duration::from_secs(2), interrupted).await?.unwrap_err();
-    assert_eq!(pending.downcast_ref::<ReplacedBlock>().unwrap().0, saved.block);
-    drop(storage);
-    let retry =
-        ViaIndexerDal::retry_displacement(&pool, pending, period, std::future::pending::<()>());
-    tokio::time::timeout(Duration::from_secs(5), retry).await??;
-    let mut storage = pool.connection().await?;
-    assert_eq!(storage.via_l1_block_dal().has_reorg_in_progress().await?, Some((1, 0)));
-    assert!(storage.via_indexer_dal().inscription_source().await.is_err());
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_queued_vote_waits_for_the_reader_and_confirms_only_once() -> anyhow::Result<()> {
     let pool = ConnectionPool::<Verifier>::test_pool().await;
     let mut storage = pool.connection().await?;

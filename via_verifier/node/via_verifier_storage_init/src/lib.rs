@@ -45,9 +45,7 @@ pub async fn initialize_storage(
         );
     }
 
-    let period = config.poll_interval();
-    let result = resume_or_bootstrap(&pool, client, via_genesis_config, config).await;
-    ViaIndexerDal::confirm_startup_stop(&pool, period, result).await
+    resume_or_bootstrap(&pool, client, via_genesis_config, config).await
 }
 
 async fn resume_or_bootstrap(
