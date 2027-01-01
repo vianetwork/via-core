@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0](https://github.com/vianetwork/via-core/compare/via_verifier-v2.0.0...via_verifier-v2.1.0) (2027-01-01)
+
+
+### Features
+
+* **via-reorg:** act only on Bitcoin blocks with real work above them ([#501](https://github.com/vianetwork/via-core/issues/501)) ([72a6262](https://github.com/vianetwork/via-core/commit/72a626290dfe5a9ebf0c27afad36a09b88a35917))
+
 ## [2.0.0](https://github.com/vianetwork/via-core/compare/via_verifier-v1.2.0...via_verifier-v2.0.0) (2026-12-29)
 
 
