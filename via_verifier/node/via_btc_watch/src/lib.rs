@@ -206,9 +206,16 @@ impl VerifierBtcWatch {
         METRICS.proof_continuity_blocked.set(i64::from(positions.payments.is_some()));
 
         let client = self.indexer.client().clone();
-        let settled = client.head(HEAD_MAX_AGE).await?.settled().height;
+        let head = client.head(HEAD_MAX_AGE).await?;
+        let settled = head.settled().height;
         METRICS.settled_block.set(settled.into());
-        let (saved, start) = match self.open_scan(positions, settled).await {
+        // An idle poll can still settle payments, but needs no path from Bitcoin.
+        let opened = if positions.payments.is_none() && head.is_at(positions.proof) {
+            Ok((positions.proof, None))
+        } else {
+            self.open_scan(positions, settled).await.map(|(saved, start)| (saved, Some(start)))
+        };
+        let (saved, start) = match opened {
             Ok(opened) => opened,
             Err(err) => {
                 if let Some(&ReplacedBlock(block)) = err.downcast_ref() {
@@ -266,14 +273,14 @@ impl VerifierBtcWatch {
             if reads_payments {
                 tx.via_withdrawal_dal().verify_withdrawal_wallet(wallet.as_bytes()).await?;
             }
-            if end <= height {
+            let Some(start) = start.filter(|_| end > height) else {
                 let confirmed = self.reconcile_withdrawals(&mut tx, height, pending).await?;
                 if confirmed > 0 {
                     client.confirm_scan(saved, saved).await?;
                 }
                 tx.commit().await?;
                 return Ok((None, confirmed));
-            }
+            };
 
             let upgrades =
                 if reads_proofs { UpgradeScanMode::Required } else { UpgradeScanMode::Ignore };
@@ -325,6 +332,10 @@ impl VerifierBtcWatch {
             };
             // A proof on a discarded fork must not pause the verifier until restart.
             client.confirm_scan(saved, scan.checkpoint).await?;
+            // Proofs from another branch must not replace the blocks that payments were read from.
+            if let Some(paid) = positions.payments {
+                client.confirm_progress(Some(paid), paid).await?;
+            }
             tx.commit().await?;
             Ok((Some((scan, deposits, gap)), confirmed))
         }

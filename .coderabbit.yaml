@@ -253,7 +253,7 @@ reviews:
     # Additional Via-specific Performance & Safety Guidance
     # ======================================================
     # High-risk Via-specific areas (detailed guidance)
-    - path: "**/via_*reorg_detector*/**"
+    - path: "core/lib/via_reorg/**"
       instructions: |
         This is high-risk Via-specific code. Apply strong scrutiny across these review lenses:
         - Identity and ordering assumptions (especially around heights, hashes, and async results)

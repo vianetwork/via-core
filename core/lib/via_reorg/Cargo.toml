@@ -1,6 +1,6 @@
 [package]
 name = "via_reorg"
-description = "Shared, pure helpers for Via L1 reorg detectors (main-node and verifier)."
+description = "Pure rules for Bitcoin depth and ancestry."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

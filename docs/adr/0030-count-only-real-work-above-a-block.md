@@ -43,7 +43,8 @@ accumulated difficulty, not in blocks. Bitcoin Core likewise compares the work o
 4. **No detectors.** The two detectors, the verifier's reverter and their unread headers are gone. A stop always
    concerns saved work and always needs an operator.
 5. **A vote needs only its proof on Bitcoin.** The main node counts a vote when the proof is mined in the same block or
-   an earlier one. It no longer depends on when the sender records its own confirmation.
+   an earlier one. It no longer depends on when the sender records its own confirmation. If Bitcoin has dropped the
+   proof, the vote is skipped so the sender can publish the proof again.
 
 ## Consequences
 
@@ -51,6 +52,10 @@ accumulated difficulty, not in blocks. Bitcoin Core likewise compares the work o
   continues with the wallets of the settled block during such a gap. A wallet change needs its own settled approval.
 - The check before a commit no longer walks the saved path again. Two real blocks would have to disappear and return
   within one scan to pass it unseen.
-- A run of 9.4 hours without a new settled block is normal on testnet4. Alert after 12.
+- The longest wait of one block in the replay was 9.4 hours. Alert when the settled block has not moved for 12.
+- A reader still depends on a later proposal that made it reject an approval. That proposal can sit in a block at
+  minimum difficulty, so one real block can replace it and stop the reader. It takes an approval mined before its own
+  proposal.
+- `withdrawal_fulfillment_confirmations` counts from the last block the verifier read. 1 means final once read.
 - Two real blocks could still be replaced. The reader then stops, as it did before.
 - A test network without the 20-minute exception does not need the special rule.

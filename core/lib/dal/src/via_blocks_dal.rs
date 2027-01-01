@@ -305,6 +305,7 @@ impl ViaBlocksDal<'_, '_> {
         Ok(None)
     }
 
+    /// Votes are counted per batch, so a confirmed attempt excludes any earlier one.
     pub async fn batch_for_sent_proof(
         &mut self,
         proof_reveal_tx_id: &[u8],
@@ -323,6 +324,7 @@ impl ViaBlocksDal<'_, '_> {
                 ON history.inscription_request_id = proof.id
             WHERE
                 history.reveal_tx_id = $1
+                AND history.id = COALESCE(proof.confirmed_inscriptions_request_history_id, history.id)
             "#,
             proof_reveal_tx_id
         )

@@ -111,7 +111,7 @@ pub(super) struct ActiveHeader {
     pub parent: BlockHash,
     pub bits: u32,
     next: Option<BlockHash>,
-    tip: u32,
+    pub tip: u32,
 }
 
 fn checked_header(raw: &GetBlockHeaderResult) -> anyhow::Result<Header> {

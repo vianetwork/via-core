@@ -119,18 +119,15 @@ body:
       required: true
 
   - type: textarea
-    id: detector_window
+    id: settled_block
     attributes:
-      label: Detector / sync window calculation
-      description: Include the values used to calculate the L1/reorg/sync window.
+      label: Bitcoin position
+      description: Include the saved position and what Bitcoin reports.
       value: |
-        - Last known DB height:
-        - Last known canonical/RPC height:
-        - Configured reorg window:
-        - Computed start_height:
-        - Computed end_height:
-        - DB rows present in window:
-        - Canonical blocks fetched:
+        - Saved height and hash:
+        - Bitcoin tip height and hash:
+        - Settled block metric:
+        - Row in `via_l1_reorg`:
         - Node type:
         - Network:
     validations:
@@ -212,7 +209,7 @@ body:
         - [ ] canonical hashes are compared by explicit height
         - [ ] out-of-order async block fetch completion cannot corrupt comparison or insertion
         - [ ] `sync_l1_blocks` cannot insert a hash under the wrong height
-        - [ ] verifier and main/external-node detector paths are covered or explicitly ruled out
+        - [ ] verifier and main/external-node readers are covered or explicitly ruled out
 
         Old-code failure:
         Fixed-code pass:

@@ -570,6 +570,11 @@ impl ViaWithdrawalVerifier {
         if !complete(&snapshot.nonces, messages.len(), snapshot.required_signers) {
             return Ok(());
         }
+        // Signing cannot be undone, and the opening check may have used a recent answer.
+        anyhow::ensure!(
+            self.state.is_current(saved).await?,
+            "Bitcoin reader fell behind before signing"
+        );
         // Decode and receive the full transcript before making signing risk durable.
         // Invalid public data must not strand an otherwise unsigned reservation.
         let signers = &mut self.live.as_mut().unwrap().signers;

@@ -663,7 +663,7 @@ async fn run_actual_iterations(
         // The second signer loses synchronization after persisting its shares but before posting them.
         use std::sync::atomic::Ordering;
         let posts = coordinator.faults.shares.load(Ordering::SeqCst);
-        btc.tip_replies.lock().extend([Ok(mock_head(1)), Ok(mock_head(2))]);
+        btc.tip_replies.lock().extend([1, 1, 2].map(|height| Ok(mock_head(height))));
         let error = second.iteration(&mut owner_b, &wallet).await.unwrap_err();
         assert!(error.to_string().contains("fell behind"), "{error:#}");
         let signed = owner_b

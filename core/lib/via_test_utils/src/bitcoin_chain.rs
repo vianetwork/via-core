@@ -586,8 +586,8 @@ async fn history_extends_the_saved_path_once_and_rechecks_both_endpoints() -> an
     Ok(())
 }
 
-/// The tip while the saved path is active, or the block that Bitcoin replaced.
-pub async fn active_tip(client: &BitcoinClient, saved: ScanCheckpoint) -> anyhow::Result<u32> {
+#[cfg(test)]
+async fn active_tip(client: &BitcoinClient, saved: ScanCheckpoint) -> anyhow::Result<u32> {
     match client.check_checkpoint(saved).await? {
         via_btc_client::client::CheckpointStatus::Active(start) => Ok(start.tip),
         via_btc_client::client::CheckpointStatus::Replaced(block) => Err(block.replaced()),

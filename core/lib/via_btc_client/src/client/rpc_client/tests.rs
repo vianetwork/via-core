@@ -183,6 +183,28 @@ async fn genesis_check_retries_the_hash_and_rejects_another_network_without_a_bo
 }
 
 #[tokio::test]
+async fn only_a_complete_index_proves_that_a_transaction_is_missing() {
+    use crate::client::Inclusion;
+
+    let mut server = RpcServer::new().await;
+    let client =
+        BitcoinClient::new(&server.url, NodeAuth::None, ViaBtcClientConfig::for_tests()).unwrap();
+    for (message, missing) in [
+        ("No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", true),
+        ("No such mempool transaction. Blockchain transactions are still in the process of being indexed.", false),
+    ] {
+        let client = client.clone();
+        let call = tokio::spawn(async move { client.inclusion(&Txid::all_zeros()).await });
+        for _ in 0..=RPC_MAX_RETRIES {
+            let request = server.next().await;
+            respond(request, Value::Null, json!({"code": -5, "message": message})).await;
+        }
+        let answer = call.await.unwrap();
+        assert_eq!(matches!(answer, Ok(Inclusion::Missing)), missing, "{answer:?}");
+    }
+}
+
+#[tokio::test]
 async fn cancellation_keeps_running_calls_bounded_across_clones() {
     let mut server = RpcServer::new().await;
     let client = BitcoinRpcClient::new(&server.url, NodeAuth::None, "cancellation_test").unwrap();

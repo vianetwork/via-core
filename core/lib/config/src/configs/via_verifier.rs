@@ -56,7 +56,7 @@ pub struct ViaVerifierConfig {
     #[serde(default)]
     pub coordinator_public_key: String,
 
-    /// Explicit fulfillment depth, independent of the watcher ingestion cutoff.
+    /// Unset keeps fulfillment off. Counts from the last block the verifier read, so 1 means final once read.
     #[serde(default)]
     pub withdrawal_fulfillment_confirmations: Option<u32>,
 

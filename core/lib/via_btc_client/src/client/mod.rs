@@ -12,7 +12,7 @@ mod head;
 pub use via_reorg::{ForkError, ROLLBACK_SEARCH_LIMIT};
 pub(crate) use chain::Branch;
 pub use chain::{ActiveCheckpoint, CheckpointStatus};
-pub use head::{Head, HEAD_MAX_AGE};
+pub use head::{Head, Inclusion, HEAD_MAX_AGE};
 mod fee_limits;
 mod rpc_client;
 

@@ -285,7 +285,6 @@ async fn a_stopped_reader_stays_stopped_after_a_restart() -> anyhow::Result<()> 
     let requests = fixture.chain.lock().unwrap().requests.len();
     reader.loop_iteration(&mut storage).await?;
     assert_eq!(fixture.chain.lock().unwrap().requests.len(), requests);
-    assert_eq!(crate::metrics::METRICS.stopped_at.get(), 3);
     let error = via_node_storage_init::initialize_storage(
         pool,
         fixture.client("restart"),

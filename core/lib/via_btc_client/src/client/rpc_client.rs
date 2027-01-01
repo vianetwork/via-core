@@ -25,6 +25,10 @@ const RPC_RETRY_DELAY_MS: u64 = 500;
 // https://github.com/bitcoin/bitcoin/blob/e8e7e91a1144c378dff4da2e2a562eb0f3f2e1d6/src/rpc/protocol.h#L74
 const RPC_ALREADY_MINED: i32 = -27;
 
+// Core gives this answer only when its transaction index has caught up. Other lookups share the error code.
+// https://github.com/bitcoin/bitcoin/blob/e8e7e91a1144c378dff4da2e2a562eb0f3f2e1d6/src/rpc/rawtransaction.cpp#L336-L346
+const UNKNOWN_TRANSACTION: &str = "No such mempool or blockchain transaction";
+
 const RPC_CONCURRENCY: usize = 10;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -361,9 +365,14 @@ impl BitcoinRpc for BitcoinRpcClient {
         let txid = *txid;
         self.retry_rpc("getrawtransaction", move |client| {
             debug!("Getting raw transaction info");
-            client
-                .get_raw_transaction_info(&txid, None)
-                .map_err(|e| e.into())
+            match client.get_raw_transaction_info(&txid, None) {
+                Err(bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(error)))
+                    if error.message.starts_with(UNKNOWN_TRANSACTION) =>
+                {
+                    Err(BitcoinError::UnknownTransaction(txid))
+                }
+                reply => Ok(reply?),
+            }
         })
         .await
     }

@@ -11,7 +11,7 @@ use via_reorg::Depth;
 use zksync_types::btc_block::{BitcoinBlock, ScanCheckpoint};
 
 use super::{chain::ActiveHeader, BitcoinClient};
-use crate::traits::BitcoinOps;
+use crate::{traits::BitcoinOps, types::BitcoinError};
 
 /// Work that repeats on a timer may start from an answer this old. Every irreversible step asks again.
 pub const HEAD_MAX_AGE: Duration = Duration::from_secs(30);
@@ -51,6 +51,15 @@ impl Head {
     pub fn for_tests(blocks: impl IntoIterator<Item = BitcoinBlock>) -> Self {
         Self(blocks.into_iter().map(|block| Link { block, parent: block.hash, bits: 0 }).collect())
     }
+}
+
+/// What Bitcoin knows about a transaction. A failed lookup is an error and proves nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inclusion {
+    Mined(BitcoinBlock),
+    InMempool,
+    /// The transaction was never published, was dropped or lost its block to a fork.
+    Missing,
 }
 
 /// Clients of one process share this, so a new block costs one header request per process.
@@ -113,6 +122,9 @@ impl BitcoinClient {
                     let height = chain.last().map(|child| child.block.height - 1);
                     let raw = self.rpc.get_block_header_info(&next).await?;
                     let header = ActiveHeader::check(&raw, next, height)?;
+                    // Blocks counted so far may have left the chain while this walk continued.
+                    let counted = chain.first().map_or(0, |tip| tip.block.height);
+                    ensure!(header.tip >= counted, "Bitcoin replaced its tip. Retry the check.");
                     Link { block: header.block, parent: header.parent, bits: header.bits }
                 }
             };
@@ -142,22 +154,34 @@ impl BitcoinClient {
         Ok(())
     }
 
-    /// Where the active chain holds this transaction, or nothing while it waits for a block.
-    pub async fn inclusion(&self, txid: &Txid) -> anyhow::Result<Option<BitcoinBlock>> {
-        let info = self.rpc.get_raw_transaction_info(txid).await?;
+    pub async fn inclusion(&self, txid: &Txid) -> anyhow::Result<Inclusion> {
+        let info = match self.rpc.get_raw_transaction_info(txid).await {
+            Err(BitcoinError::UnknownTransaction(_)) => return Ok(Inclusion::Missing),
+            reply => reply?,
+        };
         ensure!(info.txid == *txid, "Bitcoin returned a different transaction for {txid}");
-        let Some(hash) = info.blockhash else { return Ok(None) };
+        let Some(hash) = info.blockhash else { return Ok(Inclusion::InMempool) };
+        // The index still names a block that a fork removed.
+        if info.confirmations == Some(0) {
+            return Ok(Inclusion::Missing);
+        }
         let raw = self.rpc.get_block_header_info(&hash).await?;
-        Ok(Some(ActiveHeader::check(&raw, hash, None)?.block))
+        Ok(Inclusion::Mined(ActiveHeader::check(&raw, hash, None)?.block))
     }
 
     pub(super) async fn has_settled(&self, txid: &Txid) -> anyhow::Result<bool> {
-        let Some(block) = self.inclusion(txid).await? else { return Ok(false) };
+        let block = match self.inclusion(txid).await? {
+            Inclusion::Mined(block) => block,
+            Inclusion::InMempool => return Ok(false),
+            Inclusion::Missing => return Err(BitcoinError::UnknownTransaction(*txid).into()),
+        };
         // Most polls end here without another request.
         if block.height > self.head(HEAD_MAX_AGE).await?.settled().height {
             return Ok(false);
         }
-        Ok(block.height <= self.head(Duration::ZERO).await?.settled().height)
+        let settled = self.head(Duration::ZERO).await?.settled();
+        // A fork can replace the block after the lookup, so its height alone proves nothing.
+        Ok(block.height <= settled.height && self.block_at(block.height).await? == block)
     }
 
     /// Checks a finished scan just before it commits.

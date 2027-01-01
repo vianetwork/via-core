@@ -12558,24 +12558,8 @@ name = "via_verifier_state"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "bincode",
- "serde",
- "sqlx",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
  "via_btc_client",
- "via_da_client",
- "via_verification",
  "via_verifier_dal",
- "via_verifier_types",
- "vise",
- "zksync_config",
- "zksync_da_client",
- "zksync_dal",
- "zksync_prover_interface",
- "zksync_shared_metrics",
  "zksync_types",
 ]
 

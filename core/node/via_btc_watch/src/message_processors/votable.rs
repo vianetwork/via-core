@@ -1,5 +1,6 @@
 use anyhow::Context;
 use via_btc_client::{
+    client::Inclusion,
     indexer::BitcoinInscriptionIndexer,
     types::{FullInscriptionMessage, Vote},
 };
@@ -31,8 +32,10 @@ pub(crate) async fn process_votes(
             .inclusion(proof)
             .await
             .with_context(|| format!("Locating proof {proof} for a Bitcoin vote"))?;
-        if !included.is_some_and(|block| block.height <= attestation_msg.common.block_height) {
-            tracing::warn!(%proof, ?included, "Vote was mined before its proof");
+        // Waiting for a missing proof would also keep the sender from publishing it again.
+        let height = attestation_msg.common.block_height;
+        if !matches!(included, Inclusion::Mined(block) if block.height <= height) {
+            tracing::warn!(%proof, height, ?included, "Skipping a vote mined before its proof");
             continue;
         }
         let Some(l1_batch_number) = indexer.vote_batch_number(proof).await? else {

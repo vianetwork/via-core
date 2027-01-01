@@ -1291,9 +1291,12 @@ async fn initializer_checks_actual_genesis_and_network_before_designating_the_st
         config.network = network.into();
         let client = Arc::new(
             BitcoinClient::new(&fixture.endpoint, via_btc_client::types::NodeAuth::None, config)
-                .unwrap(),
+                .unwrap()
+                .with_confirmations(0),
         );
-        assert!(initialize(pool.clone(), client, true).await.is_err());
+        let error = format!("{:#}", initialize(pool.clone(), client, true).await.unwrap_err());
+        // The endpoint serves mainnet, where development mode is refused for another reason.
+        assert_eq!(error.contains("configured network"), network != "bitcoin", "{error}");
         let mut storage = pool.connection().await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM via_verifier_store_mode")
             .fetch_one(storage.conn())

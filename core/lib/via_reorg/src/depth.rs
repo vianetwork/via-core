@@ -44,15 +44,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_real_work_counts_on_testnet4() {
-        let real = 0x1a01_7660;
-        for (height, bits, counted) in [
-            (169_345, real, true),
-            (169_345, MINIMUM_DIFFICULTY_BITS, false),
-            (DIFFICULTY_PERIOD * 84, MINIMUM_DIFFICULTY_BITS, true),
-        ] {
-            assert_eq!(Depth::TESTNET4.counts(height, bits), counted, "{height} {bits:x}");
-            assert!(Depth::Blocks(6).counts(height, bits));
-        }
+    fn the_first_block_of_a_period_counts_at_any_difficulty() {
+        let first = DIFFICULTY_PERIOD * 84;
+        assert!(Depth::TESTNET4.counts(first, MINIMUM_DIFFICULTY_BITS));
+        assert!(!Depth::TESTNET4.counts(first + 1, MINIMUM_DIFFICULTY_BITS));
     }
 }

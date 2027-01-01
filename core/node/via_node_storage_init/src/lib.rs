@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
-use via_btc_client::{bootstrap::ViaBootstrap, client::BitcoinClient};
+use via_btc_client::{
+    bootstrap::ViaBootstrap,
+    client::{BitcoinClient, HEAD_MAX_AGE},
+    traits::BitcoinOps,
+};
 use zksync_config::{configs::via_consensus::ViaGenesisConfig, ViaBtcWatchConfig};
 use zksync_dal::{
     via_indexer_dal::{ViaIndexerDal, BTC_WATCH_OWNER},
@@ -31,6 +35,8 @@ async fn resume_or_bootstrap(
 ) -> anyhow::Result<SystemWallets> {
     let mut storage = pool.connection().await?;
     let mut tx = BTC_WATCH_OWNER.begin(&mut storage).await?;
+    // The first answer also proves that Bitcoin serves the configured network.
+    client.head(HEAD_MAX_AGE).await?;
     let saved = tx.via_indexer_dal().read_checkpoint(MODULE).await?;
     let pending = tx.via_l1_block_dal().has_reorg_in_progress().await?;
     if let Some(position) = saved {
