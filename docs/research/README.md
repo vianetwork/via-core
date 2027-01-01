@@ -10,6 +10,8 @@ boundaries. Topic notes retain detailed evidence; ADRs own accepted consequentia
 
 ## Notes
 
+- [One transfer followed by three quiet years](isolated-settlement/README.md) compares Bitcoin fees by payer,
+  tests a later withdrawal and records what would have to survive a restart, a reorg or a future re-fork.
 - [Votes seen before local confirmation](early-vote-recovery.md) compares ordered evidence, delayed counting, bounded
   queues and replay. It includes a synthetic storage comparison and the open decisions.
 - [Verifier checkpoints and proof
